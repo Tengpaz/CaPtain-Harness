@@ -2,7 +2,7 @@
   
 # CaPtain-Harness
 
-**One low-level robot API for code-as-policy agents: run any OpenAI-compatible model on LIBERO-family, RoboTwin 2.0, RoboDojo, SimplerEnv, CaP-Bench and real robots**
+**One low-level robot API for robot-use agents: run any OpenAI-compatible model on LIBERO-family, RoboTwin 2.0, RoboDojo, SimplerEnv, CaP-Bench and real robots**
 
 [![Project Page](https://img.shields.io/badge/Project-Page-blue?logo=github)](https://waltstephen.github.io/captain/)
 [![CaPtain](https://img.shields.io/badge/GitHub-CaPtain%20pipeline-black?logo=github)](https://github.com/waltstephen/CaPtain)
@@ -16,7 +16,7 @@
 
 ## What is CaPtain-Harness
 
-CaPtain-Harness is an environment for **code-as-policy (CaP) robot agents**. A vision-language model controls a robot by
+CaPtain-Harness is an environment for **robot-use agents**, which operate a robot the way computer-use agents operate a computer. A vision-language model controls a robot by
 writing Python against a fixed set of low-level perception and motion primitives. It reads the receipts of its own robot
 calls and decides when the task is done. The model talks to the harness through a standard OpenAI-compatible chat API,
 so a frontier model, an open model or your own checkpoint can be evaluated or trained on the same tasks.
@@ -33,7 +33,7 @@ so a frontier model, an open model or your own checkpoint can be evaluated or tr
   Default-off hooks log host-only per-request state for RL credit assignment.
 
 CaPtain-Harness was used to train and evaluate **CaPtain-4B**, a Qwen3.5-4B model post-trained with SFT and RL. The SFT and
-RL pipeline, the simulator critic and the paper results are in the [CaPtain repository](https://github.com/waltstephen/CaPtain),
+RL pipeline, the physics critic and the paper results are in the [CaPtain repository](https://github.com/waltstephen/CaPtain),
 which includes this repository as a pinned submodule.
 
 ## News
@@ -126,7 +126,7 @@ python3 eval/transfer/summarize.py robotwin2 runs/my-model/robotwin2
 | [Transfer benchmarks](eval/transfer/README.md) | run RoboTwin 2.0, RoboDojo, SimplerEnv or CaP-Bench with their official protocols and scorers |
 | [Hardware backend](docs/harness.md#hardware-backend-real-robots) | connect a real robot: driver protocol, kinematic twin, cameras, monocular depth |
 | [AGENTS.md](AGENTS.md) | hand the repository to a coding agent: map, rules and checks |
-| [CaPtain](https://github.com/waltstephen/CaPtain) | train your own model in this harness (SFT on agent trajectories, RL with a simulator critic) |
+| [CaPtain](https://github.com/waltstephen/CaPtain) | train your own model in this harness (SFT on agent trajectories, RL with a physics critic) |
 
 > 💡 **Agent tip:** pick the guide that matches your task and give it to your coding agent together with [AGENTS.md](AGENTS.md).
 
@@ -199,7 +199,7 @@ If you use CaPtain-Harness, please cite:
 
 ```bibtex
 @article{fan2026captain,
-  title   = {CaPtain: A Pipeline for Post-Training Code-as-Policy Robot Agents},
+  title   = {CaPtain: Post-Training Open Robot-Use Agents with a Physics Critic},
   author  = {Fan, Yijia and He, Xilin and Jiang, Yilei and Wu, Dongming and Wang, Jiaxu and Yue, Xiangyu},
   journal = {arXiv preprint arXiv:2610.40799},
   year    = {2026}
