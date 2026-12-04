@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import time
 from pathlib import Path
 
 import mujoco
@@ -149,3 +150,133 @@ def test_the_benchmarks_own_robot_model_exports_and_builds_twins(tmp_path: Path)
             got_pos, got_rot = _fk(twin, {**{n: pose[n] for n in TRUNK_JOINTS},
                                           **{f"robot0_joint{k}": pose[n] for k, n in enumerate(names, start=1)}}, GRIP_SITE)
             assert np.allclose(got_pos, want_pos, atol=1e-9) and np.allclose(got_rot, want_rot, atol=1e-9)
+
+
+# --------------------------------------------------------------------------- the scene lines, the driver, the facade
+import math  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+from captain_harness.adapters.hardware.facade import XR1FacadeEnv  # noqa: E402
+from captain_harness.adapters.robotagentbench.scene import PORT_ENV, TOKEN_ENV, RabScene  # noqa: E402
+from captain_harness.adapters.robotagentbench.sim_driver import ArmDriver  # noqa: E402
+
+SERVER = "captain_harness.adapters.robotagentbench.mock_scene_server"
+CAMERAS = {"agentview": {"scene_camera": "head", "depth": True}, "wrist": {"scene_camera": "right", "depth": True}}
+TURN_ROWS = [(0.0, 0.015 * i) for i in range(1, 17)] + [(0.0, 0.24)] * 10 + [(0.0, 0.015 * i) for i in range(16, 0, -1)] + [(0.0, 0.0)]
+
+
+def _world(tmp_path: Path):
+    config = {"control": {"control_frequency_hz": 20}, "primary_arm": "right",
+              "scene": {"launch_argv": [sys.executable, "-m", SERVER], "options": {"camera_size": [48, 36]}},
+              "cameras": CAMERAS}
+    sim = RabScene(config, {}, seed=2, log_path=tmp_path / "scene.log")
+    drivers = {}
+    for arm in ("right", "left"):
+        xml = build_arm_twin(sim.robot, arm)
+        (tmp_path / f"twin_{arm}.xml").write_text(xml, encoding="utf-8")
+        drivers[arm] = ArmDriver(sim, arm, xml, camera_map={n: c["scene_camera"] for n, c in CAMERAS.items()},
+                                 depth_cameras=list(CAMERAS))
+    return sim, drivers
+
+
+def test_scene_client_and_arm_driver_over_the_mock_scene_server(tmp_path: Path) -> None:
+    sim, drivers = _world(tmp_path)
+    try:
+        assert sim.episode_id == "mock-scene-2" and sim.robot.arm_joints("left") == tuple(LEFT)
+        assert sim.state["control_index"] == 0 and len(sim.state["joints"]) == 34
+        assert {"head", "right"} <= set(sim.camera_info) and sim.camera_info["right"]["depth"] is True
+        driver = drivers["right"]
+        start = driver.read()
+        assert start.joints.shape == (7,) and start.gripper_open_fraction == pytest.approx(1.0)
+        assert start.wrist_force_world is None                    # no contact yet: the double reports none
+        goal = driver.fk(start.joints)                            # the grip site in base_link
+        goal[2, 3] += 0.05
+        state = driver.command(goal, 1.0)                         # one control interval toward the goal, jaw closing
+        assert sim.state["control_index"] == 1 and state.time_s == pytest.approx(0.05)
+        assert np.allclose(state.joints, sim.state["arms"]["right"]["q"]) and state.gripper_open_fraction < 1.0
+        frames = driver.frames(["agentview", "wrist"])
+        assert frames["agentview"].rgb.shape == (36, 48, 3) and frames["agentview"].depth_m.shape == (36, 48)
+        assert frames["agentview"].intrinsics[0, 0] == pytest.approx(24.0 / math.tan(math.radians(40.0)))
+        assert frames["wrist"].optical_in_robot_base[2, 3] == pytest.approx(0.95)
+        assert np.isfinite(frames["agentview"].depth_m).all() and (frames["agentview"].depth_m > 0).all()
+        driver.hold()
+        assert driver.navigate(TURN_ROWS) == len(TURN_ROWS)       # base rows, arms and trunk held
+        yaw = sim.state["base"]["yaw_world_unwrapped_rad"]
+        assert 0.2 < yaw < 0.4 and sim.state["control_index"] == 1 + len(TURN_ROWS)
+        assert sim.result()["status"] == "running" and sim.result()["success"] is False
+        assert set(sim.objects()) == {"cup", "white_cup", "coffee_machine", "vase"}
+        audit = driver.hidden_object_audit()
+        assert audit.header()["goals"][0]["predicate"] == "robotagentbench_result"
+        assert "cup" in audit.sample()["objects"] and "right" in audit.sample()["hand_positions_by_arm"]
+        for bad in ({"right": {"q": [9.0] * 7, "open": 1.0}}, {"right": {"q": [0.0] * 6, "open": 1.0}}):
+            with pytest.raises(RuntimeError, match="robotagentbench scene step"):   # refused as a whole, with its reason
+                sim.step(bad)
+        assert sim.state["control_index"] == 1 + len(TURN_ROWS)
+        with pytest.raises(RuntimeError, match="yaw"):
+            sim.navigate([(0.0, 0.25), (0.0, 0.0)])              # a step change of yaw rate breaks the acceleration rule
+    finally:
+        drivers["right"].close()                                 # the primary facade owns the scene server
+    assert sim._process.poll() is not None
+
+
+def test_facade_follows_the_trunk_through_the_opt_in_hook(tmp_path: Path) -> None:
+    """The G1 arm hangs from a moving torso: the facade's copy of the twin follows the measured trunk joints only
+    because this backend's driver offers the hook."""
+    sim, drivers = _world(tmp_path)
+    try:
+        driver = drivers["right"]
+        env = XR1FacadeEnv(driver, robot_xml_path=tmp_path / "twin_right.xml", camera_names=list(CAMERAS),
+                           camera_links={"agentview": "head_link2", "wrist": "gripper_r_base_link"},
+                           depth_cameras=list(CAMERAS), osc_output_max=(0.02, 0.02, 0.02, 0.2, 0.2, 0.2))
+        before = env.grip_site_pose()
+        sim.step({}, ticks=1, trunk={"idx01_body_joint1": 0.45})     # the torso lift: a measured trunk joint
+        env.state = driver.read()
+        env._sync(env.state)
+        assert env.grip_site_pose()[2, 3] - before[2, 3] == pytest.approx(0.25, abs=1e-6)
+        assert np.allclose(env.grip_site_pose(), driver.fk(driver._arm_state()["q"]))
+        observation, _, _, _ = env.step([0.0] * 6 + [1.0])           # one tick: hold the pose, close the jaw (+1 closes)
+        assert observation["agentview_image"].shape == (36, 48, 3)   # robosuite convention: rows flipped back
+        assert observation["agentview_depth"].shape == (36, 48) and env.frame("wrist").depth_m is not None
+        assert env.state.gripper_open_fraction < 1.0 and sim.state["control_index"] == 2
+        # the facade itself does not know the trunk: with the twin's torso joint put back to zero, the same measured
+        # arm joints give the old grip height, and nothing but the hook puts the measured value in
+        qadr = env.twin_model.jnt_qposadr[env.twin_model.joint("idx01_body_joint1").id]
+        env.twin_data.qpos[qadr] = 0.0
+        sync = driver.sync_twin_joints
+        driver.sync_twin_joints = lambda data: None
+        try:
+            env._sync(env.state)
+            assert env.grip_site_pose()[2, 3] == pytest.approx(before[2, 3] - 0.2, abs=1e-6)   # 0.2 = the initial lift
+        finally:
+            driver.sync_twin_joints = sync
+    finally:
+        drivers["right"].close()
+
+
+def test_the_scene_server_refuses_a_wrong_token() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    from captain_harness.adapters.robotwin2 import wire
+
+    process = subprocess.Popen([sys.executable, "-m", SERVER], stdin=subprocess.DEVNULL,
+                               env={**os.environ, PORT_ENV: str(port), TOKEN_ENV: "expected"},
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 20.0
+        while True:
+            try:
+                connection = socket.create_connection(("127.0.0.1", port), timeout=1.0)
+                break
+            except OSError:
+                assert time.monotonic() < deadline, "the mock scene server never listened"
+                time.sleep(0.1)
+        with connection, connection.makefile("rwb") as stream:
+            wire.send(stream, {"token": "wrong"})
+            assert wire.recv(stream) == {"ok": False, "error": "refused"}
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()

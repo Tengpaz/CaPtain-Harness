@@ -194,6 +194,11 @@ class XR1FacadeEnv:
         d.qvel[:] = 0
         d.qvel[self._arm_vadr] = state.joint_velocities
         d.qpos[self._finger_qadr] = self._finger_open * float(np.clip(state.gripper_open_fraction, 0, 1))
+        # a robot whose arm hangs from a moving trunk (RobotAgentBench G1: torso lift, waist, head): the driver keeps
+        # the trunk's measured joints in the twin. Inactive unless that backend's driver provides the hook.
+        sync_trunk = getattr(self._driver, "sync_twin_joints", None)
+        if sync_trunk is not None:
+            sync_trunk(d)
         mujoco.mj_forward(self.twin_model, d)
 
     def grip_site_pose(self) -> np.ndarray:

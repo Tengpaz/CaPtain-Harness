@@ -1,0 +1,388 @@
+"""A CPU double of the RobotAgentBench scene server (`scene_server.py`): the same lines over a synthetic scene.
+
+It lets the harness side of the full stack (scene client, arm drivers, facade, the CaP-X adapter) run end to end on a
+CPU: RGB-D frames with a pinhole calibration, measured joints and base, a wrist force pulse on grasp contact, the
+private result and the object truth. Its physics is `mock_source.MockScene` behind the per-interval session calls the
+real server makes (begin_control, apply, advance, after_physics, finish_control). It is not the benchmark, and its
+frames are flat regions, not renders.
+
+`RabScene` launches it (port and token come from its environment), or by hand:
+``python -m captain_harness.adapters.robotagentbench.mock_scene_server``.
+"""
+from __future__ import annotations
+
+import math
+import os
+import socket
+import sys
+import traceback
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from captain_harness.adapters.robotwin2 import wire
+
+from .bridge import validate_base
+from .contract import (
+    BASE_NAMES,
+    BASE_YAW_FIELD,
+    GRIPPER_JOINTS,
+    DEFAULT_JOINT_LIMITS,
+    GRIPPER_OPEN_RAD,
+    JOINT_ORDER,
+    LEFT_ARM,
+    RIGHT_ARM,
+)
+from .kinematics import RobotModel, load_robot_model
+from .mock_source import MockScene, MockSession
+from .scene import PORT_ENV, TOKEN_ENV
+from .twin import TRUNK_JOINTS
+
+HFOV_RAD = math.radians(80.0)
+DEFAULT_CAMERA_SIZE = (64, 48)
+# optical axes (x right, y down, z forward) in the robot's base_link (x forward, y left, z up)
+OPTICAL_IN_BASE = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+# fixed camera mounts of the double (the real ones ride on head_link2 and the gripper bases)
+CAMERA_MOUNTS = {"head": (0.08, 0.0, 1.20), "left": (0.35, -0.15, 0.95), "right": (0.35, 0.15, 0.95)}
+WRIST_PITCH_RAD = math.radians(45.0)       # wrist cameras look forward and down
+
+
+def synthetic_robot_model() -> RobotModel:
+    """A small model with the benchmark's body and joint names, not its geometry: for machines without a checkout."""
+    def inertial() -> str:
+        return '<inertial pos="0 0 0" mass="1" diaginertia=".01 .01 .01"/>'
+
+    quats = ["1 0 0 0", "0.5 -0.5 -0.5 0.5", "0.5 0.5 0.5 -0.5", "0 0 -0.70710678 0.70710678",
+             "0 0 -0.70710678 0.70710678", "-0.70710678 0.70710678 0 0", "0.70710678 0.70710678 0 0"]
+
+    def arm(side: str, first: int) -> str:
+        names = [f"idx{first + i}_arm_{side}_joint{i}" for i in range(1, 8)]
+        opening = ""
+        for k, (name, quat) in enumerate(zip(names, quats), start=1):
+            opening += (f'<body name="arm_{side}_link{k}" pos="0 {"-0.2" if k in (2, 4, 7) else "0"} 0" quat="{quat}">'
+                        f'{inertial()}<joint name="{name}" type="hinge" axis="0 0 1" range="-3.14 3.14" limited="true"/>')
+        return (opening + f'<body name="gripper_{side}_base_link" pos="0 0 0">{inertial()}'
+                f'<body name="gripper_{side}_center_link" pos="0 0 0.14" quat="-0.70710678 0 0 0.70710678">{inertial()}'
+                f'<site name="gripper_{side}_center_link" size=".001"/></body></body>' + "</body>" * 7)
+
+    left, right = [f"idx{20 + i}_arm_l_joint{i}" for i in range(1, 8)], [f"idx{60 + i}_arm_r_joint{i}" for i in range(1, 8)]
+    head = (f'<body name="head_link1" pos="0 -0.4 0">{inertial()}<joint name="idx11_head_joint1" type="hinge" '
+            f'axis="0 0 1" range="-1.5 1.5" limited="true"/><body name="head_link2" pos="0 0 0.05">{inertial()}'
+            f'<joint name="idx12_head_joint2" type="hinge" axis="0 0 1" range="-0.3 0.5" limited="true"/></body></body>')
+    xml = ('<mujoco model="synthetic_g1_like"><compiler angle="radian"/><option gravity="0 0 0"/><worldbody>'
+           '<body name="base_link"><site name="base_link" size=".001"/>'
+           f'<body name="body_link1" pos="0 0 0.6">{inertial()}<joint name="idx01_body_joint1" type="slide" '
+           f'axis="0 0 1" range="0 0.5" limited="true"/>'
+           f'<body name="body_link2" pos="0.1 0 0">{inertial()}<joint name="idx02_body_joint2" type="hinge" '
+           f'axis="0 0 1" range="0 1.5" limited="true"/>{head}'
+           f'<body name="arm_base_link" pos="0 -0.3 0">{inertial()}'
+           f'<body name="arm_l_base_link" pos="0 0.02 0">{inertial()}{arm("l", 20)}</body>'
+           f'<body name="arm_r_base_link" pos="0 -0.02 0">{inertial()}{arm("r", 60)}</body>'
+           '</body></body></body></body></worldbody></mujoco>')
+    groups = [("idx01_body_joint1", "idx02_body_joint2"), ("idx11_head_joint1", "idx12_head_joint2"), left, right]
+    contract = {
+        "model": "robot_arm_kinematics.xml",
+        "arms": {"left": left, "right": right},
+        "tcp": {s: {"site": f"gripper_{s}_center_link", "parent_T_tcp": np.eye(4).tolist()} for s in "lr"},
+        "state_joints": [{"name": n, "unit": "rad", "limits": [-1.0, 1.0]} for group in groups for n in group],
+    }
+    return RobotModel(xml=xml, contract=contract)
+
+
+def _rotation_z(yaw: float) -> np.ndarray:
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _rotation_y(pitch: float) -> np.ndarray:
+    c, s = math.cos(pitch), math.sin(pitch)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+class MockSceneServer:
+    """One synthetic episode behind the scene lines."""
+
+    def __init__(self, init: Mapping[str, Any]) -> None:
+        options = dict(init.get("options") or {})
+        robot_dir = options.get("robot_dir")
+        self.robot = load_robot_model(os.path.expandvars(str(robot_dir))) if robot_dir else synthetic_robot_model()
+        self.limits = {**DEFAULT_JOINT_LIMITS, **self.robot.limits()}   # what the model states wins
+        size = options.get("camera_size") or DEFAULT_CAMERA_SIZE
+        self.size = (int(size[0]), int(size[1]))
+        self.scene = MockScene(seed=int(init.get("seed", 0)), joint_limits={n: self.limits[n] for n in JOINT_ORDER})
+        self.session = MockSession(self.scene)
+        self.cameras = {mount: {"depth": True} for mount in CAMERA_MOUNTS}
+        for name, camera in (init.get("cameras") or {}).items():
+            if name not in CAMERA_MOUNTS:
+                raise ValueError(f"the scene has head, left and right cameras, not {name!r}")
+            self.cameras[name] = {"depth": bool(camera.get("depth", True))}
+        self.held = {name: self.scene.joints[name] for name in JOINT_ORDER}
+        self.previous_base = (0.0, 0.0)
+        self.episode_id = f"mock-scene-{int(init.get('seed', 0))}"
+
+    # ------------------------------------------------------------------ state
+    def _arm(self, names: Sequence[str], jaw: str, force: np.ndarray | None) -> dict[str, Any]:
+        joints = self.scene.joints
+        return {"q": np.array([joints[n] for n in names]), "dq": np.zeros(len(names)),
+                "opening": float(joints[jaw] / GRIPPER_OPEN_RAD), "wrist_force_base": force}
+
+    def state(self, wrist_forces: Mapping[str, np.ndarray] | None = None) -> dict[str, Any]:
+        base = self.scene.base_state()
+        position, yaw = base["position_world_m"], float(base[BASE_YAW_FIELD])
+        base_in_world = np.eye(4)
+        base_in_world[:3, :3] = _rotation_z(yaw)
+        base_in_world[:3, 3] = position
+        return {"time_s": self.session.clock.current_time, "control_index": self.session.control_index,
+                "joints": dict(self.scene.joints), "base": base, "robot_base_in_world": base_in_world,
+                "arms": {"left": self._arm(LEFT_ARM, GRIPPER_JOINTS[0], (wrist_forces or {}).get("left")),
+                         "right": self._arm(RIGHT_ARM, GRIPPER_JOINTS[1], (wrist_forces or {}).get("right"))},
+                "finished": self.scene.ended}
+
+    def camera_pose(self, camera: str) -> np.ndarray:
+        pose = np.eye(4)
+        if camera == "head":       # rides at the head: turns with the measured head yaw, rises with the torso
+            yaw = self.scene.joints["idx11_head_joint1"]
+            pose[:3, :3] = _rotation_z(yaw) @ OPTICAL_IN_BASE
+            pose[:3, 3] = np.array(CAMERA_MOUNTS["head"]) + [0.0, 0.0, self.scene.joints["idx01_body_joint1"] - 0.2]
+        else:
+            pose[:3, :3] = _rotation_y(WRIST_PITCH_RAD) @ OPTICAL_IN_BASE
+            pose[:3, 3] = CAMERA_MOUNTS[camera]
+        return pose
+
+    def intrinsics(self) -> np.ndarray:
+        width, height = self.size
+        focal = 0.5 * width / math.tan(HFOV_RAD / 2.0)
+        return np.array([[focal, 0.0, (width - 1) / 2.0], [0.0, focal, (height - 1) / 2.0], [0.0, 0.0, 1.0]])
+
+    # ------------------------------------------------------------------ one control interval
+    def _check(self, targets: Mapping[str, Any], base: Sequence[float] | None, trunk: Mapping[str, Any] | None) -> None:
+        names = ("left", "right")
+        for arm, command in targets.items():
+            if arm not in names:
+                raise ValueError(f"unknown arm {arm!r}")
+            q = np.asarray(command["q"], float).reshape(-1)
+            joints = LEFT_ARM if arm == "left" else RIGHT_ARM
+            if len(q) != len(joints):
+                raise ValueError(f"{arm}: expected {len(joints)} joint targets")
+            for name, value in zip(joints, q):
+                low, high = self.limits[name]
+                if not low <= value <= high:
+                    raise ValueError(f"{name} target outside its limits")
+            opening = float(command.get("open", self.scene.joints[GRIPPER_JOINTS[names.index(arm)]] / GRIPPER_OPEN_RAD))
+            if not 0.0 <= opening <= 1.0:
+                raise ValueError(f"{arm}: jaw opening is a fraction in [0, 1]")
+        if base is not None:
+            validate_base(dict(zip(BASE_NAMES, (float(base[0]), float(base[1])))), dict(zip(BASE_NAMES, self.previous_base)))
+        for name, value in (trunk or {}).items():
+            if name not in TRUNK_JOINTS:
+                raise ValueError(f"{name!r} is not a trunk joint (torso lift, waist, head)")
+            low, high = self.limits[name]
+            if not low <= float(value) <= high:
+                raise ValueError(f"{name} target outside its limits")
+
+    def _apply(self, targets: Mapping[str, Any], trunk: Mapping[str, Any] | None) -> None:
+        for arm, command in targets.items():
+            joints, jaw = (LEFT_ARM, GRIPPER_JOINTS[0]) if arm == "left" else (RIGHT_ARM, GRIPPER_JOINTS[1])
+            self.held.update({name: float(value) for name, value in zip(joints, np.asarray(command["q"], float))})
+            self.held[jaw] = GRIPPER_OPEN_RAD * float(command.get("open", self.scene.joints[jaw] / GRIPPER_OPEN_RAD))
+        for name, value in (trunk or {}).items():
+            self.held[name] = float(value)
+
+    def _tick(self, base: Sequence[float] | None) -> dict[str, Any]:
+        """One 20 Hz control interval through the session, as the benchmark's bridge runs it."""
+        if self.session.result()["status"] != "running":
+            raise ValueError("the episode no longer accepts actions")
+        actual = self.scene.base_state()
+        forward, yaw_rate = (0.0, 0.0) if base is None else (float(base[0]), float(base[1]))
+        velocity = actual["linear_velocity_world_m_s"] + actual["angular_velocity_world_rad_s"]
+        interval = self.session.begin_control({"xy": actual["position_world_m"][:2], "yaw": actual[BASE_YAW_FIELD]},
+                                              command_vw=(forward, yaw_rate), base_velocity=velocity)
+        self.scene.apply_action(dict(self.held), dict(zip(BASE_NAMES, (forward, yaw_rate))))
+        self.scene.chunk_events = []
+        for _ in range(interval["substeps"]):
+            self.session.after_physics(self.scene.advance(1 / interval["physics_hz"]))
+        self.session.finish_control(completed_substeps=interval["substeps"])
+        self.previous_base = (forward, yaw_rate)
+        forces = {}
+        for event in self.scene.chunk_events:      # a grasp contact loads the right wrist along its approach axis
+            if event["event"] == "grasp_contact":
+                forces["right"] = np.array([0.0, 0.0, -float(event.get("force_n", 0.0))])
+        return self.state(forces)
+
+    # ------------------------------------------------------------------ commands
+    def step(self, targets: Mapping[str, Any], base: Sequence[float] | None, ticks: int,
+             trunk: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        self._check(targets, base, trunk)
+        self._apply(targets, trunk)
+        state = self.state()
+        for _ in range(max(0, int(ticks))):
+            state = self._tick(base)
+            if state["finished"]:
+                break
+        return state
+
+    def navigate(self, rows: Sequence[Sequence[float]]) -> int:
+        executed = 0
+        for forward, yaw_rate in rows:
+            self._check({}, (forward, yaw_rate), None)
+            if self._tick((forward, yaw_rate))["finished"]:
+                executed += 1
+                break
+            executed += 1
+        return executed
+
+    def frames(self, names: Sequence[str]) -> dict[str, dict[str, Any]]:
+        out = {}
+        for name in names:
+            if name not in self.cameras:
+                raise ValueError(f"no camera {name!r}: the scene has {', '.join(self.cameras)}")
+            rgb, depth = self.render(name)
+            out[name] = {"rgb": rgb, "depth": depth if self.cameras[name]["depth"] else None,
+                         "intrinsics": self.intrinsics(), "optical_in_robot_base": self.camera_pose(name)}
+        return out
+
+    def render(self, camera: str) -> tuple[np.ndarray, np.ndarray]:
+        """Flat regions: a wall, the floor seen from the camera's height, the objects in front of the head camera."""
+        width, height = self.size
+        focal = self.intrinsics()[1, 1]
+        light = self.scene.lighting
+        wall = np.array([205, 203, 192]) * light
+        floor = np.array([152, 121, 96]) * light
+        rgb = np.empty((height, width, 3), np.uint8)
+        depth = np.full((height, width), 2.5, np.float32)
+        camera_height = self.camera_pose(camera)[2, 3]
+        for row in range(height):       # below the optical axis the ray meets the floor, above it the far wall
+            below = math.atan((row - (height - 1) / 2.0) / focal)
+            if below > 0.0:
+                depth[row, :] = min(2.5, camera_height / math.tan(below))
+                rgb[row, :, :] = floor
+            else:
+                rgb[row, :, :] = wall
+        if camera == "head":
+            self._draw_objects(rgb, depth, focal)
+        return rgb, depth
+
+    def _draw_objects(self, rgb: np.ndarray, depth: np.ndarray, focal: float) -> None:
+        width, height = self.size
+        facing = self.scene.base["yaw"] + self.scene.joints["idx11_head_joint1"]
+        for name, item in sorted(self.scene.objects.items()):
+            if item["held"]:
+                continue
+            dx = item["position"][0] - self.scene.base["x"]
+            dy = item["position"][1] - self.scene.base["y"]
+            bearing = math.atan2(math.sin(math.atan2(dy, dx) - facing), math.cos(math.atan2(dy, dx) - facing))
+            distance = math.hypot(dx, dy)
+            if abs(bearing) >= HFOV_RAD / 2.0 or distance >= 4.0:
+                continue
+            scale = max(0.15, min(1.0, 1.6 - distance))
+            size = max(2, int(scale * min(width, height) * 0.3))
+            column = int((width - 1) / 2.0 + focal * math.tan(bearing))
+            top = int(height * 0.60 - scale * height * 0.2)
+            rows = slice(max(0, top - size // 2), min(height, top - size // 2 + size))
+            columns = slice(max(0, column - size // 2), min(width, column - size // 2 + size))
+            rgb[rows, columns, :] = np.clip(np.array(item["color"], float) * self.scene.lighting, 0, 255).astype(np.uint8)
+            depth[rows, columns] = distance
+
+    def result(self) -> dict[str, Any]:
+        task = self.scene.task_state()
+        return {"status": "finished" if self.scene.ended else "running", "success": bool(task["completed"]),
+                "progress": task["progress"], "termination": self.scene.termination()}
+
+    def objects(self) -> dict[str, dict[str, Any]]:
+        out = {}
+        for name, item in self.scene.objects.items():
+            pose = np.eye(4)
+            pose[:3, 3] = item["position"]
+            out[name] = {"pose": pose}
+        return out
+
+    def init_reply(self) -> dict[str, Any]:
+        robot = {"kinematics_xml": self.robot.xml, "contract": dict(self.robot.contract),
+                 "self_primitives": dict(self.robot.self_primitives) if self.robot.self_primitives else None}
+        cameras = {name: {"depth": c["depth"], "intrinsics": self.intrinsics(),
+                          "optical_in_robot_base": self.camera_pose(name)} for name, c in self.cameras.items()}
+        return {"control_hz": 20, "episode_id": self.episode_id, "instruction": self.scene.instruction,
+                "context": self.scene.context, "robot": robot, "limits": {n: list(self.limits[n]) for n in JOINT_ORDER},
+                "base_limits": {"max_abs": [0.18, 0.25], "max_acceleration": [0.12, 0.30]}, "cameras": cameras,
+                "state": self.state()}
+
+    def handle(self, message: Mapping[str, Any]) -> Any:
+        command = message.get("cmd")
+        if command == "init":
+            return self.init_reply()
+        if command == "read":
+            return self.state()
+        if command == "step":
+            return self.step(message.get("targets") or {}, message.get("base"), int(message.get("ticks", 1)),
+                             message.get("trunk"))
+        if command == "set_targets":
+            self._check(message.get("targets") or {}, None, None)
+            self._apply(message.get("targets") or {}, None)
+            return None
+        if command == "navigate":
+            return self.navigate(message.get("rows") or [])
+        if command == "frames":
+            return self.frames(message.get("names") or [])
+        if command == "result":
+            return self.result()
+        if command == "objects":
+            return self.objects()
+        if command == "close":
+            self.session.close()
+            return self.result()
+        raise ValueError(f"unknown command {command!r}")
+
+
+def _refused(exc: BaseException) -> dict[str, Any]:
+    """A refused command, with its reason: the host reads it, a model never does."""
+    return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
+
+
+def serve(stream) -> bool:
+    """Token, `init`, then one reply per command. Returns after `close` was answered."""
+    if wire.recv(stream).get("token") != os.environ.get(TOKEN_ENV, ""):
+        wire.send(stream, {"ok": False, "error": "refused"})
+        return False
+    wire.send(stream, {"ok": True})
+    try:
+        init = wire.recv(stream)
+        if init.get("cmd") != "init":
+            raise ValueError("the first command must be init")
+        server = MockSceneServer(init)
+        reply = {"ok": True, "result": server.init_reply()}
+    except Exception as exc:  # noqa: BLE001
+        reply = _refused(exc)
+    wire.send(stream, reply)
+    if not reply["ok"]:
+        return False
+    while True:
+        try:
+            message = wire.recv(stream)
+        except EOFError:
+            return False
+        try:
+            reply = {"ok": True, "result": server.handle(message)}
+        except Exception as exc:  # noqa: BLE001
+            reply = _refused(exc)
+        wire.send(stream, reply)
+        if message.get("cmd") == "close":
+            return True
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Listen on the loopback port the environment names, serve one episode, exit (one episode per process)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", int(os.environ.get(PORT_ENV, "0"))))
+        listener.listen(1)
+        listener.settimeout(600.0)
+        sys.stderr.write(f"mock_scene_server listening on 127.0.0.1:{listener.getsockname()[1]}\n")
+        sys.stderr.flush()
+        connection, _ = listener.accept()
+        with connection, connection.makefile("rwb") as stream:
+            serve(stream)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
