@@ -1,14 +1,15 @@
 """Input adapter: RobotAgentBench observation -> the harness observation shape, with an allowlist in between.
 
-The benchmark's observation carries three kinds of information:
+The benchmark's own observation filter lets exactly its public fields through to an agent: three camera images, the
+explored navigation map, the 34 measured joints, the measured base state, the instruction and the public context
+text. Nothing else is supposed to reach this adapter on a bridge line. The split here is the second line of defence,
+and it is what separates the public half from the evaluator-side state a source attaches on the host (object truth,
+safety events, task state, process scores, termination):
 
-* **public sensor data** the agent is entitled to: camera images, the measured robot state, the explored navigation
-  map, the instruction and the public household context;
-* **private evaluator state** that must never reach the model: ``navigation/private_geometry`` (the internal grid),
-  target bindings, the answer keys of the context questions, process scores and task progress;
-* **host-only safety truth**: contacts, force peaks, toppled or dropped objects, disturbance triggers.
+* **public sensor data** the agent is entitled to, named in ``PUBLIC_OBSERVATION_KEYS`` and its sub-lists;
+* everything else, which stays on the host.
 
-`split_packet` is the single place where the three are separated. The public half is built from allowlists, not by
+`split_packet` is the single place where the two are separated. The public half is built from allowlists, not by
 removing known-bad keys: a field that is not named here stays on the host even if a later benchmark version adds it,
 and every dropped field is listed in ``stripped_keys`` so a missing entry is visible in the host log instead of
 failing silently.
@@ -17,19 +18,21 @@ from __future__ import annotations
 
 import base64
 import binascii
+import struct
 from pathlib import Path
 from typing import Any, Mapping
 
 from captain_harness.ports.environment import EnvironmentObservation, ImageObservation
 
 from .contract import (
+    BASE_FIELDS,
+    BASE_YAW_FIELD,
+    BODY_JOINTS,
     CAMERAS,
     GRIPPER_JOINTS,
     GRIPPER_OPEN_RAD,
-    HEAD_CAMERA_SIZE,
-    MAP_RESOLUTION_M,
+    NAVIGATION_KEYS,
     PUBLIC_OBSERVATION_KEYS,
-    WRIST_CAMERA_SIZE,
 )
 
 SCHEMA_VERSION = "rab-input-adapter/v1"
@@ -37,26 +40,26 @@ SCHEMA_VERSION = "rab-input-adapter/v1"
 # camera on the wire -> role of its image in the harness (the role names the exported file: obs_<n>_<role>.png)
 CAMERA_ROLES: Mapping[str, str] = {"head": "head", "left": "wrist_left", "right": "wrist_right"}
 MAP_ROLE = "map"
-# what each exported image shows. The short text names the view in image lists and TASK.md lines; the legend
-# travels with every observation (`value["views"]`) so a wrist frame or the map is never mistaken for the head view
+# what each exported image shows. The short text names the view in image lists and TASK.md lines (the image list adds
+# the pixel size of the frame as exported); the legend travels with every observation (`value["views"]`) so a wrist
+# frame or the map is never mistaken for the head view
 VIEW_SHORT: Mapping[str, str] = {
-    "head": f"the robot's head camera ({HEAD_CAMERA_SIZE[0]}x{HEAD_CAMERA_SIZE[1]}), looking forward from the head",
-    "wrist_left": f"the left wrist camera ({WRIST_CAMERA_SIZE[0]}x{WRIST_CAMERA_SIZE[1]}), looking along the left gripper",
-    "wrist_right": f"the right wrist camera ({WRIST_CAMERA_SIZE[0]}x{WRIST_CAMERA_SIZE[1]}), looking along the right gripper",
+    "head": "the robot's head camera, looking forward from the head",
+    "wrist_left": "the left wrist camera, looking along the left gripper",
+    "wrist_right": "the right wrist camera, looking along the right gripper",
     MAP_ROLE: "the explored top-down navigation map (read-only, static geometry only)",
 }
 VIEW_LEGEND: Mapping[str, str] = {**VIEW_SHORT, MAP_ROLE: (
-    f"the explored top-down navigation map, {1 / MAP_RESOLUTION_M:.0f} cells per metre, read-only and derived from "
-    "static scene geometry: grey = unexplored, dark = static obstacle, light = free floor; the robot pose and the "
-    "executed path are drawn on it. It shows no objects, task targets or planned routes")}
+    "the explored top-down navigation map, read-only and derived from static scene geometry that the cameras have "
+    "seen: grey = unexplored, dark = static obstacle, light = free floor. It is not pre-mapped, carries no task "
+    "labels, and shows no objects, task targets or planned routes; value['navigation'] gives its origin, cell size "
+    "and explored fraction")}
 # measured base state (world pose and velocities): the only `base_state` keys forwarded to the model
-BASE_PUBLIC_KEYS = ("x", "y", "z", "yaw", "position", "quaternion_xyzw", "quaternion_wxyz", "orientation_xyzw",
-                    "linear_velocity", "angular_velocity", "velocity", "twist", "steering_mode")
-# public keys of the explored-map packet; the internal grids under `navigation/private_geometry` are not among them
-NAVIGATION_PUBLIC_KEYS = ("packet", "png", "png_base64", "image", "width_cells", "height_cells", "resolution_m",
-                          "origin_xy_m", "robot_cell", "robot_pose", "explored_fraction", "frame", "size_px")
+BASE_PUBLIC_KEYS = (*BASE_FIELDS, BASE_YAW_FIELD)
+# public keys of the explored-map packet
+NAVIGATION_PUBLIC_KEYS = NAVIGATION_KEYS
 MAP_MEANING = VIEW_LEGEND[MAP_ROLE]
-MAP_IMAGE_KEYS = ("png", "png_base64", "image")
+MAP_IMAGE_KEYS = ("map_png",)
 
 
 def split_packet(packet: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -153,7 +156,8 @@ class RabInputAdapter:
         self.image_errors: list[str] = []
 
     # ------------------------------------------------------------------ images
-    def _write(self, payload: Any, stem: str, *, allow_resize: bool) -> str | None:
+    def _write(self, payload: Any, stem: str, *, allow_resize: bool) -> tuple[str, tuple[int, int]] | None:
+        """Write one frame; returns its path and pixel size (width, height), or None when it is not a PNG."""
         data = decode_frame(payload)
         if data is None:
             self.image_errors.append(f"{stem}: not a decodable PNG")
@@ -162,7 +166,7 @@ class RabInputAdapter:
         if allow_resize and self.max_image_side:
             data = _shrink(data, self.max_image_side)
         path.write_bytes(data)
-        return str(path.resolve())
+        return str(path.resolve()), struct.unpack(">II", data[16:24])
 
     def export_images(self, public: Mapping[str, Any]) -> list[dict[str, str]]:
         """Write the camera frames and the navigation map of one packet (host side; the env server copies them to
@@ -174,34 +178,39 @@ class RabInputAdapter:
         for camera in CAMERAS:
             if camera not in frames:
                 continue
-            path = self._write(frames[camera], f"{tag}_{CAMERA_ROLES[camera]}", allow_resize=True)
-            if path is not None:
-                role = CAMERA_ROLES[camera]
-                exported.append({"camera": VIEW_SHORT[role], "role": role, "kind": "camera", "path": path})
+            role = CAMERA_ROLES[camera]
+            written = self._write(frames[camera], f"{tag}_{role}", allow_resize=True)
+            if written is not None:
+                path, (width, height) = written
+                exported.append({"camera": f"{VIEW_SHORT[role]} ({width}x{height})", "role": role, "kind": "camera",
+                                 "path": path})
         navigation = public.get("navigation") or {}
         for key in MAP_IMAGE_KEYS:
             if key in navigation:
                 # the map keeps its size: its cell count and resolution describe the image as rendered
-                path = self._write(navigation[key], f"{tag}_{MAP_ROLE}", allow_resize=False)
-                if path is not None:
-                    exported.append({"camera": VIEW_SHORT[MAP_ROLE], "role": MAP_ROLE, "kind": "map", "path": path})
+                written = self._write(navigation[key], f"{tag}_{MAP_ROLE}", allow_resize=False)
+                if written is not None:
+                    exported.append({"camera": VIEW_SHORT[MAP_ROLE], "role": MAP_ROLE, "kind": "map",
+                                     "path": written[0]})
                 break
         return exported
 
     # ------------------------------------------------------------------ state
     @staticmethod
     def robot_state(public: Mapping[str, Any]) -> dict[str, Any]:
-        """Measured robot state: named joints, gripper openings, base pose and velocities. No evaluator field."""
+        """Measured robot state: named joints (radians, the torso lift in metres), gripper openings and the base state
+        in the world frame. No evaluator field."""
         joints = {str(name): float(value) for name, value in (public.get("joints") or {}).items()
                   if isinstance(value, (int, float)) and not isinstance(value, bool)}
-        state: dict[str, Any] = {"joints_rad": joints, "base": dict(public.get("base_state") or {}),
+        state: dict[str, Any] = {"joints_rad": {name: value for name, value in joints.items() if name != BODY_JOINTS[0]},
+                                 "torso_lift_m": joints.get(BODY_JOINTS[0]),
+                                 "base": {key: value for key, value in (public.get("base_state") or {}).items()
+                                          if key in BASE_PUBLIC_KEYS},
                                  "step": public.get("step"), "time_s": public.get("time_s")}
         openings = {arm: round(joints[joint] / GRIPPER_OPEN_RAD, 4) for arm, joint in zip(("left", "right"), GRIPPER_JOINTS)
                     if joint in joints}
         if openings:
             state["gripper_open_fraction"] = openings
-        if isinstance(public.get("eef"), Mapping):
-            state["eef"] = dict(public["eef"])
         return state
 
     @staticmethod

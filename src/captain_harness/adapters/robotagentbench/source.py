@@ -1,9 +1,9 @@
 """Data-source protocol between the harness and RobotAgentBench.
 
-`RabSource` is the only seam to the benchmark. On the Linux GPU machine it will be the JSONL worker transport
-(RobotAgentBench `simulation.worker.run_native_worker`: one subprocess, request UUIDs, one restored ready state,
-20 Hz control); on a laptop it is `MockRabSource`. Everything above it (input adapter, primitive layer, safety probe,
-capability layer) is source-agnostic.
+`RabSource` is the only seam to the benchmark. On the Linux GPU machine it is `transport.JsonlRabSource` over the
+benchmark's own bridge process (one subprocess, request UUIDs, one ready state, 20 Hz control); on a laptop the same
+class talks to the mock bridge, in-process or as `mock_worker`. Everything above it (input adapter, primitive layer,
+safety probe, capability layer) is source-agnostic.
 
 Rules a real source must keep (they come from the benchmark's runtime guide):
 * an observation read never advances physics;
@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol
 
-from .contract import ACTION_SIZE, JOINT_INDEX, RabActionChunk
+from .contract import BASE_ACCEL_STEP, BASE_EPS, BASE_FORWARD_INDEX, BASE_YAW_INDEX, JOINT_INDEX, RabActionChunk
 
 
 class RabSourceError(RuntimeError):
@@ -72,21 +72,40 @@ def source_solves_eef(source: Any) -> bool:
     return callable(getattr(source, "solve_eef", None))
 
 
-def validate_chunk(chunk: RabActionChunk, limits: Mapping[str, tuple[float, float]], *, joint_index: Mapping[str, int] = JOINT_INDEX,
-                   max_forward: float, max_yaw_rate: float, max_rows: int) -> str | None:
-    """Return a refusal reason, or None when the chunk is within the benchmark's limits (limits are never clipped)."""
+def validate_chunk(chunk: RabActionChunk, limits: Mapping[str, tuple[float, float]], *, max_forward: float,
+                   max_yaw_rate: float, max_rows: int, previous_base: tuple[float, float] = (0.0, 0.0),
+                   max_accel_step: tuple[float, float] = BASE_ACCEL_STEP) -> str | None:
+    """Return a refusal reason, or None when the chunk respects the benchmark's limits. Nothing is ever clipped.
+
+    The checks are the bridge's own. A refused chunk executes nothing there either, but the bridge's reply names no
+    reason (it never echoes scene-side details), so the harness states the reason here before anything is sent.
+    """
     if len(chunk.rows) > max_rows:
         return f"chunk has {len(chunk.rows)} rows, at most {max_rows} control steps are accepted per call"
+    previous_forward, previous_yaw = float(previous_base[0]), float(previous_base[1])
     for index, row in enumerate(chunk.rows):
-        for name, position in joint_index.items():
+        for name, position in JOINT_INDEX.items():
             bounds = limits.get(name)
             if bounds is None:
                 continue
             low, high = bounds
             if not low <= row[position] <= high:
-                return f"row {index}: {name} target {row[position]:.4f} outside [{low:.4f}, {high:.4f}] (limits are enforced without clipping)"
-        if abs(row[ACTION_SIZE - 2]) > max_forward:
-            return f"row {index}: base forward velocity {row[ACTION_SIZE - 2]:.4f} m/s outside +/-{max_forward} m/s"
-        if abs(row[ACTION_SIZE - 1]) > max_yaw_rate:
-            return f"row {index}: base yaw rate {row[ACTION_SIZE - 1]:.4f} rad/s outside +/-{max_yaw_rate} rad/s"
+                return (f"row {index}: {name} target {row[position]:.4f} outside [{low:.4f}, {high:.4f}] "
+                        "(limits are enforced without clipping)")
+        forward, yaw_rate = row[BASE_FORWARD_INDEX], row[BASE_YAW_INDEX]
+        if abs(forward) > max_forward + 2e-7:
+            return f"row {index}: base forward velocity {forward:.4f} m/s outside +/-{max_forward} m/s"
+        if abs(yaw_rate) > max_yaw_rate + 2e-7:
+            return f"row {index}: base yaw rate {yaw_rate:.4f} rad/s outside +/-{max_yaw_rate} rad/s"
+        moving_forward, turning = abs(forward) > BASE_EPS, abs(yaw_rate) > BASE_EPS
+        if moving_forward and turning:
+            return f"row {index}: the base drives straight or turns in place, not both"
+        for label, value, before, step in (("forward velocity", forward, previous_forward, max_accel_step[0]),
+                                           ("yaw rate", yaw_rate, previous_yaw, max_accel_step[1])):
+            if abs(value - before) > step + 2e-7:
+                return (f"row {index}: base {label} changes by {abs(value - before):.4f} in one control step, at most "
+                        f"{step:.4f} (accelerate with a ramp)")
+        if (moving_forward and abs(previous_yaw) > BASE_EPS) or (turning and abs(previous_forward) > BASE_EPS):
+            return f"row {index}: send a zero base command before switching between straight motion and turning"
+        previous_forward, previous_yaw = forward, yaw_rate
     return None
