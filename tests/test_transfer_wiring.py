@@ -25,14 +25,20 @@ def test_suite_dispatch_and_arguments() -> None:
     from captain_harness.server import env_server
 
     names = {suite: getattr(env_server.episode_builder(suite), "__name__", None)
-             for suite in ("robotwin2_sim", "robodojo_sim", "simplerenv_sim", "capgym_stack", "hardware_real", "libero_goal")}
+             for suite in ("robotwin2_sim", "robodojo_sim", "simplerenv_sim", "capgym_stack", "hardware_real",
+                           "robotagentbench", "robotagentbench_mock", "libero_goal")}
     assert names == {"robotwin2_sim": "build_robotwin_episode", "robodojo_sim": "build_robodojo_episode",
                      "simplerenv_sim": "build_simplerenv_episode", "capgym_stack": "build_capgym_episode",
-                     "hardware_real": "build_hardware_episode", "libero_goal": None}
+                     "hardware_real": "build_hardware_episode", "robotagentbench": "build_robotagentbench_episode",
+                     "robotagentbench_mock": "build_robotagentbench_episode", "libero_goal": None}
     args = env_server.build_parser().parse_args(
         ["--suite", "robotwin2_sim", "--task-id", "0", "--output-dir", "/tmp/x", "--robotwin-config", "c.json",
-         "--robotwin-task", "t.json", "--hardware-driver", "pkg.mod:make"])
+         "--robotwin-task", "t.json", "--hardware-driver", "pkg.mod:make",
+         "--rab-source", "pkg.rab:make", "--rab-config", "rab.json", "--rab-task", "rab_task.json",
+         "--rab-max-image-side", "640", "--rab-max-retries", "2"])
     assert str(args.robotwin_config) == "c.json" and args.hardware_driver == "pkg.mod:make"
+    assert args.rab_source == "pkg.rab:make" and str(args.rab_config) == "rab.json" and str(args.rab_task) == "rab_task.json"
+    assert args.rab_max_image_side == 640 and args.rab_max_retries == 2
 
 
 def _task_markdown(**info):

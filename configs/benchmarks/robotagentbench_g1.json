@@ -1,0 +1,81 @@
+{
+ "robot": "RobotAgentBench AgiBot G1 (mobile dual-arm household robot, Isaac Sim)",
+ "primary_arm": "right",
+ "robotagentbench": {
+  "root": "${ROBOTAGENTBENCH_ROOT}",
+  "python": "${ROBOTAGENTBENCH_PYTHON:-python3}",
+  "worker_module": "simulation.worker",
+  "gpu": 0,
+  "navigation_packet": "openend.native_map_only.v1"
+ },
+ "control": {
+  "control_frequency_hz": 20,
+  "max_steps_per_call": 600,
+  "base_max_forward_m_s": 0.18,
+  "base_max_yaw_rate_rad_s": 0.25,
+  "enforce_limits_without_clipping": true
+ },
+ "cameras": {
+  "head": {
+   "role": "head",
+   "size": [
+    1280,
+    800
+   ],
+   "depth": false
+  },
+  "left": {
+   "role": "wrist_left",
+   "size": [
+    848,
+    480
+   ],
+   "depth": false
+  },
+  "right": {
+   "role": "wrist_right",
+   "size": [
+    848,
+    480
+   ],
+   "depth": false
+  }
+ },
+ "navigation_map": {
+  "role": "map",
+  "resolution_m": 0.04,
+  "read_only": true,
+  "static_geometry_only": true
+ },
+ "joint_limits": {
+  "torso_lift_joint": [
+   0.0,
+   0.55
+  ],
+  "waist_pitch_joint": [
+   0.0,
+   1.5707963267948966
+  ],
+  "head_yaw_joint": [
+   -1.5707963267948966,
+   1.5707963267948966
+  ],
+  "head_pitch_joint": [
+   -0.349,
+   0.524
+  ],
+  "left_gripper_joint": [
+   0.0,
+   0.7853981633974483
+  ],
+  "right_gripper_joint": [
+   0.0,
+   0.7853981633974483
+  ]
+ },
+ "notes": [
+  "Arm joint limits are enforced on the benchmark worker side unless added under joint_limits for the specific AgiBot G1 model.",
+  "Uses only RobotAgentBench's official public observation fields (3 RGB cameras, explored static navigation map, measured robot state, instruction, public context); evaluator private_geometry, target_bindings, safety_events, task_state and process_scores stay host-only.",
+  "TASK.md differs from the frozen LIBERO template because this backend has no CaP-X perception services or LIBERO completion gate; released CaPtain-4B checkpoints are off-distribution."
+ ]
+}

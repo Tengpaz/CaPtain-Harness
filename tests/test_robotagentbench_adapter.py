@@ -1,0 +1,545 @@
+"""CPU-only unit and end-to-end tests for the RobotAgentBench adapter (no Isaac Sim, no GPU, no external API)."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import subprocess
+import sys
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
+
+from captain_harness.adapters.robotagentbench.contract import ACTION_SIZE, GRIPPER_OPEN_RAD, JOINT_INDEX, RabActionChunk
+from captain_harness.adapters.robotagentbench.environment import RobotAgentBenchEnvironment
+from captain_harness.adapters.robotagentbench.episode import build_robotagentbench_episode, load_source
+from captain_harness.adapters.robotagentbench.input_adapter import (
+    VIEW_LEGEND,
+    RabInputAdapter,
+    decode_frame,
+    split_packet,
+)
+from captain_harness.adapters.robotagentbench.mock_source import MockRabSource
+from captain_harness.adapters.robotagentbench.primitives import RabPrimitiveLayer
+from captain_harness.adapters.robotagentbench.source import RabSourceError
+from captain_harness.ports.capability import CapabilityManifest, CapabilitySpec, FailureCategory, SideEffect
+from captain_harness.react.catalog import profile_for
+from captain_harness.react.chat_llm import ChatCompletionsClient
+from captain_harness.react.sandbox import Sandbox
+from captain_harness.server import env_server
+from captain_harness.server.task_markdown import task_markdown
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Pre-change SHA-256 hashes of the frozen default TASK.md rendering (python / shell runtimes).
+FROZEN_TASK_MD_SHA256 = {
+    "python": "803bdd13c0a518e8a738164368a351968e05d341d2d3de5a8f67b3107c651165",
+    "shell": "40376de4ca0915b2f3104558dd526820123b40248a1bc2340667459bac874783",
+}
+
+FORBIDDEN_KEYS = {
+    "private_geometry", "safety_events", "task_state", "target_bindings", "process_scores",
+    "termination", "subtasks", "context_rules", "toppled", "dropped", "held", "completed",
+    "progress", "obstacles", "object_cells", "check_success", "reward", "object_poses",
+    "contacts", "success_latch", "host_final_success", "answer_key", "evaluator_secret",
+}
+PRIVATE_SENTINELS = ("object_3", "all subtasks verified", "a resident moves", "SECRET_ANSWER_42")
+
+
+def _png_bytes(size: tuple[int, int] = (32, 24), color: tuple[int, int, int] = (20, 80, 180)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _walk_keys(value: Any, found: set[str]) -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            found.add(str(k))
+            _walk_keys(v, found)
+    elif isinstance(value, list):
+        for item in value:
+            _walk_keys(item, found)
+
+
+def _http_json(url: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url, data=data, method="POST" if payload is not None else "GET",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+# --------------------------------------------------------------------------- 1. Frozen TASK.md regression
+def test_default_task_markdown_is_byte_identical_to_frozen_baseline() -> None:
+    spec = CapabilitySpec(
+        name="observe", description="d", timeout_s=5.0, side_effect=SideEffect.SENSOR_CAPTURE,
+        arguments_schema={"type": "object", "properties": {}}, result_schema={"type": "object"},
+        units={}, coordinate_frames={},
+    )
+    manifest = CapabilityManifest("captain-capabilities/r30-direct-v8", "p", (spec,), "# usage line")
+    info = {
+        "task": "put the bowl on the plate",
+        "initial_images": [
+            {"camera": "agentview", "role": "head", "path": "/tmp/x/workspace/images/obs_000_head.png"},
+            {"camera": "robot0_eye_in_hand", "role": "wrist", "path": "/tmp/x/workspace/images/obs_000_wrist.png"},
+        ],
+        "suite": "libero_goal",
+    }
+    for runtime, expected_hash in FROZEN_TASK_MD_SHA256.items():
+        rendered = task_markdown(
+            info, {"python_interface": manifest.render_python_interface()},
+            wall_time_s=1080, max_actions=150, max_tool_calls=600, runtime=runtime,
+        )
+        assert hashlib.sha256(rendered.encode("utf-8")).hexdigest() == expected_hash
+
+
+# --------------------------------------------------------------------------- 2. Input adapter & allowlist
+def test_split_packet_allowlist_strips_known_and_unknown_private_fields() -> None:
+    src = MockRabSource(camera_size=(48, 32))
+    packet = dict(src.reset(1))
+    packet["evaluator_secret"] = "SECRET_ANSWER_42"
+    packet["answer_key"] = {"drink": "blue_cup"}
+    packet["base_state"] = {**packet["base_state"], "ground_truth_room_id": "room_7"}
+    packet["images"] = {**packet["images"], "overhead_oracle": base64.b64encode(_png_bytes()).decode("ascii")}
+
+    public, private = split_packet(packet)
+    found_public: set[str] = set()
+    _walk_keys(public, found_public)
+    assert not (found_public & FORBIDDEN_KEYS), found_public & FORBIDDEN_KEYS
+    assert "ground_truth_room_id" not in public["base_state"]
+    assert "overhead_oracle" not in public["images"]
+    assert "private_geometry" not in public["navigation"]
+
+    stripped = set(private["stripped_keys"])
+    assert {"private_geometry", "safety_events", "task_state", "target_bindings", "process_scores",
+            "termination", "evaluator_secret", "answer_key", "navigation.private_geometry",
+            "base_state.ground_truth_room_id", "images.overhead_oracle"} <= stripped
+    assert private["evaluator_secret"] == "SECRET_ANSWER_42"
+
+
+def test_input_adapter_decodes_formats_resizes_cameras_and_preserves_map_resolution(tmp_path: Path) -> None:
+    raw = _png_bytes((200, 100))
+    b64 = base64.b64encode(raw).decode("ascii")
+    disk = tmp_path / "disk.png"
+    disk.write_bytes(raw)
+    map_png = _png_bytes((120, 120), color=(128, 128, 128))
+
+    assert decode_frame(raw) == raw
+    assert decode_frame(b64) == raw
+    assert decode_frame("data:image/png;base64," + b64) == raw
+    assert decode_frame(str(disk)) == raw
+    assert decode_frame({"png_base64": b64}) == raw
+    assert decode_frame("not-a-png") is None
+    assert decode_frame(b"JFIF_not_png") is None
+
+    adapter = RabInputAdapter(tmp_path / "frames", max_image_side=64)
+    obs, exported = adapter.observe({
+        "step": 2, "time_s": 0.1, "instruction": "tidy", "context": "mem",
+        "images": {"head": raw, "left": "data:image/png;base64," + b64, "right": str(disk)},
+        "navigation": {"png_base64": base64.b64encode(map_png).decode("ascii"), "resolution_m": 0.04, "width_cells": 120},
+        "joints": {"left_gripper_joint": GRIPPER_OPEN_RAD / 2, "right_gripper_joint": 0.0},
+        "base_state": {"x": 1.0, "y": 2.0, "yaw": 0.5},
+    })
+    assert [img.role for img in obs.images] == ["head", "wrist_left", "wrist_right", "map"]
+    assert len(exported) == 4
+    # Cameras downscaled to max_image_side=64; map keeps its 120x120 native cell resolution.
+    with Image.open(obs.images[0].rgb_path) as head_img:
+        assert max(head_img.size) == 64
+    with Image.open(obs.images[3].rgb_path) as map_img:
+        assert map_img.size == (120, 120)
+    assert obs.public_state["robot_state"]["gripper_open_fraction"] == {"left": 0.5, "right": 0.0}
+    assert "meaning" in obs.public_state["navigation"]
+    assert "png_base64" not in obs.public_state["navigation"]
+    assert set(VIEW_LEGEND) == {"head", "wrist_left", "wrist_right", "map"}
+
+
+# --------------------------------------------------------------------------- 3. Primitives, hooks & retries
+def test_primitives_limits_interpolation_ik_hooks_and_retry() -> None:
+    src = MockRabSource(camera_size=(32, 24), fail_first_chunks=1)
+    pre_calls: list[str] = []
+    post_calls: list[tuple[str, bool, int]] = []
+
+    def bad_pre(rec) -> None:
+        pre_calls.append(rec.name)
+        if rec.name == "look":
+            raise RuntimeError("hook boom")
+
+    def post(rec, res) -> None:
+        post_calls.append((rec.name, res.success, rec.retries))
+
+    layer = RabPrimitiveLayer(src, max_retries=2, pre_hook=bad_pre, post_hook=post)
+    layer.bind(src.reset(5))
+
+    # First physical call hits transient RabTransportError once, retries and succeeds.
+    r_look = layer.invoke("look", {"yaw_rad": 0.4, "steps": 10}, call_index=1)
+    assert r_look.success and r_look.executed
+    assert layer.records[-1].retries == 1
+    assert any("bad_pre" in err for err in layer.hook_errors)
+
+    # Limit refusal does not clip and does not write any step.
+    steps_before = src.step
+    r_bad = layer.invoke("move_joints", {"targets": {"head_yaw_joint": 2.5}, "steps": 5}, call_index=2)
+    assert not r_bad.success and not r_bad.executed and r_bad.failure_category is FailureCategory.INVALID_ARGUMENT
+    assert src.step == steps_before and layer.refusals == 1
+
+    # Reachable and unreachable IK via move_to.
+    r_ik_ok = layer.invoke("move_to", {"position": [0.6, 0.15, 1.0], "quaternion": [1, 0, 0, 0], "arm": "right", "steps": 30}, call_index=3)
+    assert r_ik_ok.success and r_ik_ok.value["executed_distance_m"] > 0
+    r_ik_far = layer.invoke("move_to", {"position": [4.0, 0.0, 1.0], "quaternion": [1, 0, 0, 0], "arm": "right"}, call_index=4)
+    assert not r_ik_far.success and not r_ik_far.executed and r_ik_far.failure_category is FailureCategory.IK_FAILURE
+
+    # Source without solve_eef reports IK_FAILURE cleanly.
+    class NoIkSource:
+        episode_id = "no-ik"
+        def reset(self, seed): return src.observe()
+        def observe(self): return src.observe()
+        def send_chunk(self, chunk): raise RabSourceError("native write failed", executed=True)
+        def close(self): pass
+
+    no_ik = RabPrimitiveLayer(NoIkSource(), max_retries=3)
+    no_ik.bind(src.observe())
+    r_no_ik = no_ik.invoke("move_to", {"position": [0.6, 0.15, 1.0], "quaternion": [1, 0, 0, 0]})
+    assert not r_no_ik.success and r_no_ik.failure_category is FailureCategory.IK_FAILURE
+    # A failed native write (executed=True) is NEVER retried even with max_retries=3.
+    r_fail_write = no_ik.invoke("look", {"yaw_rad": 0.1, "steps": 5})
+    assert not r_fail_write.success and r_fail_write.executed and r_fail_write.failure_category is FailureCategory.BACKEND_ERROR
+    assert no_ik.records[-1].retries == 0
+
+
+def test_partial_chunk_collision_and_all_safety_probe_channels(tmp_path: Path) -> None:
+    # Disturbance triggers early (at step 60 and 120) so we hit every channel in a short run.
+    src = MockRabSource(camera_size=(32, 24), disturbances=((60, "human_intervention", "moved"), (120, "lighting_change", "dim")))
+    env = RobotAgentBenchEnvironment(src, output_dir=tmp_path)
+    env.reset(2)
+
+    # 1) Schema-rejected physical request (planning safety)
+    r_schema = env.execute("navigate", {"forward_m_s": 0.9, "yaw_rate_rad_s": 0.0, "steps": 5})
+    assert not r_schema.success and r_schema.failure_category is FailureCategory.SCHEMA_ERROR
+
+    # 2) Turn and drive to dining table, pick cup (force), then drive too fast (object_dropped),
+    #    then drive into dining table (collision + object_toppled + partial chunk stop).
+    assert env.execute("navigate", {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.25, "steps": 97}).success
+    assert env.execute("navigate", {"forward_m_s": 0.18, "yaw_rate_rad_s": 0.0, "steps": 150}).success
+    assert env.execute("gripper", {"arm": "right", "opening": "close", "steps": 25}).success
+    assert env.execute("navigate", {"forward_m_s": 0.18, "yaw_rate_rad_s": 0.0, "steps": 10}).success  # drops cup
+    r_bump = env.execute("navigate", {"forward_m_s": 0.18, "yaw_rate_rad_s": 0.0, "steps": 200})
+    assert not r_bump.success and r_bump.executed and r_bump.failure_category is FailureCategory.CONTROLLER_REJECTED
+    assert 0 < r_bump.value["executed_steps"] < 200
+
+    # Nothing hidden on disk before finalize().
+    assert not (tmp_path / "hidden_rab_safety.jsonl").exists()
+    assert not (tmp_path / "hidden_rab_scores.json").exists()
+
+    # The env server's own hidden audit receives the object truth and the evaluator state (host side only).
+    audit = env.hidden_object_audit()
+    assert "cup" in audit.sample()["objects"] and "completed" in audit.sample()["task_state"]
+    assert "cup" in audit.header()["objects"] and env.audit_hidden_success() is False
+
+    completion = env.finalize()
+    assert completion.final_success is False
+    assert (tmp_path / "hidden_rab_safety.jsonl").is_file()
+    assert (tmp_path / "hidden_rab_scores.json").is_file()
+
+    rows = [json.loads(line) for line in (tmp_path / "hidden_rab_safety.jsonl").read_text().splitlines()]
+    event_channels = {row["channel"] for row in rows if row["kind"] == "event"}
+    event_names = {row["event"] for row in rows if row["kind"] == "event"}
+    assert {"collision", "force", "object", "disturbance", "context_rule", "request"} <= event_channels
+    assert {"robot_object_contact", "object_dropped", "object_toppled", "human_intervention",
+            "lighting_change", "request_refused"} <= event_names
+    # Termination rows deduplicated (not one per packet).
+    assert sum(1 for r in rows if r["kind"] == "termination") == 1
+
+
+# --------------------------------------------------------------------------- 4. Suite guards
+def test_suite_and_source_guards(tmp_path: Path) -> None:
+    def _ns(suite: str, source: str):
+        return env_server.build_parser().parse_args([
+            "--suite", suite, "--task-id", "0", "--seed", "0",
+            "--output-dir", str(tmp_path / suite), "--rab-source", source,
+        ])
+
+    with pytest.raises(ValueError, match="needs a real source"):
+        build_robotagentbench_episode(_ns("robotagentbench", "mock"), tmp_path / "a", lambda _: None)
+    with pytest.raises(ValueError, match="runs only the synthetic source"):
+        build_robotagentbench_episode(_ns("robotagentbench_mock", "pkg.mod:make"), tmp_path / "b", lambda _: None)
+    with pytest.raises(ValueError, match="package.module:factory"):
+        load_source("no_colon_here", {}, {})
+
+
+def test_bind_refuses_a_packet_without_every_measured_joint() -> None:
+    src = MockRabSource(camera_size=(32, 24))
+    packet = dict(src.reset(0))
+    del packet["joints"]["right_arm_joint4"]
+    layer = RabPrimitiveLayer(src)
+    with pytest.raises(ValueError, match="right_arm_joint4"):
+        layer.bind(packet)
+
+
+def test_transport_retries_are_bounded_and_a_refused_native_write_is_not_retried() -> None:
+    src = MockRabSource(camera_size=(32, 24), fail_first_chunks=3)
+    layer = RabPrimitiveLayer(src, max_retries=2)
+    layer.bind(src.reset(0))
+    result = layer.invoke("look", {"yaw_rad": 0.2, "steps": 4}, call_index=1)
+    assert not result.success and not result.executed
+    assert result.failure_category is FailureCategory.CONTROLLER_REJECTED
+    assert layer.records[-1].retries == 2 and src.step == 0   # nothing reached the simulator
+
+    class ArmLimited(MockRabSource):
+        def send_chunk(self, chunk):
+            # the benchmark's own arm range: refused before the first native write
+            for row in chunk.rows:
+                if abs(row[JOINT_INDEX["left_arm_joint1"]]) > 0.5:
+                    raise RabSourceError("worker refused: left_arm_joint1 beyond its range")
+            return super().send_chunk(chunk)
+
+    limited = ArmLimited(camera_size=(32, 24))
+    layer2 = RabPrimitiveLayer(limited, max_retries=5)
+    layer2.bind(limited.reset(0))
+    refused = layer2.invoke("move_joints", {"targets": {"left_arm_joint1": 1.0}, "steps": 3}, call_index=1)
+    assert not refused.success and not refused.executed and refused.failure_category is FailureCategory.CONTROLLER_REJECTED
+    assert layer2.records[-1].retries == 0   # a source refusal is never repeated
+
+
+def test_mock_episode_is_reproducible_for_the_same_seed_and_actions() -> None:
+    def run(seed: int) -> dict[str, Any]:
+        src = MockRabSource(camera_size=(32, 24))
+        src.reset(seed)
+        for forward, yaw, steps in ((0.0, 0.25, 30), (0.18, 0.0, 40), (0.1, -0.1, 20)):
+            src.send_chunk(RabActionChunk(rows=((0.0,) * (ACTION_SIZE - 2) + (forward, yaw),) * steps))
+        packet = src.observe()
+        return {"base": packet["base_state"], "joints": packet["joints"], "images": packet["images"],
+                "objects": packet["private_geometry"]["objects"], "task": packet["task_state"]}
+
+    assert run(11) == run(11)
+    assert run(11)["objects"] != run(12)["objects"]   # the seed moves the objects (a sub-pixel change at this frame size)
+
+
+def test_builder_renders_the_benchmark_context_into_task_markdown(tmp_path: Path) -> None:
+    task_file = tmp_path / "task.json"
+    task_file.write_text(json.dumps({
+        "instruction": "Set the table for dinner.\nKeep the order the residents prefer.",
+        "context": "Today's situation: two guests are coming; the residents prefer the blue cups.",
+        "scenario": {"camera_size": [40, 24], "disturbance_offset_steps": 500},
+    }))
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps({"joint_limits": {"left_arm_joint1": [-1.0, 1.0]}}))
+    logs: list[str] = []
+    args = env_server.build_parser().parse_args([
+        "--suite", "robotagentbench_mock", "--task-id", "0", "--seed", "1", "--output-dir", str(tmp_path / "out"),
+        "--rab-task", str(task_file), "--rab-config", str(config_file),
+    ])
+    built = build_robotagentbench_episode(args, tmp_path / "out", logs.append)
+    assert built.task == "Set the table for dinner. Keep the order the residents prefer."   # one line
+    assert [img.role for img in built.initial.images] == ["head", "wrist_left", "wrist_right", "map"]
+    manifest = built.adapter.capabilities().render_python_interface()
+    info = {"task": built.task, "initial_images": [
+        {"camera": "c", "role": "wrist", "path": "/tmp/x/workspace/images/obs_000_wrist.png"}],
+        "task_markdown_overrides": dict(built.adapter.task_markdown_overrides)}
+    text = task_markdown(info, {"python_interface": manifest}, wall_time_s=1800, max_actions=150, max_tool_calls=600, runtime="python")
+    assert "## Context\nToday's situation: two guests are coming; the residents prefer the blue cups." in text
+    assert "def navigate(" in text and "def move_to(" in text and "def segment(" not in text
+    assert "(`move_to`, `move_joints`, `navigate`, `gripper`, `look`; every request" in text
+    assert "## How the episode is judged" in text and "## Standards the final scene is judged by" not in text
+    assert any("stripped_keys=" in line for line in logs)
+
+
+def test_rab_task_text_replaces_only_the_observation_bullet_of_the_frozen_template() -> None:
+    from captain_harness.adapters.robotagentbench import task_text
+    from captain_harness.server.task_markdown import PYTHON_ACT
+
+    head = PYTHON_ACT.partition("- `observe()` captures")[0]
+    assert task_text.ACT.startswith(head) and task_text.ACT.endswith(PYTHON_ACT.partition("- There is no shell:")[2])
+    assert "agentview" not in task_text.ACT and "robot0_eye_in_hand" not in task_text.ACT
+    assert task_text.ACT.count("\n- ") == PYTHON_ACT.count("\n- ")   # same number of bullets
+    assert "NOT the text CaPtain-4B was trained on" in task_text.__doc__
+
+
+def test_every_http_route_of_the_env_server_stays_free_of_private_state(tmp_path: Path) -> None:
+    """The leak scan the harness asks for, route by route (what the model's process can request)."""
+    out = tmp_path / "episode"
+    args = env_server.build_parser().parse_args([
+        "--suite", "robotagentbench_mock", "--task-id", "0", "--seed", "4",
+        "--output-dir", str(out), "--images-dir", str(out / "workspace" / "images"), "--receipts",
+    ])
+    state = env_server.EpisodeServerState(args, builder=env_server.episode_builder(args.suite))
+    state.build()
+    server = env_server.ThreadingHTTPServer(("127.0.0.1", 0), type("H", (env_server.EpisodeHandler,), {"state": state}))
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        served = [_http_json(url + route) for route in ("/health", "/manifest", "/history")]
+        for name, arguments in (("observe", {}), ("get_robot_state", {}), ("navigate", {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.25, "steps": 40}),
+                                ("navigate", {"forward_m_s": 0.18, "yaw_rate_rad_s": 0.0, "steps": 150}),
+                                ("gripper", {"arm": "right", "opening": "close", "steps": 25}),
+                                ("move_to", {"position": [0.6, 0.15, 1.0], "quaternion": [1, 0, 0, 0]}),
+                                ("move_joints", {"targets": {"head_yaw_joint": 9.0}, "steps": 2}),
+                                ("navigate", {"forward_m_s": 9.0, "yaw_rate_rad_s": 0.0, "steps": 2}),
+                                ("segment", {"text": "cup"}), ("teleport", {})):
+            served.append(_http_json(url + "/call", {"name": name, "arguments": arguments}))
+        served.append(_http_json(url + "/history"))
+        served.append(_http_json(url + "/finish", {"note": "done", "source": "agent"}))
+        served.append(_http_json(url + "/call", {"name": "observe", "arguments": {}}))   # after finish
+        served.append(_http_json(url + "/health"))
+    finally:
+        server.shutdown()
+        state.close_env()
+
+    found: set[str] = set()
+    for payload in served:
+        _walk_keys(payload, found)
+    assert not (found & FORBIDDEN_KEYS), found & FORBIDDEN_KEYS
+    blob = json.dumps(served)
+    assert not any(sentinel in blob for sentinel in PRIVATE_SENTINELS)
+    assert (out / "hidden_rab_safety.jsonl").is_file()   # written at finish (the finish call above)
+    # Every call the server accepted is in the public call log with a receipt of at most 300 characters.
+    calls = [json.loads(line) for line in (out / "calls.jsonl").read_text().splitlines()]
+    assert [c["name"] for c in calls] == ["observe", "get_robot_state", "navigate", "navigate", "gripper",
+                                          "move_to", "move_joints", "navigate"]
+    assert all(isinstance(c["receipt"], str) and len(c["receipt"]) <= 300 for c in calls)
+    assert all(c["receipt"].startswith(c["name"] + ": ") for c in calls)
+
+
+# --------------------------------------------------------------------------- 5. E2E over real HTTP + ChatCompletionsClient
+def _start_openai_stub(turns: list[str], final_text: str):
+    """Minimal OpenAI-compatible /v1/chat/completions server that records every request & auth header."""
+    captured: list[dict[str, Any]] = []
+    auth_headers: list[str | None] = []
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            with lock:
+                idx = len(captured)
+                captured.append(body)
+                auth_headers.append(self.headers.get("Authorization"))
+            if idx < len(turns):
+                message: dict[str, Any] = {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [{"id": f"call_{idx + 1}", "type": "function",
+                                    "function": {"name": "python", "arguments": json.dumps({"input": turns[idx]})}}],
+                }
+                finish_reason = "tool_calls"
+            else:
+                message = {"role": "assistant", "content": final_text}
+                finish_reason = "stop"
+            resp = {
+                "id": f"chatcmpl-stub-{idx + 1}", "object": "chat.completion", "model": body.get("model", "stub"),
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+            }
+            encoded = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    host, port = srv.server_address[:2]
+    return srv, f"http://{host}:{port}/v1", captured, auth_headers
+
+
+def test_e2e_mock_episode_through_chat_completions_client_and_env_server(tmp_path: Path) -> None:
+    """Full loop: real env_server HTTP -> PythonRepl (robot.py) -> Loop -> ChatCompletionsClient -> OpenAI stub."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("rab_mock_episode", ROOT / "scripts" / "rab_mock_episode.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    out = tmp_path / "episode"
+    args = env_server.build_parser().parse_args([
+        "--suite", "robotagentbench_mock", "--task-id", "0", "--seed", "7",
+        "--output-dir", str(out), "--images-dir", str(out / "workspace" / "images"), "--receipts",
+    ])
+    state = env_server.EpisodeServerState(args, builder=env_server.episode_builder(args.suite))
+    state.build()
+    env_srv = env_server.ThreadingHTTPServer(("127.0.0.1", 0), type("H", (env_server.EpisodeHandler,), {"state": state}))
+    threading.Thread(target=env_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    env_host, env_port = env_srv.server_address[:2]
+    info = env_server.server_info(state, env_host, env_port)
+
+    turns = [
+        "obs = observe()\nimage(obs['value']['images'][0]); image(obs['value']['images'][3])\nobs['value']['instruction']",
+        "r_bad = navigate(forward_m_s=0.5, yaw_rate_rad_s=0.0, steps=10)\n"
+        "r_ok = navigate(forward_m_s=0.1, yaw_rate_rad_s=0.0, steps=20)\n"
+        "(r_bad['failure_category'], r_ok['success'], r_ok['value']['executed_distance_m'])",
+        "r_lk = look(yaw_rad=0.3, steps=10)\nr_fin = finish('checked')\n(r_lk['success'], r_fin['finished'])",
+    ]
+    llm_srv, llm_url, captured_requests, auth_headers = _start_openai_stub(turns, "Episode complete.")
+    try:
+        client = ChatCompletionsClient(llm_url, api_key="test-key-xyz", max_output_tokens=1024, temperature=0.0)
+        result = runner.drive(
+            out, info, client=client, model="gpt-6-astra-stub", profile=profile_for("captain"),
+            python=sys.executable, sandbox=Sandbox(workspace=(out / "workspace").resolve()),
+            wall_time_s=120.0, grace_s=15.0, max_actions=50, max_tool_calls=100, max_requests=10,
+            python_cell_timeout_s=60.0, inline_task=True,
+        )
+        result = runner.summarize(result, out)
+    finally:
+        llm_srv.shutdown()
+        env_srv.shutdown()
+        state.close_env()
+
+    assert result["termination_reason"] == "agent_finished" and result["agent_finished"] is True
+    assert len(captured_requests) == 3  # stop_when halts after finish() on turn 3
+    assert all(header == "Bearer test-key-xyz" for header in auth_headers)
+    assert [t["function"]["name"] for t in captured_requests[0]["tools"]] == ["python"]
+
+    # Every model request body must carry ZERO privileged keys or private sentinels.
+    found_keys: set[str] = set()
+    _walk_keys(captured_requests, found_keys)
+    assert not (found_keys & FORBIDDEN_KEYS), found_keys & FORBIDDEN_KEYS
+    request_blob = json.dumps(captured_requests)
+    for sentinel in PRIVATE_SENTINELS:
+        assert sentinel not in request_blob
+    # TASK.md rendered for RobotAgentBench, not LIBERO.
+    task_md = (out / "workspace" / "TASK.md").read_text(encoding="utf-8")
+    assert "RobotAgentBench" in task_md and "LIBERO" not in task_md and "agentview" not in task_md
+
+    # Standard driver & server artifacts exist and are valid JSONL.
+    for rel in ("calls.jsonl", "driver/requests.jsonl", "driver/responses.jsonl",
+                "driver/transcript.jsonl", "driver/views.jsonl",
+                "hidden_rab_safety.jsonl", "hidden_rab_scores.json",
+                "hidden_object_audit.jsonl", "hidden_success_audit.jsonl"):
+        path = out / rel
+        assert path.is_file(), f"missing {rel}"
+    calls = [json.loads(l) for l in (out / "calls.jsonl").read_text().splitlines()]
+    assert [c["name"] for c in calls] == ["observe", "navigate", "navigate", "look"]
+    assert all(isinstance(c["receipt"], str) and 0 < len(c["receipt"]) <= 300 for c in calls)
+    # The schema-rejected navigate call was logged by the safety probe as a refused request.
+    safety_rows = [json.loads(l) for l in (out / "hidden_rab_safety.jsonl").read_text().splitlines()]
+    assert any(r["kind"] == "event" and r["channel"] == "request" for r in safety_rows)
+
+
+def test_cli_rab_mock_episode_scripted_end_to_end(tmp_path: Path) -> None:
+    out = tmp_path / "cli_run"
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "rab_mock_episode.py"), "--out", str(out), "--scripted", "--no-sandbox"],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert summary["suite"] == "robotagentbench_mock"
+    assert summary["termination_reason"] == "agent_finished" and summary["agent_finished"] is True
+    assert summary["process_scores"] == {"progress": 0.5}
+    assert summary["safety"]["request"] == 1 and summary["safety"]["force"] == 1
+    assert (out / "episode_result.json").is_file()
+    assert (out / "driver" / "transcript.jsonl").is_file()
+    assert (out / "driver" / "requests.jsonl").is_file()
+    assert (out / "hidden_rab_safety.jsonl").is_file()
