@@ -153,16 +153,21 @@ def task_markdown(info: Mapping[str, object], manifest: Mapping[str, object], *,
     if runtime not in ("shell", "python"):
         raise ValueError(f"unknown runtime {runtime!r}")
     interface = rewrite_interface(str(manifest["python_interface"]))
-    images = "\n".join(
-        f"- `{Path(i['path']).relative_to(Path(i['path']).parents[1])}` ({i['role']} camera `{i['camera']}`)"
-        for i in info["initial_images"])
     overrides = dict(info.get("task_markdown_overrides") or {})
+    # The four overrides below are opt-in (RobotAgentBench): a backend whose sensors, physical tools or judging
+    # differ from LIBERO supplies its own text. Without them the rendering is unchanged.
+    image_line = overrides.get("image_line_format") or "- `{path}` ({role} camera `{camera}`)"
+    images = "\n".join(
+        image_line.format(path=Path(i['path']).relative_to(Path(i['path']).parents[1]), role=i['role'], camera=i['camera'])
+        for i in info["initial_images"])
     standards_text = STANDARDS
     for old, new in (overrides.get("standards_replace") or {}).items():
         if old not in standards_text:
             raise ValueError(f"standards override target not found: {old[:60]!r}")
         standards_text = standards_text.replace(old, new)
     standards_block = ("\n" + standards_text) if standards else ""
+    if overrides.get("standards_block") is not None:   # a backend's own judging text ("" = no such section)
+        standards_block = ("\n" + str(overrides["standards_block"]).rstrip() + "\n") if standards else ""
     if overrides.get("guide"):  # benchmark guide: short generic procedures (robotwin2 R5), after the standards
         standards_block += "\n" + str(overrides["guide"]).rstrip() + "\n"
     intro = overrides.get("intro")
@@ -170,6 +175,9 @@ def task_markdown(info: Mapping[str, object], manifest: Mapping[str, object], *,
         benchmark = "CaP-Gym Robosuite benchmark" if str(info.get("suite") or "").startswith("capgym_") else "LIBERO benchmark"
         intro = INTRO.replace("LIBERO benchmark", benchmark)
     act = PYTHON_ACT if runtime == "python" else SHELL_ACT
+    if overrides.get("act") is not None:   # a backend's own "How to act" body
+        act = str(overrides["act"])
+    action_tools = overrides.get("physical_action_tools") or "`move_to`, `hold`, `recover`, `release`"
     return f"""# Robot manipulation task
 
 {intro}
@@ -190,7 +198,7 @@ def task_markdown(info: Mapping[str, object], manifest: Mapping[str, object], *,
   environment then scores the final scene state with a hidden success predicate. You will NOT
   receive the verdict, and no further calls are accepted afterwards. Tool-call success is not
   task success; only the final physical state of the scene counts.
-- Budgets: {max_actions} physical actions (`move_to`, `hold`, `recover`, `release`; every request
+- Budgets: {max_actions} physical actions ({action_tools}; every request
   counts, including rejected ones), {max_tool_calls} perception/compute calls, and
   {wall_time_s / 60:.0f} minutes of wall-clock time from the moment the episode started (the
   `budget` field of every result shows what remains). When a budget is exhausted the calls fail;

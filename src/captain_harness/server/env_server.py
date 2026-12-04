@@ -72,7 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite", required=True,
                    help="libero_spatial/object/goal/10/90; with --libero-variant pro|plus any suite of that fork's registry "
                         "(e.g. libero_goal_swap, libero_object_task); transfer benchmarks: robotwin2_sim, robodojo_sim, "
-                        "simplerenv_sim, capgym_{lift,stack,restack,nut,wipe}; real robot: hardware_real")
+                        "simplerenv_sim, capgym_{lift,stack,restack,nut,wipe}; real robot: hardware_real; "
+                        "RobotAgentBench: robotagentbench (real source) or robotagentbench_mock (synthetic episode, CPU)")
     p.add_argument("--libero-variant", choices=("libero", "pro", "plus"), default="libero",
                    help="pro = LIBERO-PRO, plus = LIBERO-plus (forks of the libero package; run this server with the fork's venv)")
     p.add_argument("--libero-checkout", type=Path, default=None, help="fork repository root (default ~/benchmarks/LIBERO-PRO|LIBERO-plus)")
@@ -138,6 +139,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="package.module:factory returning an XR1Driver for the robot (hardware_real)")
     p.add_argument("--hardware-depth-url", default=os.environ.get("CAPTAIN_DEPTH_URL", "http://127.0.0.1:8130"),
                    help="monocular depth service for cameras without a depth sensor (hardware_real)")
+    # RobotAgentBench (suites robotagentbench, robotagentbench_mock): the source is the only seam to the benchmark
+    p.add_argument("--rab-source", default="mock",
+                   help="RobotAgentBench source: 'mock' (synthetic episode, suite robotagentbench_mock) or package.module:factory "
+                        "called as factory(config, task) that returns a RabSource (suite robotagentbench)")
+    p.add_argument("--rab-config", type=Path, default=None, help="RobotAgentBench backend config json (optional, e.g. joint_limits)")
+    p.add_argument("--rab-task", type=Path, default=None, help="RobotAgentBench episode json: instruction, context, mock scenario")
+    p.add_argument("--rab-max-image-side", type=int, default=0,
+                   help="downscale camera frames to this longest side in pixels (0 = keep the benchmark's resolution)")
+    p.add_argument("--rab-max-retries", type=int, default=0,
+                   help="retries of a chunk that never reached the simulator (default 0: a failed native write is never repeated)")
     p.add_argument("--receipts", action="store_true",
                    help="add a one-line `receipt` (outcome + compact measured summary) to every /call result (python-runtime/v1)")
     return p
@@ -161,6 +172,9 @@ def episode_builder(suite: str):
     if suite == "hardware_real":
         from captain_harness.adapters.hardware.episode import build_hardware_episode
         return build_hardware_episode
+    if suite in ("robotagentbench", "robotagentbench_mock"):
+        from captain_harness.adapters.robotagentbench.episode import build_robotagentbench_episode
+        return build_robotagentbench_episode
     return None
 
 
@@ -1000,14 +1014,10 @@ class EpisodeHandler(BaseHTTPRequestHandler):
             self._send(404, {"error": "unknown route"})
 
 
-def serve(state: EpisodeServerState, host: str, port: int, *, idle_exit_s: float) -> None:
-    """Bind, write server.json, serve until /shutdown or idle-after-finish; finish + close on exit."""
-    handler = type("BoundEpisodeHandler", (EpisodeHandler,), {"state": state})
-    server = ThreadingHTTPServer((host, port), handler)
-    server.daemon_threads = True
-    bound_host, bound_port = server.server_address[:2]
+def server_info(state: EpisodeServerState, host: str, port: int) -> dict[str, Any]:
+    """The content of server.json: what a driver needs to find the episode and build the agent workspace."""
     info = {
-        "host": bound_host, "port": bound_port, "url": f"http://{bound_host}:{bound_port}", "pid": os.getpid(),
+        "host": host, "port": port, "url": f"http://{host}:{port}", "pid": os.getpid(),
         "task": state.task_language, "suite": state.args.suite, "task_id": state.args.task_id, "seed": state.args.seed,
         "init_state_index": state.init_state_index,
         "init_state_source": "fresh" if state.args.seed >= 1000 else "official",
@@ -1018,6 +1028,16 @@ def serve(state: EpisodeServerState, host: str, port: int, *, idle_exit_s: float
     overrides = getattr(state.adapter, "task_markdown_overrides", None)
     if overrides:
         info["task_markdown_overrides"] = dict(overrides)
+    return info
+
+
+def serve(state: EpisodeServerState, host: str, port: int, *, idle_exit_s: float) -> None:
+    """Bind, write server.json, serve until /shutdown or idle-after-finish; finish + close on exit."""
+    handler = type("BoundEpisodeHandler", (EpisodeHandler,), {"state": state})
+    server = ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
+    bound_host, bound_port = server.server_address[:2]
+    info = server_info(state, bound_host, bound_port)
     (state.output_dir / "server.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
     state.log(f"listening on {info['url']}")
 
