@@ -306,22 +306,24 @@ Codex worker: Planner, Executor and Verifier in one loop) and acts with the **22
 `finish()`. The episode stays the benchmark's: a launch its own tooling prepared (one of its saved initial
 configurations), its session, scoring, no-progress timeouts, report and shutdown. The harness replaces one thing inside
 the benchmark's own worker, the agent-facing line loop that `execute_native` runs at the end. The replacement drives the
-same admitted session one 20 Hz control interval at a time and serves the scene over a loopback socket to the harness,
-where each arm is an `XR1FacadeEnv` over a MuJoCo twin, as on RoboTwin 2.0 and RoboDojo. **The GPU side has never been
-run** (no GPU machine here); the CPU double runs the whole stack.
+same admitted session one 20 Hz control interval at a time and serves the scene to the harness, over a loopback socket
+or over the server's own stdin and stdout (inside the benchmark's container, which has no network), where each arm is an
+`XR1FacadeEnv` over a MuJoCo twin, as on RoboTwin 2.0 and RoboDojo. **The GPU side has never been run** (no GPU machine
+here); the CPU double runs the whole stack.
 
 | Module | Role |
 |---|---|
-| `scene_server.py` | GPU side, under the benchmark's Isaac Sim Python: admits the launch as the benchmark's `native_worker.execute` does, replaces `serve`, renders RGB-D with the calibration at a control boundary, reads a wrist force and the hands' pads |
-| `scene_loop.py`, `scene.py` | the line loop (token, `init`, one reply per command) and its client `RabScene`: launches the server, resolves the episode's variables, refuses an unset one and a server that ends before it listens |
-| `mock_scene_server.py` | the CPU double: the same lines over a synthetic scene with a ray-cast RGB-D renderer |
+| `scene_server.py` | GPU side, under the benchmark's Isaac Sim Python: admits the launch as the benchmark's `native_worker.execute` does, replaces `serve`, renders RGB-D with the calibration at a control boundary, reads a wrist force and the hands' pads; without `--output` it places the output where the benchmark's own deployment does, and in the benchmark's container it checks the per-run caches as the benchmark's `enter` does |
+| `scene_loop.py`, `scene.py` | the line loop (token, `init`, one reply per command; over a socket, or over pipes with no token) and its client `RabScene`: launches the server, resolves the episode's variables, refuses an unset one and a server that ends before it listens, keeps the benchmark's private result host-side |
+| `mock_scene_server.py` | the CPU double: the same lines over a synthetic scene with a ray-cast RGB-D renderer, as a task or as a room the benchmark ends (`scene.options.room`) |
 | `sim_driver.py` | `ArmDriver`, the facade's driver protocol over the scene, and `fit_frame` (the stack's 512×512 square with exact intrinsics) |
 | `kinematics.py`, `twin.py`, `scripts/rab_export_robot_model.py` | the benchmark's public robot model, read at run time from `ROBOTAGENTBENCH_ROOT` (never vendored: its GenieSim resources are CC BY-NC-SA 4.0), and one arm's MuJoCo twin with the stack's finger convention |
-| `capx_environment.py` | `CapXRobotAgentBenchEnvironmentAdapter`: the RoboTwin CaP-X adapter plus `navigate`, the trunk held where it was measured, a static wrist-force calibration |
-| `capx_episode.py` | the env-server builder: refuses an unmeasured calibration and misnamed cameras before any scene starts |
+| `capx_environment.py` | `CapXRobotAgentBenchEnvironmentAdapter`: the RoboTwin CaP-X adapter plus `navigate`, the trunk held where it was measured, a static wrist-force calibration, and the builder's hook at `finalize` |
+| `capx_episode.py` | the env-server builder: refuses an unmeasured calibration and misnamed cameras before any scene starts; keeps the benchmark's result host-side; tells the model how a room the benchmark ends is scored and ended |
 | `scripts/rab_scene_smoke.py` | the first run on a GPU machine as a program (below) |
-| `configs/benchmarks/robotagentbench_g1_capx.json` | the backend config template |
-| `eval/transfer/robotagentbench/` | the task list, its generator, and the scorer ([`eval/transfer/README.md`](../eval/transfer/README.md)) |
+| `scripts/rab_scene_launch.py` | the benchmark's own container: its `restore` for a task list, and the per-episode command that ends in the scene server (below) |
+| `configs/benchmarks/robotagentbench_g1_capx.json`, `..._docker.json` | the backend config templates: the scene server under Isaac Sim Python, and in the benchmark's container |
+| `eval/transfer/robotagentbench/` | the task lists, their generator, and the scorer ([`eval/transfer/README.md`](../eval/transfer/README.md)) |
 
 **What the agent gets beyond the benchmark's official policy observation.** A run on this backend is a run *with these
 inputs* and is not comparable with the benchmark's RGB-only agents:
@@ -340,21 +342,47 @@ camera, and the full camera frames. The cameras are the stack's two, `agentview`
 intrinsics that match the crop and the resize exactly, because the stack's model-visible text names exactly these two
 cameras and its LIBERO backend fixes that size. The robot's kinematics come from the benchmark's public robot model and
 the hand's geometry from the operator's measurements (below): robot properties, not task state. Hidden state is where it
-is on every backend: the benchmark's private result and the hand readings are written host-side only, and the episode
-directory is hidden from the sandbox. `eval/transfer/run_episode.sh` hides the benchmark's own directories from the
+is on every backend: the benchmark's private result and the hand readings are written host-side only
+(`robotagentbench/benchmark_result.json`, `episode.json`, `hand_geometry.json`), and the episode directory is hidden
+from the sandbox. `eval/transfer/run_episode.sh` hides the benchmark's own directories from the
 sandbox as well (its checkout, runtime, lock, output and launch directories: a launch holds the saved initial state,
 the output the benchmark's private result), and the scene server, which runs the benchmark's code, gets the harness's
 environment without its credentials. **The model-visible text differs from the released template** (TASK.md's intro,
 frame and physical-tool list), so the released CaPtain-4B checkpoints are off-distribution here.
 
-**One episode is one prepared launch.** The benchmark's initial state is a saved configuration (30 per task in its bank)
-inside a launch that its own tooling prepares; nothing is resampled, and the harness's `--seed` is recorded and selects
-nothing. `scene.launch_argv` names the launch; a task's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` for that
+**One episode is one saved instance of the benchmark.** The benchmark's initial state is a saved configuration (30 per
+task in its release of compact initial states, `robotagentbench.compact_initial_states.v1`) that its own `restore`
+writes into a prepared launch; nothing is resampled, and the harness's `--seed` is recorded and selects nothing.
+`scene.launch_argv` names the episode; a task's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` for that
 episode, so one rendered config serves a task list. The scene server refuses an `init` that names another launch, and it
 refuses, before Isaac Sim starts, the eleven standalone tasks the benchmark routes to owners of their own (five
-failure-recovery, four atomic-coffee and two cloth tasks), which keep their own line loop.
-`eval/transfer/robotagentbench/standalone_23.jsonl` holds the other 23. The 23 OpenEnd scenarios go through the generic
-path too; nothing has run one.
+failure-recovery, four atomic-coffee and two cloth tasks), which keep their own line loop. Two task lists, one generator:
+
+| List | Episodes | `rab_launch` is |
+|---|---|---|
+| `eval/transfer/robotagentbench/standalone_23.jsonl` | the 23 standalone tasks that go through the benchmark's generic native execution | a prepared launch of the operator's (`gen_tasks.py $ROBOTAGENTBENCH_ROOT`) |
+| `gen_tasks.py --release <release.json>` | every instance of the release that the same execution serves: those short tasks, the four OpenEnd household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and Task Discovery | the `selection.json` the benchmark's restore writes for it (`$ROBOTAGENTBENCH_LAUNCH_DIR/<task>_e<episode>/selection.json`) |
+
+The second list is read off the release as text, with the routing of the benchmark's own `saved_instance_release.restore._owner`
+(an opt-in test holds the two against each other); the instances on the cloth, failure-recovery and atomic-coffee
+owners are counted apart on stderr.
+
+**Rooms the benchmark ends: OpenEnd, the long tasks, Task Discovery.** These go through the same hook as the short
+tasks, with another result. A short task settles a success flag, and an attempt the agent stops is a scored attempt. A
+room session says itself whether its evaluation is valid: the benchmark ends a room by its own rules (for OpenEnd, 120 s
+of simulation time without a score increase), and an attempt ended before that is `incomplete`, with no settled score.
+The benchmark's own deployment counts such attempts neither as zeros nor as failures, and so does this backend:
+
+- the model is told the rule in its task (`BENCHMARK_ENDED_EPISODE` in `capx_episode.py`): the environment decides when
+  the episode ends, simulation time advances only with control steps (`hold()` is one), `finish()` ends the attempt
+  itself and an attempt ended before the environment has ended the episode settles no score; so when nothing useful is
+  left, hold the pose until the environment ends the episode, then call `finish()`. The timeout in seconds is read from
+  the room's dispatcher, not written in the harness;
+- the benchmark's private result is read from the scene and kept host-side when the harness's episode ended
+  (`at_finish`) and once more after the session was closed (`at_close`); `episode.json` says what the scene said of the
+  episode at `init` (a success flag or points, who ends it, the timeout, where the benchmark's own output went);
+- the harness's `host_final_success` is `False` for every OpenEnd episode, because there is no flag: the scorer reads the
+  kept result instead ([`eval/transfer/README.md`](../eval/transfer/README.md)).
 
 **The bounds of the benchmark's coding-agent trial, and where each lives here.**
 
@@ -432,28 +460,65 @@ python3 eval/transfer/render_config.py configs/benchmarks/robotagentbench_g1_cap
    `eval/run_episode.sh`: `STUDENT_PYTHON`, `POLICY_URL`, `POLICY_MODEL`, `SAM3_URL`, `MOLMO_URL`), then read
    `episode_result.json`, `driver/transcript.jsonl` and `robotagentbench/scene_server.log` of the episode directory.
 5. **The task list**: `python3 eval/transfer/run_jobs.py robotagentbench eval/transfer/robotagentbench/standalone_23.jsonl --out runs/captain-4b/robotagentbench --limit 2`,
-   then without `--limit`. One episode at a time: each holds a GPU from minutes of Isaac Sim start-up to its end.
+   then without `--limit`; the release list (below) the same way, and `eval/transfer/summarize.py robotagentbench <run>`
+   for either. One episode at a time: each holds a GPU from minutes of Isaac Sim start-up to its end.
 
-`ROBOTAGENTBENCH_PYTHON` is the command that starts the scene server: the benchmark's Isaac Sim Python on that machine,
-or a wrapper that runs it in the benchmark's container. The server's paths (`--launch`, `--output`, `--lock-root`) are
-then the container's, and the harness's socket has to reach it (the port is a published loopback one, the token travels
-in the environment). Not tried.
+`ROBOTAGENTBENCH_PYTHON` is the command that starts the scene server: the benchmark's Isaac Sim Python on that machine.
+The server's paths (`--launch`, `--output`, `--lock-root`) are its own on that machine.
+
+**In the benchmark's own container.** The benchmark's deployment restores its saved instances and runs them in a Docker
+image whose containers have no network, so the harness's socket cannot reach a scene server in one. There the scene
+lines travel on the container's stdin and stdout, as the benchmark's own agents reach its worker (`scene.transport:
+stdio`: binary frames, no token). `scripts/rab_scene_launch.py` is the process the harness starts instead of the scene
+server, under the benchmark's *host* Python (the one its `docker_workflow` runs under); it imports the benchmark's
+deployment helpers and changes none of their rules:
+
+```bash
+export RAB_PY=<the benchmark's host Python> RAB_RUNTIME=<its runtime workspace> RAB_RELEASE=<SavedConfigurations/release.json> \
+       ROBOTAGENTBENCH_LAUNCH_DIR=<a directory of your own, outside the runtime and the release's> CAPTAIN_HARNESS=$PWD
+python3 -I eval/transfer/robotagentbench/gen_tasks.py --release "$RAB_RELEASE" > eval/transfer/robotagentbench/release.jsonl
+"$RAB_PY" scripts/rab_scene_launch.py restore --runtime "$RAB_RUNTIME" --release "$RAB_RELEASE" \
+    --tasks eval/transfer/robotagentbench/release.jsonl --output-root "$ROBOTAGENTBENCH_LAUNCH_DIR"   # resumable
+"$RAB_PY" scripts/rab_scene_launch.py describe --selection "$ROBOTAGENTBENCH_LAUNCH_DIR/dinner_e01/selection.json"
+```
+
+`restore` is the benchmark's own `docker_workflow restore`, once per line of the list, into the `selection.json` the
+list's `rab_launch` names. `serve`, which `scene.launch_argv` of `configs/benchmarks/robotagentbench_g1_capx_docker.json`
+names, does for one episode what the benchmark's `configure` and `worker_command` do for its own agents: it checks the
+selection with the benchmark's `selection()`, prepares the image's per-run caches (a CPU-only container), builds the
+benchmark's container command (GPU lock, relocated resources, the per-run overlays, `--network none`, `--interactive`)
+and adds two read-only mounts, the harness checkout and the exported robot model; the command ends in the harness's
+scene server by path, with the arguments the benchmark's worker gets and `--transport stdio`, and the launcher becomes
+the `docker` client, so the end of the harness's episode is the end of the container. Without `scene.output` the
+benchmark's own rule places the output of the run (`docker_workflow.output_root`: an owner's output stays in the
+owner's directory, which differs for short tasks, OpenEnd, Task Discovery and long tasks). The environment needs
+`OMNI_KIT_ACCEPT_EULA=YES`, as the benchmark's own runs do. `RAB_TEMPLATE=robotagentbench_g1_capx_docker.json` makes
+`run_episode.sh` render that template; then `ROBOTAGENTBENCH_PYTHON` is the benchmark's host Python, and
+`[ROBOTAGENTBENCH_IMAGE]`, `[ROBOTAGENTBENCH_DOCKER_HOST]` name its image and Docker socket. The smoke run and the
+calibration above need a scene server reached directly (Isaac Sim Python, or a wrapper): the container path is for
+episodes. An opt-in test holds the command the launcher assembles against the benchmark's own `worker_command` for the
+same selection, Docker doubled. Not run.
 
 **Checked on a CPU.**
 
 ```bash
-.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py                                       # the stack over the double: every capability once, seconds
-ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py    # and over the benchmark's real G1 kinematics
+.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py                                       # the stack over the double: every capability once, over the socket and over pipes; a room the benchmark ends
+ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py    # and over the benchmark's real G1 kinematics, its real OpenEnd control session and SessionHost, its own output rule
 ```
 
 **Not verified, or not done.**
 - Everything Isaac-bound in `scene_server.py` has never been run: the depth annotator's array shape, the intrinsics
   against Kit's aperture policy, the frame and the free-motion baseline of the wrist-force read-back, the hand reading
   (its bounding-box purposes), and that a second render pass leaves the benchmark's own capture unchanged.
-- The scene server inside the benchmark's Docker image, the harness's directory mounted: not tried.
+- The scene server inside the benchmark's Docker image: the launcher's command is the benchmark's own up to the image,
+  and nothing has started a container. The first run has to establish that the image accepts the scene server's path
+  inside it, that the lines survive `docker run --interactive`, and that the container ends with the harness's close.
 - No model has run on it: neither a GPT trial nor a CaPtain checkpoint. The Linux sandbox (bwrap) was not exercised on
   this backend.
-- The eleven tasks on owners of their own and the 23 OpenEnd scenarios are not served.
+- The eleven tasks on owners of their own are not served.
+- The real release's content was not available here: which task ids its four OpenEnd scenarios have, and whether a
+  CaPtain model can end an OpenEnd attempt the way its rule asks (hold until the benchmark ends the room), are open
+  until the first runs on a GPU machine.
 - `track_target` and `compare_object_observations` need OpenCV (`requirements-transfer.txt` declares it); they were not
   run here.
 

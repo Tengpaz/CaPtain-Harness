@@ -26,13 +26,20 @@ Metrics (all host-side; the model never sees them):
   saved initial configurations). Per task (the task list's rab_task_name) and the mean over tasks; an episode whose
   flag was never read is counted under _counts, not as a failure. This backend's input set goes beyond the benchmark's
   official observation (docs/harness.md): the report places no one against the benchmark's published agents.
+  A room the benchmark ends by its own rules (an OpenEnd scenario, a long task, Task Discovery; `kind: room`) has no
+  flag the agent's stop could settle: the benchmark's own result, kept host-side by the builder, says whether its
+  evaluation is valid. `score` is the benchmark's settled total over valid attempts; attempts the agent or the
+  harness's budgets ended before the benchmark did are `invalid` (by the status the benchmark's session gives them),
+  with their running score apart: the benchmark counts them neither as zeros nor as failures, and so does this report.
+  `score_all_invalid_as_zero` is the harness's own aggregate, given next to it. An OpenEnd room has no success flag at
+  all; the other two settle one (`success_over_valid`).
 """
 from __future__ import annotations
 
 import argparse
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -243,30 +250,111 @@ def capbench_report(run: Path) -> dict:
 
 
 # -------------------------------------------------------------------------------------------------------- RobotAgentBench
+RESULT_FILE = Path("robotagentbench") / "benchmark_result.json"     # the builder keeps the benchmark's private result here
+EPISODE_FILE = Path("robotagentbench") / "episode.json"             # ... and what the scene said of the episode at init
+
+
+def _is_room(d: Path, results: list[dict]) -> bool:
+    """A room the benchmark ends by its own rules: its result carries `native_outcome`; when no result was ever read,
+    what the scene said of the episode at init does (a task settles a success flag, and has no flag to read otherwise)."""
+    if any("native_outcome" in result for result in results):
+        return True
+    try:
+        return bool(json.loads((d / EPISODE_FILE).read_text(encoding="utf-8"))["episode"]["benchmark_ends_it"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _mean(values: list) -> float | None:
+    values = [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return round(sum(values) / len(values), 2) if values else None
+
+
+def _kept_results(d: Path) -> list[dict]:
+    """The benchmark's private results the builder kept host-side: as the attempt ended for the harness, then as the
+    session was closed (nothing is kept when the scene never answered)."""
+    try:
+        kept = json.loads((d / RESULT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [kept[stage]["result"] for stage in ("at_finish", "at_close")
+            if isinstance(kept.get(stage), dict) and isinstance(kept[stage].get("result"), dict)]
+
+
+def _room_row(r: dict, results: list[dict]) -> dict:
+    """A room the benchmark ends by its own rules (an OpenEnd scenario, a long task, Task Discovery). The benchmark
+    settles its evaluation only when it ended the room itself; an attempt ended before that is invalid there, which is
+    neither a zero nor a failure. Its running score is reported apart, never as a verdict."""
+    at_finish, at_close = results[0], results[-1]
+    valid = at_finish.get("evaluation_valid") is True
+    outcome = at_finish.get("native_outcome") or {}
+    running = (at_finish.get("last_native_frame") or {}).get("outcome") or {}
+    return {"valid": valid,
+            "score": outcome.get("total_score") if valid else None,
+            "success": at_finish.get("success"),                     # absent in an OpenEnd room
+            "running": None if valid else running.get("total_score"),
+            "status": str(at_close.get("status") or at_finish.get("status")),
+            "reason": at_finish.get("termination_reason"),
+            "elapsed_s": (outcome if valid else running).get("elapsed_s"),
+            "finished": bool(r.get("agent_finished")), "term": r.get("termination_reason")}
+
+
+def _room_task(rs: list[dict]) -> dict:
+    valid = [x for x in rs if x["valid"]]
+    scores = [x["score"] for x in valid]
+    flags = [x["success"] for x in valid if isinstance(x["success"], bool)]
+    return {"n": len(rs), "kind": "room", "valid": len(valid),
+            "invalid": dict(sorted(Counter(x["status"] for x in rs if not x["valid"]).items())),
+            "score": _mean(scores),                                  # the benchmark's settled total, over valid attempts
+            "score_all_invalid_as_zero": _mean(scores + [0.0] * (len(rs) - len(valid))),   # the harness's own aggregate
+            "unsettled_running_score": _mean([x["running"] for x in rs if not x["valid"]]),
+            "success_over_valid": round(100.0 * sum(flags) / len(flags), 1) if flags else None,
+            "elapsed_s": _mean([x["elapsed_s"] for x in valid]),
+            "finish_called": sum(x["finished"] for x in rs),
+            "terminated": sorted({str(x["term"]) for x in rs if x["term"]}),
+            "benchmark_termination": sorted({str(x["reason"]) for x in rs if x["reason"]})}
+
+
 def robotagentbench_report(run: Path) -> dict:
-    rows = defaultdict(list)
-    unreadable = 0
+    tasks, rooms = defaultdict(list), defaultdict(list)
+    unreadable = {"success_flag_unreadable": 0, "benchmark_result_unreadable": 0}
     for d, r, task in episodes(run):
-        if r.get("finalize_error") or r.get("host_final_success") is None:
-            unreadable += 1                  # the flag was never read: neither a policy failure nor a success
+        name = str(task.get("rab_task_name") or d.name)
+        results = _kept_results(d)
+        if not _is_room(d, results):                                 # a task: the benchmark settles a success flag
+            if r.get("finalize_error") or r.get("host_final_success") is None:
+                unreadable["success_flag_unreadable"] += 1          # the flag was never read: neither a failure nor a success
+                continue
+            host = bool(r["host_final_success"])
+            finished = bool(r.get("agent_finished"))
+            tasks[name].append({"host": host, "ever": bool(r.get("host_success_ever")),
+                                "strict": host and finished and not r.get("false_finish"),
+                                "finished": finished, "false_finish": bool(r.get("false_finish")), "term": r.get("termination_reason")})
             continue
-        host = bool(r["host_final_success"])
-        finished = bool(r.get("agent_finished"))
-        rows[str(task.get("rab_task_name") or d.name)].append(
-            {"host": host, "ever": bool(r.get("host_success_ever")), "strict": host and finished and not r.get("false_finish"),
-             "finished": finished, "false_finish": bool(r.get("false_finish")), "term": r.get("termination_reason")})
-    tasks = {}
-    for name, rs in sorted(rows.items()):
+        if not results or r.get("finalize_error"):                  # a room whose result was never read
+            unreadable["benchmark_result_unreadable"] += 1
+            continue
+        rooms[name].append(_room_row(r, results))
+    def task_report(rs: list[dict]) -> dict:
         n, h, s = len(rs), sum(x["host"] for x in rs), sum(x["strict"] for x in rs)
-        tasks[name] = {"n": n, "host": round(100 * h / n, 1), "host_ci95": wilson(h, n), "strict": round(100 * s / n, 1),
-                       "ever": pct(rs, "ever"), "finish_called": sum(x["finished"] for x in rs),
-                       "false_finish": sum(x["false_finish"] for x in rs),
-                       "terminated": sorted({str(x["term"]) for x in rs if x["term"]})}
-    out = dict(tasks)
+        return {"n": n, "host": round(100 * h / n, 1), "host_ci95": wilson(h, n), "strict": round(100 * s / n, 1),
+                "ever": pct(rs, "ever"), "finish_called": sum(x["finished"] for x in rs),
+                "false_finish": sum(x["false_finish"] for x in rs),
+                "terminated": sorted({str(x["term"]) for x in rs if x["term"]})}
+
+    reports = {name: task_report(rs) for name, rs in sorted(tasks.items())}
+    reports.update({name: _room_task(rs) for name, rs in sorted(rooms.items())})
+    out = dict(reports)
     if tasks:
-        out["task_mean_host"] = round(sum(v["host"] for v in tasks.values()) / len(tasks), 1)
-    out["_counts"] = {"tasks": len(tasks), "episodes": sum(v["n"] for v in tasks.values()),
-                      "success_flag_unreadable": unreadable}
+        out["task_mean_host"] = round(sum(reports[name]["host"] for name in tasks) / len(tasks), 1)
+    scored = [v["score"] for v in reports.values() if v.get("kind") == "room" and v["score"] is not None]
+    if scored:
+        out["room_task_mean_score"] = round(sum(scored) / len(scored), 2)
+    out["_counts"] = {"tasks": len(tasks), "episodes": sum(v["n"] for name, v in reports.items() if name in tasks),
+                      "success_flag_unreadable": unreadable["success_flag_unreadable"],
+                      "rooms": len(rooms), "room_episodes": sum(v["n"] for name, v in reports.items() if name in rooms),
+                      "room_valid": sum(v["valid"] for name, v in reports.items() if name in rooms),
+                      "benchmark_result_unreadable": unreadable["benchmark_result_unreadable"]}
     return out
 
 

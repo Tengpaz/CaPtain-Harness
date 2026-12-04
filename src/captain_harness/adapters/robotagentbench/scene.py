@@ -1,4 +1,4 @@
-"""Harness side of the RobotAgentBench scene: one scene-server process, reached over a loopback socket.
+"""Harness side of the RobotAgentBench scene: one scene-server process, reached over a socket or over its own pipes.
 
 The scene server owns the benchmark's admitted episode. On the GPU machine (`scene_server.py`, under the benchmark's
 Isaac Sim Python, in its container or not) it applies joint and base targets for one 20 Hz control interval at a time
@@ -6,10 +6,16 @@ through the benchmark's own session, renders RGB-D with the camera calibration a
 contact force, and hands the benchmark's private result to the host. On a CPU (`mock_scene_server.py`) a synthetic
 scene speaks the same lines. RabScene is the client; `sim_driver.ArmDriver` is what each arm's XR1FacadeEnv talks to.
 
-Transport: a loopback TCP socket with a token, framed like every scene server (`robotwin2/wire.py`: numpy arrays as
-dtype, shape and bytes). A pipe passed to the server would not cross a container boundary; a published loopback port
-does. The server is launched by the operator's command from the backend config and learns port and token from its
-environment, or it is already running and the config says where.
+Transport (`scene.transport`), framed like every scene server (`robotwin2/wire.py`: numpy arrays as dtype, shape and
+bytes):
+- `socket` (the default): a loopback TCP port with a token, for a server on the harness's own network.
+- `stdio`: the server's own stdin and stdout, as the benchmark's agents reach its worker. Its own container command
+  gives the worker no network, so this is the transport inside that container; no token, because a pipe is not
+  reachable from outside the two processes.
+`scene.transport` is the client's side of it; the command names the server's (`--transport stdio`, which the container
+launcher passes itself).
+The server is launched by the operator's command from the backend config, or it is already running and the config says
+where (`scene.connect`).
 
 The episode is the launch the scene server admitted, and that is fixed when the server starts: `scene.launch_argv` names
 it. A task list renders one config for all its episodes, so a task's `rab_launch` replaces `$ROBOTAGENTBENCH_LAUNCH` in
@@ -19,16 +25,20 @@ another one. `scene.launch_argv` carries operator variables, rendered once per r
 and a few the harness resolves when it launches the server for one episode (the launch, the output directory, the robot
 model, the port and the token: `EPISODE_VARIABLES`, written without braces so that the renderer leaves them).
 
-What travels here is more than the benchmark's official policy observation (depth, camera calibration, a wrist
-force, object truth for the host-only audit): that is the declared input set of this backend, see docs/harness.md.
+What travels here is more than the benchmark's official policy observation (depth, camera calibration, a wrist force):
+that is the declared input set of this backend, see docs/harness.md. The benchmark's private result stays on the host:
+`record_result` keeps it in the episode directory, which the sandbox does not see.
 """
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
 import secrets
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -38,7 +48,7 @@ import numpy as np
 from captain_harness.adapters.robotwin2 import wire
 from .kinematics import RobotModel
 
-from .scene_loop import PORT_ENV, ROBOT_DIR_ENV, TOKEN_ENV  # noqa: E402  (names shared with the servers)
+from .scene_loop import PORT_ENV, ROBOT_DIR_ENV, TOKEN_ENV, Pipe  # noqa: E402  (names shared with the servers)
 
 STARTUP_TIMEOUT_S = 600.0     # Isaac Sim takes minutes to come up
 ATTEMPT_S = 2.0               # one connection window of `_await`; the process is checked between two
@@ -65,15 +75,16 @@ def _without_credentials(env: Mapping[str, str]) -> dict[str, str]:
 
 
 class RabScene:
-    """The scene of one episode, reached over a socket."""
+    """The scene of one episode, reached over its server's lines."""
 
     def __init__(self, config: Mapping, task: Mapping, *, seed: int, log_path: Path | None = None,
-                 robot_dir: Path | None = None) -> None:
+                 robot_dir: Path | None = None, result_path: Path | None = None) -> None:
         self.config = config
         self.task = task
         scene = config["scene"]
         self.control_frequency = int(config["control"]["control_frequency_hz"])
         self.primary = config.get("primary_arm", "right")
+        self._log_path, self._result_path = log_path, result_path
         launch = os.path.expandvars(str(task["rab_launch"])) if task.get("rab_launch") else None
         launch_env = {}
         if robot_dir is not None:      # the GPU server reads the robot model from there and states it back at init
@@ -101,8 +112,20 @@ class RabScene:
         self.instruction = str(info.get("instruction") or "")
         self.context = str(info.get("context") or "")       # the benchmark's public task context (official input)
         self.hand = info.get("hand")            # the scene's reading of both hands' pads (host-only; None without one)
+        self.episode = dict(info.get("episode") or {})   # success flag or points, and who ends it (host-only)
+        self.native_output = info.get("native_output")   # where the benchmark's own output of this run goes
         self.state = info["state"]
         self._frames_cache: tuple[float, dict] | None = None
+
+    def _ended(self) -> str:
+        """Why the lines ended, when the harness started the server: its exit, and the end of its log."""
+        if self._process is None:
+            return ""
+        try:
+            self._process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            return ""
+        return f"\nthe scene server exited with code {self._process.returncode}" + _log_tail(self._log_path)
 
     # ------------------------------------------------------------------ transport
     @staticmethod
@@ -112,42 +135,47 @@ class RabScene:
             where = scene["connect"]
             host, port = str(where.get("host", "127.0.0.1")), int(where["port"])
             token = os.environ.get(str(where.get("token_env", TOKEN_ENV)), "")
-        else:
-            command = [str(value) for value in scene["launch_argv"]]
-            launch_env = dict(launch_env or {})
-            if launch is not None and not any(LAUNCH_PLACEHOLDER.search(value) for value in command):
-                raise ValueError(f"the task names rab_launch {launch!r}, but scene.launch_argv does not use "
-                                 f"${LAUNCH_ENV}: every episode would run the launch of the rendered config")
-            if launch is not None:
-                launch_env[LAUNCH_ENV] = launch          # the task's launch, where the operator's variable was
-            host, port = "127.0.0.1", int(scene.get("port", 0)) or _free_port()
-            token = os.environ.get(TOKEN_ENV) or secrets.token_hex(16)
-            env = {**_without_credentials(os.environ), **launch_env, PORT_ENV: str(port), TOKEN_ENV: token}
-            argv = [_expand(value, env) for value in command]
-            unset = sorted({m.group(1) or m.group(3) for value in argv for m in _VARIABLE.finditer(value)})
-            if unset:
-                raise ValueError("scene.launch_argv names variables that are not set: " + "; ".join(
-                    f"${name} ({EPISODE_VARIABLES[name]})" if name in EPISODE_VARIABLES
-                    else f"${{{name}}} (an operator's variable: render the config, or set it)" for name in unset))
-            log = open(log_path, "ab") if log_path else subprocess.DEVNULL
-            try:
-                process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env)
-            finally:
-                if log is not subprocess.DEVNULL:
-                    log.close()                     # the child keeps its own copy of the descriptor
-            stream = _await(host, port, process, log_path)
+            stream = _open(host, port, STARTUP_TIMEOUT_S)
             _authenticate(stream, token)
-            return stream, process
-        stream = _open(host, port, STARTUP_TIMEOUT_S)
+            return stream, None
+        command = [str(value) for value in scene["launch_argv"]]
+        launch_env = dict(launch_env or {})
+        if launch is not None and not any(LAUNCH_PLACEHOLDER.search(value) for value in command):
+            raise ValueError(f"the task names rab_launch {launch!r}, but scene.launch_argv does not use "
+                             f"${LAUNCH_ENV}: every episode would run the launch of the rendered config")
+        if launch is not None:
+            launch_env[LAUNCH_ENV] = launch          # the task's launch, where the operator's variable was
+        port, token = int(scene.get("port", 0)) or _free_port(), os.environ.get(TOKEN_ENV) or secrets.token_hex(16)
+        env = {**_without_credentials(os.environ), **launch_env, PORT_ENV: str(port), TOKEN_ENV: token}
+        argv = [_expand(value, env) for value in command]
+        unset = sorted({m.group(1) or m.group(3) for value in argv for m in _VARIABLE.finditer(value)})
+        if unset:
+            raise ValueError("scene.launch_argv names variables that are not set: " + "; ".join(
+                f"${name} ({EPISODE_VARIABLES[name]})" if name in EPISODE_VARIABLES
+                else f"${{{name}}} (an operator's variable: render the config, or set it)" for name in unset))
+        with contextlib.ExitStack() as stack:      # the child keeps its own copy of the descriptor
+            log = stack.enter_context(open(log_path, "ab")) if log_path else subprocess.DEVNULL
+            if scene.get("transport") == "stdio":
+                for name in (PORT_ENV, TOKEN_ENV):  # no port and no token: the pipe is the transport
+                    env.pop(name, None)
+                process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env)
+                return Pipe(process.stdout, process.stdin), process
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env)
+        stream = _await("127.0.0.1", port, process, log_path)
         _authenticate(stream, token)
-        return stream, None
+        return stream, process
 
     def rpc(self, cmd: str, **kwargs):
         """One request, one reply. A refused command raises with the server's reason; the reply never reaches the model."""
         wire.send(self._stream, {"cmd": cmd, **kwargs})
-        reply = wire.recv(self._stream)
+        try:
+            reply = wire.recv(self._stream)
+        except EOFError as exc:
+            raise RuntimeError(f"robotagentbench scene {cmd}: the scene server closed its lines" + self._ended()) from exc
         if not reply.get("ok"):
-            raise RuntimeError(f"robotagentbench scene {cmd}: {reply.get('error')}\n{reply.get('traceback', '')}")
+            # the server's reason is the exception, and it may end in a receipt; its traceback is the host's, in the log
+            sys.stderr.write(f"robotagentbench scene {cmd} refused:\n{reply.get('traceback', '')}")
+            raise RuntimeError(f"robotagentbench scene {cmd}: {reply.get('error')}")
         return reply.get("result")
 
     # ------------------------------------------------------------------ state and control
@@ -201,6 +229,27 @@ class RabScene:
         """The benchmark's private result (host side only)."""
         return dict(self.rpc("result"))
 
+    def record_result(self, stage: str) -> dict[str, Any]:
+        """The benchmark's private result, read now and kept host-side under `stage` ("at_finish": when the episode
+        ended for the harness; "at_close": after the session was closed). A task settles a success flag; a room the
+        benchmark ends settles its evaluation only when the benchmark ended it."""
+        result = self.result()
+        self._keep_result(stage, result)
+        return result
+
+    def _keep_result(self, stage: str, result: Mapping[str, Any]) -> None:
+        if self._result_path is None:
+            return
+        kept: dict[str, Any] = {}
+        if self._result_path.exists():
+            try:
+                kept = json.loads(self._result_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                kept = {}
+        kept[stage] = {"episode_id": self.episode_id, "result": dict(result)}
+        self._result_path.parent.mkdir(parents=True, exist_ok=True)
+        self._result_path.write_text(json.dumps(kept, indent=2, default=str) + "\n", encoding="utf-8")
+
     def objects(self) -> dict[str, dict]:
         """Object truth in the world frame for the hidden audit, when the scene offers it."""
         return dict(self.rpc("objects"))
@@ -211,7 +260,7 @@ class RabScene:
 
     def close(self) -> None:
         try:
-            self.rpc("close")
+            self._keep_result("at_close", dict(self.rpc("close")))   # what the benchmark says once its session closed
         except Exception:  # noqa: BLE001 - closing is best effort
             pass
         try:
@@ -219,10 +268,24 @@ class RabScene:
         except OSError:
             pass
         if self._process is not None:
-            try:
-                self._process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
+            _await_exit(self._process)
+
+
+def _await_exit(process: subprocess.Popen, patience_s: tuple[float, float] = (120.0, 30.0)) -> None:
+    """Let the server end as the benchmark does after `close`: its own shutdown, then the simulator's (tens of seconds),
+    so that the GPU is free before the next episode. A server still there is asked by SIGTERM first, which a `docker run`
+    client forwards to its container (a killed client would leave it running), and killed after."""
+    try:
+        process.wait(timeout=patience_s[0])
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    process.terminate()
+    try:
+        process.wait(timeout=patience_s[1])
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def _free_port() -> int:

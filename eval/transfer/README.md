@@ -202,25 +202,37 @@ a sustained press into the table, which the guarded motion primitives do not pro
 
 The backend, its inputs beyond the official observation and the first run on a GPU machine are in
 [docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx). **Nothing on the GPU side
-has been run yet**: the task list and the scorer are wired and tested against the benchmark's own catalog and routing,
-and the whole stack is tested over a CPU double of the scene, but no episode has run in Isaac Sim.
+has been run yet**: the task lists, the container launcher and the scorer are wired and tested against the benchmark's
+own catalog, routing, saved-instance routing and deployment helpers, and the whole stack is tested over a CPU double of
+the scene, but no episode has run in Isaac Sim or in the benchmark's container.
 
-**Protocol.** The benchmark's unit of evaluation is one saved initial configuration (30 per task in its bank, 0.2.17),
-and it is not resampled: an episode is one *prepared launch*, which the benchmark's own tooling writes. The task list has
-one line per launch; a line's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` in the backend config for that
-episode. `robotagentbench/gen_tasks.py` writes the list from the checkout's catalog (read as text, nothing imported):
-the 34 standalone tasks less the 11 the benchmark routes to owners of their own (five failure-recovery, four
-atomic-coffee, two cloth tasks), which the scene server refuses before Isaac Sim starts. `standalone_23.jsonl` is its
-output, one launch per task under `$ROBOTAGENTBENCH_LAUNCH_DIR`; to run more configurations of a task, add lines with a
-distinct `name` and the same `rab_task_name`. The 23 OpenEnd scenarios are not listed.
+**Protocol.** The benchmark's unit of evaluation is one saved initial configuration (30 per task in its release of
+compact initial states), and it is not resampled: an episode is one *prepared instance*. The task list has one line per
+episode; a line's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` in the backend config for that episode.
+`robotagentbench/gen_tasks.py` writes two lists, reading the checkout and the release as text (nothing imported):
+
+- `gen_tasks.py $ROBOTAGENTBENCH_ROOT` → `standalone_23.jsonl`: the 34 standalone tasks less the 11 the benchmark routes
+  to owners of their own (five failure-recovery, four atomic-coffee, two cloth tasks), which the scene server refuses
+  before Isaac Sim starts. One launch per task under `$ROBOTAGENTBENCH_LAUNCH_DIR`, prepared by the benchmark's own
+  tooling; to run more configurations of a task, add lines with a distinct `name` and the same `rab_task_name`.
+- `gen_tasks.py --release <SavedConfigurations/release.json>`: every instance of the release that the same generic
+  native execution serves, one line per task and episode (`dinner_e01`, …): those short tasks, the four OpenEnd
+  household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and Task Discovery. A line's `rab_launch`
+  is the `selection.json` the benchmark's own restore writes for it, `$ROBOTAGENTBENCH_LAUNCH_DIR/<name>/selection.json`,
+  and it records the instance's seed and the release's hash. The instances on the other owners are counted apart.
 
 ```bash
 python3 -I eval/transfer/robotagentbench/gen_tasks.py $ROBOTAGENTBENCH_ROOT > eval/transfer/robotagentbench/standalone_23.jsonl
-export ROBOTAGENTBENCH_LAUNCH_DIR=<the prepared launches> RAB_CONFIG=<the completed backend config>   # and the variables in the header of eval/transfer/run_episode.sh
+export ROBOTAGENTBENCH_LAUNCH_DIR=<the prepared launches, or the restored selections> RAB_CONFIG=<the completed backend config>   # and the variables in the header of eval/transfer/run_episode.sh
 python3 eval/transfer/run_jobs.py robotagentbench eval/transfer/robotagentbench/standalone_23.jsonl --out runs/captain-4b/robotagentbench --limit 2
 python3 eval/transfer/run_jobs.py robotagentbench eval/transfer/robotagentbench/standalone_23.jsonl --out runs/captain-4b/robotagentbench
 python3 eval/transfer/summarize.py robotagentbench runs/captain-4b/robotagentbench
 ```
+
+The release list runs in the benchmark's own container ([docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx)):
+`scripts/rab_scene_launch.py restore` writes its selections (the benchmark's own `restore`, resumable), and
+`RAB_TEMPLATE=robotagentbench_g1_capx_docker.json` makes `run_episode.sh` render the config whose scene command is the
+launcher (`serve`), on the container's stdin and stdout.
 
 **Bounds.** 200 model responses (`--max-requests`), the benchmark's own bound for a coding-agent trial, and 600 control
 steps per motion (the benchmark's bound per tool call; a program with several motions can run longer here). The wall time
@@ -232,7 +244,20 @@ the operator rendered and completed: the template carries no calibration number,
 config without them. The numbers and the static wrist-force calibration come from the first GPU run
 (`scripts/rab_scene_smoke.py`, [docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx)).
 
-**Scoring.** host = the benchmark's own success flag, read when the episode ended; strict = host and the agent's own
-`finish()`; ever = the flag after some action, latched. Per task (`rab_task_name`) and the mean over tasks; an episode
-whose flag was never read is counted under `_counts`, not as a failure. This backend's input set goes beyond the
-benchmark's official observation (the table above), so the report places no one against the benchmark's published agents.
+**Scoring.** Two kinds of episode, from what the scene said of its episode at `init` and from the benchmark's private
+result the builder keeps host-side (`robotagentbench/benchmark_result.json`):
+
+- *A task* (the short tasks): host = the benchmark's own success flag, read when the episode ended; strict = host and
+  the agent's own `finish()`; ever = the flag after some action, latched. Per task (`rab_task_name`) and the mean over
+  tasks; an episode whose flag was never read is counted under `_counts`, not as a failure.
+- *A room the benchmark ends by its own rules* (`kind: room`: OpenEnd, the long tasks, Task Discovery): the benchmark
+  settles the evaluation only when it ended the room itself. `score` is its settled `total_score` over the valid
+  attempts; `invalid` counts the others by the status the benchmark's session gives them (`incomplete`: the agent's
+  `finish()` or the harness's budgets ended the attempt first; `error`), with their running score apart under
+  `unsettled_running_score`, which is never a verdict. `score_all_invalid_as_zero` is the harness's own aggregate, given
+  next to it; `room_task_mean_score` is the mean of `score` over the room tasks. An OpenEnd room has no success flag
+  (`host_final_success` is `False` there by construction and says nothing); a long task and Task Discovery settle one
+  (`success_over_valid`).
+
+This backend's input set goes beyond the benchmark's official observation (the table above), so the report places no
+one against the benchmark's published agents.

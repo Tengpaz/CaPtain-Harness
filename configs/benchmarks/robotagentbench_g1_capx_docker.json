@@ -1,0 +1,79 @@
+{
+ "robot": "RobotAgentBench AgiBot G1 (mobile dual-arm; the benchmark's own Isaac Sim episode behind the harness scene server)",
+ "primary_arm": "right",
+ "robotagentbench": {
+  "root": "${ROBOTAGENTBENCH_ROOT}"
+ },
+ "scene": {
+  "transport": "stdio",
+  "launch_argv": [
+   "${ROBOTAGENTBENCH_PYTHON}",
+   "${CAPTAIN_HARNESS}/scripts/rab_scene_launch.py",
+   "serve",
+   "--selection",
+   "$ROBOTAGENTBENCH_LAUNCH",
+   "--harness",
+   "${CAPTAIN_HARNESS}",
+   "--robot-dir",
+   "$CAPTAIN_SCENE_ROBOT_DIR",
+   "--gpu",
+   "${ROBOTAGENTBENCH_GPU:-0}",
+   "--lock-root",
+   "${ROBOTAGENTBENCH_LOCK_ROOT}",
+   "--image",
+   "${ROBOTAGENTBENCH_IMAGE:-robotagentbench:native}",
+   "--docker-host",
+   "${ROBOTAGENTBENCH_DOCKER_HOST:-unix:///var/run/docker.sock}"
+  ],
+  "options": {}
+ },
+ "control": {
+  "control_frequency_hz": 20,
+  "max_steps_per_call": 600,
+  "osc_output_max": [
+   0.05,
+   0.05,
+   0.05,
+   0.5,
+   0.5,
+   0.5
+  ],
+  "max_goal_step_m": 0.01,
+  "max_goal_step_rad": 0.08,
+  "enforce_limits_without_clipping": true
+ },
+ "cameras": {
+  "agentview": {
+   "scene_camera": "head",
+   "depth": true
+  },
+  "robot0_eye_in_hand": {
+   "scene_camera": "right",
+   "depth": true
+  }
+ },
+ "calibration": {
+  "profile_id": "robotagentbench-g1-v0",
+  "tcp_offset_local_m": null,
+  "gripper": {
+   "profile_id": "agibot-g1-hand-v0",
+   "max_width_m": null,
+   "fingertip_depth_m": null,
+   "finger_height_m": null
+  }
+ },
+ "notes": [
+  "Inputs beyond the benchmark's official policy observation (declared in docs/harness.md): rendered depth for every camera, camera intrinsics and extrinsics, a wrist force read through the joint that carries each gripper, and the SAM3 + Molmo2-8B perception services. navigate maps the benchmark's own base action and adds nothing. The official navigation map and the third camera are not given.",
+  "scene.launch_argv starts scripts/rab_scene_launch.py under the benchmark's host Python (the one its docker_workflow runs under), not under Isaac Sim's: for one episode it prepares the image's per-run caches and runs the benchmark's own container command (its configure and worker_command), ending in scene_server.py on the container's stdin and stdout. The benchmark's containers have no network, hence scene.transport stdio. It has not been run on a GPU machine: read the top of scripts/rab_scene_launch.py first.",
+  "Variables without braces ($ROBOTAGENTBENCH_LAUNCH, $CAPTAIN_SCENE_ROBOT_DIR) are resolved by the harness when it launches the server for one episode, so the renderer leaves them alone: a task's rab_launch takes the place of $ROBOTAGENTBENCH_LAUNCH for that episode. Here it is the benchmark's selection.json of a restored instance: scripts/rab_scene_launch.py restore writes one per line of the list that eval/transfer/robotagentbench/gen_tasks.py --release writes, into $ROBOTAGENTBENCH_LAUNCH_DIR.",
+  "There is no scene.output: the benchmark's own rule places the output of a run (docker_workflow.output_root: an owner's output stays in the owner's directory, which differs for short tasks, OpenEnd, Task Discovery and long tasks). The scene reports where it went, and the episode's robotagentbench/episode.json keeps it.",
+  "One episode is one saved instance of the benchmark's release (a task and an episode number of its 30), restored by the benchmark's own restore; the harness's --seed is recorded and selects nothing.",
+  "An episode the benchmark ends by its own rules (an OpenEnd scenario, a long task, Task Discovery) settles no score for an attempt the agent ended first. The model is told so in its task (BENCHMARK_ENDED_EPISODE, capx_episode.py), the benchmark's private result is kept host-side (robotagentbench/benchmark_result.json), and eval/transfer/summarize.py counts unsettled attempts apart, as the benchmark's own deployment does.",
+  "The environment needs OMNI_KIT_ACCEPT_EULA=YES, as the benchmark's own runs do. The benchmark's runtime, its release of saved instances, its lock directory and its image are the operator's, on the GPU host: this config names no path of the simulator.",
+  "calibration: the benchmark publishes the jaw in joint radians only. Measure tcp_offset_local_m, gripper.max_width_m and gripper.fingertip_depth_m on the GPU machine (scripts/rab_scene_smoke.py reads the hand and suggests the three) and put the numbers here; the builder refuses to start without them and guesses nothing. The hand-to-EEF transform comes from the benchmark's public robot contract.",
+  "control.max_steps_per_call: the benchmark allows 600 control steps in one tool call (a whole sandbox program there); the suite caps each motion of the harness at it, so a program with several motions can run longer than the benchmark would allow.",
+  "cameras: the stack's two names, agentview (the benchmark's head camera) and robot0_eye_in_hand (the primary arm's wrist camera). The stack's model-visible text names exactly these two, so the benchmark's third camera, the other wrist, is not given to the model. Each frame is the central square of the official camera at 512x512.",
+  "control.force_calibration_file: a wrist-force calibration measured once offline (scripts/rab_scene_smoke.py --calibrate), loaded by every episode. Without it the stack calibrates by moving both arms before the agent's first call, which spends control steps a benchmark run must not spend.",
+  "TASK.md differs from the frozen LIBERO template; released CaPtain-4B checkpoints are off-distribution on this backend."
+ ]
+}

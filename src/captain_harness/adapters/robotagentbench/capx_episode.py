@@ -11,6 +11,12 @@ backend config as the operator's measurements, and the builder refuses to start 
 launched. The benchmark counts an episode's control steps from its first action, so a benchmark run also loads the
 wrist-force calibration from a file measured once offline (`control.force_calibration_file`) instead of letting the
 stack calibrate it by moving both arms before the agent's first call.
+
+The benchmark's private result is read from the scene and kept host-side (`robotagentbench/benchmark_result.json`):
+after the episode ended for the harness and once more after the session was closed. A task settles a success flag. A
+room that the benchmark ends by its own rules (an OpenEnd scenario, a long task, Task Discovery) says itself whether
+its evaluation is valid, and settles none for an attempt the agent ended first: the model is told so (`BENCHMARK_ENDED_EPISODE`),
+and eval/transfer/summarize.py counts such attempts apart, as the benchmark's own deployment does.
 """
 from __future__ import annotations
 
@@ -40,6 +46,18 @@ and moves with the base: after `navigate(...)` earlier detections no longer matc
 RELATION = ("base_link: front = +x (the direction the robot faces), left = +y, within about 0.10 m of the reference "
             "object.")
 PHYSICAL_ACTION_TOOLS = "`move_to`, `navigate`, `hold`, `recover`, `release`"
+# Appended to the task of an episode the benchmark ends by its own rules (an OpenEnd room, a long task, Task
+# Discovery). The benchmark's release does not tell an agent what its own stop does to such a room; its control
+# session settles no score for an attempt ended before the benchmark ended it.
+BENCHMARK_ENDED_EPISODE = (
+    "How this episode is scored and ended: the benchmark scores the physical progress it verifies, and the environment "
+    "decides when the episode ends, by its own rules; among them {timeout} of simulation time without a score "
+    "increase. Simulation time advances only with control steps: hold() advances it, and observing, thinking and "
+    "writing code advance nothing. finish() ends your attempt yourself. An attempt that ends before the environment "
+    "has ended the episode, by finish() or when the harness's budgets run out, is recorded as incomplete, and the "
+    "benchmark settles no score for it. When nothing useful is left to do, do not call finish(): hold the pose for as "
+    "long as it takes and let the environment end the episode. Once it has (control steps are then refused), call "
+    "finish().")
 
 
 @dataclass
@@ -142,11 +160,14 @@ def force_calibration(config: Mapping[str, Any], calibrate_in_episode: bool) -> 
 
 
 def build_world(config: Mapping[str, Any], task: Mapping[str, Any], *, seed: int, output_dir: Path,
-                robot_dir: Path | None, hand: HandGeometry | None = None) -> RabWorld:
-    """The scene server of one episode, a twin and a driver per arm."""
+                robot_dir: Path | None, hand: HandGeometry | None = None,
+                result_path: Path | None = None) -> RabWorld:
+    """The scene server of one episode, a twin and a driver per arm. With `result_path`, the benchmark's private result
+    is kept there host-side (`RabScene.record_result`)."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    sim = RabScene(config, task, seed=seed, log_path=output_dir / "scene_server.log", robot_dir=robot_dir)
+    sim = RabScene(config, task, seed=seed, log_path=output_dir / "scene_server.log", robot_dir=robot_dir,
+                   result_path=result_path)
     camera_map = {name: cam["scene_camera"] for name, cam in config["cameras"].items()}
     depth = [name for name, cam in config["cameras"].items() if cam.get("depth")]
     drivers, paths = {}, {}
@@ -182,7 +203,16 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
     control = config["control"]
     cameras = stack_cameras(config, config.get("primary_arm", "right"))
     world = build_world(config, task, seed=args.seed, output_dir=output_dir / "robotagentbench", robot_dir=robot_dir,
-                        hand=calibration.hand)
+                        hand=calibration.hand, result_path=output_dir / "robotagentbench" / "benchmark_result.json")
+    # a room (an OpenEnd scenario, a long task, Task Discovery): the benchmark ends it by its own rules, and an attempt
+    # ended before that settles no score
+    room = bool(world.sim.episode.get("benchmark_ends_it"))
+
+    def success_flag() -> bool:
+        # the benchmark's private result, read from the scene: after a physical action (the hidden audit latches `ever`)
+        # and once more as the episode ends. A task settles a success flag; an OpenEnd room none, so this is False there
+        # and the scorer reads the points (eval/transfer/summarize.py)
+        return bool(world.sim.result().get("success"))
     envs = {
         arm: XR1FacadeEnv(
             driver, robot_xml_path=world.twin_paths[arm], camera_names=list(cameras),
@@ -216,7 +246,7 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
         experience_snapshot=ExperienceSnapshot.cold(key),
         completion_gate=False, completion_goals=None,
         observation_dir=output_dir / "observations", horizon=args.horizon,
-        final_predicate=world.drivers[primary].success,
+        final_predicate=success_flag,
         backend_options={"motion_max_steps": step_cap, "cartesian_max_steps": step_cap,
                          "contact_detector": args.contact_detector,
                          "contact_calibration": per_episode,
@@ -225,9 +255,14 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
         task_markdown_overrides={"intro": INTRO, "standards_replace": {RELATION_LIBERO: RELATION},
                                  "physical_action_tools": PHYSICAL_ACTION_TOOLS})
     adapter.enable_navigate()
+    adapter.at_finalize = lambda: world.sim.record_result("at_finish")   # the benchmark's result, kept host-side
     # what the scene read off the robot's own hands (host-only): the operator's basis for the gripper measurements
     (output_dir / "robotagentbench" / "hand_geometry.json").write_text(
         json.dumps({"at_init": world.sim.hand}, indent=2) + "\n", encoding="utf-8")
+    # what kind of benchmark episode this is, and where the benchmark's own output of the run goes (host-only)
+    (output_dir / "robotagentbench" / "episode.json").write_text(
+        json.dumps({"episode_id": world.sim.episode_id, "episode": world.sim.episode, "context": world.sim.context,
+                    "native_output": world.sim.native_output}, indent=2) + "\n", encoding="utf-8")
     if force is not None:
         adapter.set_static_force_calibration(force, str(control["force_calibration_file"]))
     initial = adapter.reset(args.seed)
@@ -239,8 +274,14 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
         force_note = "no calibration, the fixed guard"
     log(f"robotagentbench_capx episode ready episode_id={world.sim.episode_id} instruction={world.sim.instruction!r} "
         f"cameras={list(cameras)} step_cap={step_cap} control_steps_at_first_call="
-        f"{world.sim.state['control_index']} wrist_force={force_note}")
+        f"{world.sim.state['control_index']} wrist_force={force_note} scored_by="
+        f"{world.sim.episode.get('scored_by', 'unknown')} benchmark_ends_it={room} "
+        f"native_output={world.sim.native_output}")
     instruction = world.sim.instruction or str(task.get("instruction", ""))
     if world.sim.context:      # the benchmark's public task context (the household memory of some short tasks)
         instruction = f"{instruction}\n\nTask context from the benchmark:\n{world.sim.context}"
+    if room:                   # finish() is the harness's own call: what it does to a room the benchmark ends is said here
+        timeout = world.sim.episode.get("no_progress_timeout_s")
+        rule = f"a timeout of {timeout:g} seconds" if timeout else "a no-progress timeout"
+        instruction = f"{instruction}\n\n{BENCHMARK_ENDED_EPISODE.format(timeout=rule)}"
     return BuiltEpisode(env=envs[primary], adapter=adapter, task=instruction, initial=initial)

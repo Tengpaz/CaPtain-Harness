@@ -12,9 +12,11 @@ the one the GPU server runs.
 """
 from __future__ import annotations
 
+import argparse
 import math
 import os
 import sys
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -33,7 +35,7 @@ from .contract import (
 )
 from .kinematics import RobotModel, load_robot_model
 from .mock_source import MockScene, MockSession
-from .scene_loop import ROBOT_DIR_ENV, listen
+from .scene_loop import ROBOT_DIR_ENV, episode_kind, listen, no_progress_timeout, serve_stdio
 from .twin import TRUNK_JOINTS
 
 HFOV_RAD = math.radians(80.0)
@@ -124,6 +126,16 @@ class MockSceneServer:
         self.hfov = math.radians(hfov)
         self.scene = MockScene(seed=int(init.get("seed", 0)), joint_limits={n: self.limits[n] for n in JOINT_ORDER})
         self.session = MockSession(self.scene)
+        # a room the benchmark ends by its own no-progress timeout, answering with the result of an OpenEnd control
+        # session; without the option, a task that settles a success flag
+        self.room = dict(options.get("room") or {})
+        self.room_score, self.room_progress_time, self.terminal = 0, 0.0, None
+        if self.room:
+            timeout = float(self.room.get("no_progress_timeout_s", 2.0))
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("room.no_progress_timeout_s must be positive")
+            self.room["no_progress_timeout_s"] = timeout
+            self.session.room = SimpleNamespace(dispatch=SimpleNamespace(timeout=timeout))   # as the GPU session's room
         self.cameras = {mount: {"depth": True} for mount in CAMERA_MOUNTS}
         for name, camera in (init.get("cameras") or {}).items():
             if name not in CAMERA_MOUNTS:
@@ -149,7 +161,7 @@ class MockSceneServer:
                 "joints": dict(self.scene.joints), "base": base, "robot_base_in_world": base_in_world,
                 "arms": {"left": self._arm(LEFT_ARM, GRIPPER_JOINTS[0], (wrist_forces or {}).get("left")),
                          "right": self._arm(RIGHT_ARM, GRIPPER_JOINTS[1], (wrist_forces or {}).get("right"))},
-                "finished": self.scene.ended}
+                "finished": self.result()["status"] != "running"}
 
     def camera_pose(self, camera: str) -> np.ndarray:
         pose = np.eye(4)
@@ -204,7 +216,7 @@ class MockSceneServer:
 
     def _tick(self, base: Sequence[float] | None) -> dict[str, Any]:
         """One 20 Hz control interval through the session, as the benchmark's bridge runs it."""
-        if self.session.result()["status"] != "running":
+        if self.result()["status"] != "running":
             raise ValueError("the episode no longer accepts actions")
         actual = self.scene.base_state()
         forward, yaw_rate = (0.0, 0.0) if base is None else (float(base[0]), float(base[1]))
@@ -315,8 +327,34 @@ class MockSceneServer:
 
     def result(self) -> dict[str, Any]:
         task = self.scene.task_state()
+        if self.room:
+            return self._room_result(task)
         return {"status": "finished" if self.scene.ended else "running", "success": bool(task["completed"]),
                 "progress": task["progress"], "termination": self.scene.termination()}
+
+    def _room_result(self, task: Mapping[str, Any]) -> dict[str, Any]:
+        """The result of an OpenEnd control session: points, and an evaluation the benchmark settles only once its
+        no-progress timeout has ended the room; an attempt closed before that is incomplete."""
+        picked, placed = "cup_picked" in self.scene.latched, bool(task["completed"])
+        score = int(picked) + int(placed)                        # a point per verified stage
+        now = self.session.clock.current_time
+        if score > self.room_score:
+            self.room_score, self.room_progress_time = score, now
+        idle = now - self.room_progress_time
+        if self.terminal is None and idle > self.room["no_progress_timeout_s"]:
+            self.terminal = {"total_score": self.room_score, "elapsed_s": now, "no_progress_s": idle,
+                             "termination_reason": "no_score_increase_timeout",
+                             "scoreboard": {"cup_picked": {"score": int(picked), "success": picked},
+                                            "cup_placed": {"score": int(placed), "success": placed}}}
+        stopped = self.scene.ended and not placed                 # the double's safety stop: a collision
+        status = ("error" if self.session.faulted or stopped else "finished" if self.terminal is not None
+                  else "incomplete" if self.session.closed else "running")
+        return {"status": status, "evaluation_valid": self.terminal is not None,
+                "episode_id": self.session.episode_id, "step": self.session.control_index,
+                "termination_reason": self.terminal["termination_reason"] if self.terminal is not None else None,
+                "native_outcome": self.terminal,
+                "last_native_frame": {"outcome": {"total_score": self.room_score, "no_progress_s": idle}},
+                "error": None}
 
     def hand_geometry(self) -> dict[str, Any]:
         """The GPU server's reading, as the double's default hand would give it: pads on the TCP's x, 2 mm inside the
@@ -349,6 +387,8 @@ class MockSceneServer:
                           "optical_in_robot_base": self.camera_pose(name)} for name, c in self.cameras.items()}
         return {"control_hz": 20, "episode_id": self.episode_id, "instruction": self.scene.instruction,
                 "context": self.scene.context, "robot": robot, "hand": self.hand_geometry(),
+                "episode": {**episode_kind(self.result()), "no_progress_timeout_s": no_progress_timeout(self.session)},
+                "native_output": None,
                 "limits": {n: list(self.limits[n]) for n in JOINT_ORDER},
                 "base_limits": {"max_abs": [0.18, 0.25], "max_acceleration": [0.12, 0.30]}, "cameras": cameras,
                 "state": self.state()}
@@ -383,7 +423,13 @@ class MockSceneServer:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Listen on the loopback port the environment names, serve one episode, exit (one episode per process)."""
+    """Serve one episode, exit (one episode per process): on the loopback port the environment names, or with
+    `--transport stdio` on this process's own stdin and stdout, as the GPU server can in the benchmark's container."""
+    parser = argparse.ArgumentParser(description="the CPU double of the RobotAgentBench scene server")
+    parser.add_argument("--transport", choices=("socket", "stdio"), default="socket")
+    args = parser.parse_args(argv)
+    if args.transport == "stdio":
+        return 0 if serve_stdio(MockSceneServer, sys.stdin.buffer, sys.stdout.buffer) else 3
     return 0 if listen(MockSceneServer) else 3
 
 

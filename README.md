@@ -180,8 +180,10 @@ timeouts); the harness replaces only the agent-facing line loop inside the bench
 MuJoCo twin per arm, as on RoboTwin 2.0 and RoboDojo. It gives the agent depth, camera calibration, a wrist force and the
 perception services, which the benchmark's official observation does not have: a run on it is not comparable with the
 benchmark's RGB-only agents. **The GPU side has not been run.** The stack is tested over a CPU double of the scene and,
-with a checkout, over the benchmark's real G1 kinematics; the task list, runner and scorer are wired for 23 of the 34
-standalone tasks. What to measure and in which order to run on a GPU machine:
+with a checkout, over the benchmark's real G1 kinematics, its OpenEnd control session and its deployment helpers; the
+task lists, the container launcher, the runner and the scorer are wired for the 23 standalone tasks the benchmark's
+generic path serves and for every instance of its release (the four OpenEnd scenarios, the long tasks, Task Discovery
+included). What to measure and in which order to run on a GPU machine:
 [harness reference](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx).
 
 ## Results with CaPtain-4B

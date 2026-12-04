@@ -17,7 +17,7 @@ import math
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from captain_harness.adapters.robotwin2.environment import CapXRoboTwinEnvironmentAdapter
 from captain_harness.ports.capability import (
@@ -77,10 +77,17 @@ class CapXRobotAgentBenchEnvironmentAdapter(CapXRoboTwinEnvironmentAdapter):
 
     _navigate_tool = False
     _static_force_calibration: tuple[dict[str, Any], str] | None = None
+    at_finalize: Callable[[], Any] | None = None     # the episode builder's: called once the final flag was read
 
     def enable_navigate(self) -> None:
         """Add `navigate` to the manifest at the next reset (the builder calls it before the first one)."""
         self._navigate_tool = True
+
+    def finalize(self):
+        completion = super().finalize()
+        if self.at_finalize is not None:
+            self.at_finalize()       # the benchmark's private result of the ended episode, kept host-side
+        return completion
 
     def set_static_force_calibration(self, record: Mapping[str, Any], source: str) -> None:
         """A wrist-force calibration measured once offline, per arm (the builder's: the builder then keeps the stack's

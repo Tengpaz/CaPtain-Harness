@@ -1,9 +1,11 @@
 """CPU-only checks of the transfer-benchmark wiring (no simulator, no GPU, no model)."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -123,6 +125,35 @@ def test_robotagentbench_config_template_needs_only_the_operators_variables(monk
     assert not scene.LAUNCH_PLACEHOLDER.search("$ROBOTAGENTBENCH_LAUNCH_DIR/x.json")      # another variable
 
 
+def test_robotagentbench_container_template_is_the_direct_one_with_another_scene(monkeypatch) -> None:
+    """The container template needs neither the simulator's paths nor an output directory: the launcher reads the
+    runtime from the selection, and the benchmark's own rule places the output. Everything else is the direct template."""
+    from captain_harness.adapters.robotagentbench import scene
+
+    render = _load("render_config", TRANSFER / "render_config.py")
+    read = lambda name: json.loads((ROOT / "configs" / "benchmarks" / name).read_text())
+    direct, docker = read("robotagentbench_g1_capx.json"), read("robotagentbench_g1_capx_docker.json")
+    strip = lambda config: {k: v for k, v in config.items() if k not in ("scene", "notes")}
+    assert strip(direct) == strip(docker)
+    for name in ("CAPTAIN_HARNESS", "ROBOTAGENTBENCH_ROOT", "ROBOTAGENTBENCH_PYTHON", "ROBOTAGENTBENCH_LOCK_ROOT"):
+        monkeypatch.setenv(name, "/opt/" + name.lower())
+    for name in ("ROBOTAGENTBENCH_RUNTIME", "ROBOTAGENTBENCH_SDK_SITE", "ROBOTAGENTBENCH_NATIVE_OUT", "ROBOTAGENTBENCH_IMAGE",
+                 "ROBOTAGENTBENCH_DOCKER_HOST", "ROBOTAGENTBENCH_LAUNCH", "ROBOTAGENTBENCH_GPU"):
+        monkeypatch.delenv(name, raising=False)
+    config = json.loads(render.render((ROOT / "configs" / "benchmarks" / "robotagentbench_g1_capx_docker.json").read_text()))
+    assert config["scene"]["transport"] == "stdio" and "output" not in config["scene"]
+    argv = config["scene"]["launch_argv"]
+    assert argv[:3] == ["/opt/robotagentbench_python", "/opt/captain_harness/scripts/rab_scene_launch.py", "serve"]
+    assert dict(zip(argv[3::2], argv[4::2])) == {
+        "--selection": "$ROBOTAGENTBENCH_LAUNCH", "--harness": "/opt/captain_harness",
+        "--robot-dir": "$CAPTAIN_SCENE_ROBOT_DIR", "--gpu": "0", "--lock-root": "/opt/robotagentbench_lock_root",
+        "--image": "robotagentbench:native", "--docker-host": "unix:///var/run/docker.sock"}
+    left = {m.group(1) or m.group(3) for value in argv for m in scene._VARIABLE.finditer(value)}
+    assert left == {"ROBOTAGENTBENCH_LAUNCH", "CAPTAIN_SCENE_ROBOT_DIR"} <= set(scene.EPISODE_VARIABLES)
+    script = (TRANSFER / "run_episode.sh").read_text()
+    assert 'render "${RAB_TEMPLATE:-robotagentbench_g1_capx.json}" robotagentbench_capx' in script
+
+
 def test_robotagentbench_list_follows_the_benchmarks_routing(tmp_path: Path) -> None:
     """With ROBOTAGENTBENCH_ROOT set: the shipped list is what gen_tasks.py reads off that checkout, and what it reads as
     text is what the benchmark's own routing holds. Run the generator under -I with the checkout as an argument."""
@@ -173,6 +204,36 @@ def test_robotagentbench_jobs_and_summary(tmp_path: Path) -> None:
             "agent_finished": finished, "false_finish": bool(finished and host is False),
             "finalize_error": None if read else "RuntimeError: x"}))
     scorer = _load("summarize", TRANSFER / "summarize.py")
+
+    def room(name, task, at_finish, at_close, source):
+        """An episode of a room the benchmark ends: the builder's host-side copy of the benchmark's private result."""
+        (run / name).mkdir()
+        (run / "_tasks" / f"{name}.json").write_text(json.dumps({"name": name, "rab_task_name": task}))
+        (run / name / "robotagentbench").mkdir()
+        (run / name / "robotagentbench" / "benchmark_result.json").write_text(json.dumps({
+            "at_finish": {"episode_id": name, "result": at_finish}, "at_close": {"episode_id": name, "result": at_close}}))
+        finished = source == "agent"
+        (run / name / "episode_result.json").write_text(json.dumps({
+            "termination_reason": source, "host_final_success": False, "host_success_ever": False, "agent_finished": finished,
+            "false_finish": finished, "finalize_error": None}))
+
+    def settled(status, valid, outcome=None, running=None, **extra):
+        return dict({"status": status, "evaluation_valid": valid, "episode_id": "x", "step": 41, "termination_reason":
+                     "no_score_increase_timeout" if valid else None, "native_outcome": outcome, "last_native_frame":
+                     {"outcome": {"total_score": running}}, "error": None}, **extra)
+
+    ended = settled("finished", True, {"total_score": 3.0, "elapsed_s": 125.0, "no_progress_s": 120.0})
+    room("dinner_e01", "dinner", ended, ended, "agent")                           # the benchmark ended the room: valid
+    room("dinner_e02", "dinner", settled("running", False, running=1.0), settled("incomplete", False, running=1.0), "agent")
+    room("dinner_e03", "dinner", settled("running", False, running=0.0), settled("incomplete", False, running=0.0), "wall_time")
+    room("dinner_e04", "dinner", None, None, "agent")                              # the result was never read
+    (run / "dinner_e04" / "robotagentbench" / "episode.json").write_text(json.dumps(
+        {"episode": {"benchmark_ends_it": True, "scored_by": "points"}}))        # what the scene said at init
+    (run / "dinner_e04" / "episode_result.json").write_text(json.dumps(
+        {"termination_reason": "agent", "host_final_success": False, "agent_finished": True, "finalize_error": "RuntimeError: x"}))
+    long = settled("finished", True, {"total_score": 2.0, "elapsed_s": 300.0}, success=True)   # a long task settles a flag too
+    room("long_task_16_e01", "long_task_16", long, long, "agent")
+    room("long_task_16_e02", "long_task_16", settled("running", False, success=None), settled("error", False), "request_cap")
     summary = scorer.robotagentbench_report(run)
     assert summary["prepare_coffee"] == {"n": 2, "host": 100.0, "host_ci95": scorer.wilson(2, 2), "strict": 50.0,
                                          "ever": 100.0, "finish_called": 1, "false_finish": 0,
@@ -180,7 +241,288 @@ def test_robotagentbench_jobs_and_summary(tmp_path: Path) -> None:
     assert summary["bake_bread"] == {"n": 1, "host": 0.0, "host_ci95": scorer.wilson(0, 1), "strict": 0.0, "ever": 0.0,
                                      "finish_called": 1, "false_finish": 1, "terminated": ["agent"]}
     assert summary["task_mean_host"] == 50.0
-    assert summary["_counts"] == {"tasks": 2, "episodes": 3, "success_flag_unreadable": 1}
+    assert summary["dinner"] == {"n": 3, "kind": "room", "valid": 1, "invalid": {"incomplete": 2}, "score": 3.0,
+                                 "score_all_invalid_as_zero": 1.0, "unsettled_running_score": 0.5, "success_over_valid": None,
+                                 "elapsed_s": 125.0, "finish_called": 2, "terminated": ["agent", "wall_time"],
+                                 "benchmark_termination": ["no_score_increase_timeout"]}
+    assert summary["long_task_16"] == {"n": 2, "kind": "room", "valid": 1, "invalid": {"error": 1}, "score": 2.0,
+                                       "score_all_invalid_as_zero": 1.0, "unsettled_running_score": None,
+                                       "success_over_valid": 100.0, "elapsed_s": 300.0, "finish_called": 1,
+                                       "terminated": ["agent", "request_cap"], "benchmark_termination": ["no_score_increase_timeout"]}
+    assert summary["room_task_mean_score"] == 2.5                                   # over the room tasks, valid attempts
+    assert summary["_counts"] == {"tasks": 2, "episodes": 3, "success_flag_unreadable": 1, "rooms": 2, "room_episodes": 5,
+                                  "room_valid": 2, "benchmark_result_unreadable": 1}
+    episode = jobs.task_name("robotagentbench", {"name": "dinner_e03", "rab_task_name": "dinner", "rab_episode": 3})
+    assert episode == "dinner_e03"
+    assert jobs.task_name("robotagentbench", {"rab_task_name": "dinner", "rab_episode": 3}) == "dinner_e03"   # no name given
+    assert jobs.group_of("robotagentbench", {"rab_task_name": "dinner", "rab_episode": 3}) == "dinner"
+
+
+def _release_world(tmp_path: Path) -> tuple[Path, Path]:
+    """A release of saved initial states of the benchmark's shape (its `robotagentbench.compact_initial_states.v1`), one
+    instance per owner its restore knows."""
+    states = tmp_path / "SavedConfigurations" / "states"
+    states.mkdir(parents=True)
+    recipe = {"layout": {"id": 1}, "plan": {}}
+
+    def state(task, episode, launch, *, policy=None, row=None):
+        path = states / f"{task}_{episode}.json"
+        value = {"schema": "robotagentbench.compact_initial_state.v1", "task_id": task, "episode": episode,
+                 "actual_seed": 100 + episode, "launch_options": launch, "task_parameters": {"task_name": launch["task_name"]},
+                 "scene_recipe": dict(recipe, task_scene_policy={"task_name": policy} if policy else {})}
+        path.write_text(json.dumps(value))
+        return dict({"task_id": task, "episode": episode, "actual_seed": 100 + episode, "state": f"states/{task}_{episode}.json"},
+                    **(row or {}))
+
+    short = {"schema": "openend.short_task.launch.v1", "task_name": "prepare_coffee"}
+    room = {"schema": "openend.coding_room.launch.v1", "task_name": "openend"}     # every OpenEnd scenario launches as 'openend'
+    instances = [state("dinner", 2, room), state("dinner", 1, room), state("outing", 30, room),
+                 state("task_discovery", 1, dict(room, task_name="task_discovery")),
+                 state("long_task_22", 3, dict(room, task_name="long_task_22")),
+                 state("prepare_coffee", 1, short),
+                 state("select_drink", 1, dict(short, task_name="select_drink")),
+                 state("microwave_heat_take", 4, dict(short, task_name="microwave_heat_take"), policy="microwave_heat_take"),
+                 state("stock_wooden_tray_interference", 1, dict(short, task_name="stock_wooden_tray_interference"),
+                       policy="stock_wooden_tray_interference"),
+                 state("failure_recovery_coffee_bag", 1, short, row={"source_profile": "failure_recovery"}),
+                 state("spread_tablecloth", 1, short, row={"kind": "cloth"}),
+                 state("some_policy_task", 1, dict(short, task_name="some_policy_task"), policy="a_policy_of_its_own")]
+    release = tmp_path / "SavedConfigurations" / "release.json"
+    release.write_text(json.dumps({"schema": "robotagentbench.compact_initial_states.v1", "instances": instances}))
+    return release, states
+
+
+def test_robotagentbench_release_list(tmp_path: Path) -> None:
+    """`gen_tasks.py --release` reads the benchmark's release as text: one row per saved instance the generic native
+    execution serves, with the selection.json the launcher's restore writes for it; the other owners are counted apart."""
+    gen = _load("rab_gen_tasks_release", TRANSFER / "robotagentbench" / "gen_tasks.py")
+    release, states = _release_world(tmp_path)
+    out = subprocess.run([sys.executable, "-I", str(TRANSFER / "robotagentbench" / "gen_tasks.py"), "--release", str(release)],
+                         capture_output=True, text=True, check=True)
+    rows = [json.loads(line) for line in out.stdout.splitlines()]
+    digest = gen.hashlib.sha256(release.read_bytes()).hexdigest()
+    assert [(r["name"], r["rab_owner"]) for r in rows] == [
+        ("dinner_e01", "room"), ("dinner_e02", "room"), ("long_task_22_e03", "long"), ("microwave_heat_take_e04", "task"),
+        ("outing_e30", "room"), ("prepare_coffee_e01", "ordinary"), ("select_drink_e01", "context"),
+        ("stock_wooden_tray_interference_e01", "task"), ("task_discovery_e01", "room")]
+    assert rows[0] == {"name": "dinner_e01", "rab_task_name": "dinner", "rab_episode": 1, "rab_owner": "room",
+                       "rab_actual_seed": 101, "rab_release_sha256": digest,
+                       "rab_launch": "${ROBOTAGENTBENCH_LAUNCH_DIR}/dinner_e01/selection.json"}
+    assert "9 saved instances through the generic native execution (1 context, 1 long, 1 ordinary, 4 room, 2 task); not served: 1 on the cloth owner; 1 on the composition owner; 1 on the specialized owner" in out.stderr
+    assert gen.release_rows(release)[1] == {"cloth": ["spread_tablecloth_e01"], "composition": ["some_policy_task_e01"],
+                                            "specialized": ["failure_recovery_coffee_bag_e01"]}
+    bank = json.loads(release.read_text())
+    bank["instances"][0]["state"] = "../escape.json"                      # a state outside the release is no member
+    (tmp_path / "elsewhere.json").write_text(json.dumps(bank))
+    with pytest.raises(SystemExit, match="member of the release"):
+        gen.release_rows(tmp_path / "elsewhere.json")
+
+
+@pytest.mark.skipif(not os.environ.get("ROBOTAGENTBENCH_ROOT"), reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout")
+def test_robotagentbench_release_list_follows_the_benchmarks_own_routing(tmp_path: Path) -> None:
+    """With ROBOTAGENTBENCH_ROOT: the generator's classification of a saved instance is the benchmark's own
+    (`saved_instance_release.restore._owner`), owner by owner, and its refusals are the benchmark's."""
+    root = os.environ["ROBOTAGENTBENCH_ROOT"]
+    release, states = _release_world(tmp_path)
+    gen = _load("rab_gen_tasks_owner", TRANSFER / "robotagentbench" / "gen_tasks.py")
+    sys.path.append(str(Path(root) / "src"))
+    try:
+        from robotagentbench.simulation.saved_instance_release.restore import _owner
+    finally:
+        sys.path.remove(str(Path(root) / "src"))
+    source = Path("/opt/rab/original/src/robotagentbench")
+    for row in json.loads(release.read_text())["instances"]:
+        state = json.loads((tmp_path / "SavedConfigurations" / row["state"]).read_text())
+        state.setdefault("source_profile", row.get("source_profile"))      # as the benchmark's `describe` completes it
+        state.setdefault("kind", row.get("kind"))
+        mine = gen.instance_owner(row, state)
+        if mine == "composition":
+            with pytest.raises(ValueError, match="task-specific saved composition owner"):
+                _owner(source, state)
+            continue
+        assert _owner(source, state)[2] == mine
+    bare = {"launch_options": {"schema": "openend.short_task.launch.v1"}}          # no original saved scene recipe
+    with pytest.raises(ValueError, match="saved scene recipe"):
+        _owner(source, dict(bare, source_profile=None, kind=None))
+    with pytest.raises(SystemExit, match="saved scene recipe"):                    # the generator refuses as it does
+        gen.instance_owner({"task_id": "x", "episode": 1}, bare)
+
+
+def _deployment_world(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """A Runtime of the benchmark's shape and one restored selection of an OpenEnd instance, as its restore writes them."""
+    original = Path("/opt/rab/original")
+    base = tmp_path / "runtime"
+    source = base / "src" / "robotagentbench"
+    (base / "runtime.json").parent.mkdir(parents=True)
+    (base / "runtime.json").write_text(json.dumps({
+        "schema": "robotagentbench.local_installation.v1", "profile": "room", "runtime": str(original),
+        "source_root": str(original / "src" / "robotagentbench")}))
+    work = source / "short_tasks/agent_probe_v1/cap_v1/native_tools/openend_control_adapter_v1/generated_rooms/compact_dinner_01_abc"
+    work.mkdir(parents=True)
+    launch = work / "launch.json"
+    launch.write_text(json.dumps({"schema": "openend.coding_room.launch.v1", "task_name": "openend"}))
+    (work / "public_input.json").write_text(json.dumps({"instruction": "Prepare dinner.", "context": "Household memory."}))
+    binding = work / "public_input_binding.json"
+    binding.write_text(json.dumps({"schema": "robotagentbench.public_input_binding.v1", "source": str(work / "public_input.json"),
+                                   "sha256": _sha(work / "public_input.json"), "launch_sha256": _sha(launch)}))
+    selection = tmp_path / "restored" / "dinner_e01" / "selection.json"
+    selection.parent.mkdir(parents=True)
+    selection.write_text(json.dumps({
+        "schema": "robotagentbench.restored_compact_initial_state.v1", "task_id": "dinner", "episode": 1, "actual_seed": 7,
+        "runtime": str(base), "source_root": str(source), "launch": str(launch), "launch_sha256": _sha(launch),
+        "public_input_binding": str(binding), "readonly_resource_aliases": []}))
+    return base, source, launch, selection
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_the_launcher_restores_a_list_and_names_a_run(tmp_path: Path) -> None:
+    """restore_all walks a release list once: an instance already restored is left alone, a prepared launch of the
+    standalone list has nothing to restore, a refusal is reported and the others are still restored."""
+    launcher = _load("rab_scene_launch", ROOT / "scripts" / "rab_scene_launch.py")
+    tasks = tmp_path / "release.jsonl"
+    tasks.write_text("".join(json.dumps(row) + "\n" for row in (
+        {"name": "dinner_e01", "rab_task_name": "dinner", "rab_episode": 1},
+        {"name": "dinner_e02", "rab_task_name": "dinner", "rab_episode": 2},
+        {"name": "spread_tablecloth_e01", "rab_task_name": "spread_tablecloth", "rab_episode": 1},
+        {"name": "outing_e03", "rab_task_name": "outing", "rab_episode": 3},
+        {"name": "prepare_coffee", "rab_task_name": "prepare_coffee"})))
+    (tmp_path / "restored" / "dinner_e03").mkdir(parents=True)
+    (tmp_path / "restored" / "dinner_e03" / "selection.json").write_text("{}")
+    calls = []
+
+    def restore(args):
+        calls.append(args)
+        if args.task == "spread_tablecloth":
+            raise ValueError("Use the dedicated cloth/specialized owner, not this room example")
+        args.output.mkdir(parents=True)
+        (args.output / "selection.json").write_text("{}")
+
+    result = launcher.restore_all(tasks, runtime=tmp_path / "rt", release=tmp_path / "release.json",
+                                  output_root=tmp_path / "restored", image="robotagentbench:native",
+                                  docker_host="unix:///var/run/docker.sock", restore=restore)
+    assert result["restored"] == ["dinner_e01", "dinner_e02", "outing_e03"] and result["skipped"] == ["prepare_coffee"]
+    assert result["already_restored"] == [] and result["failed"] == [{"name": "spread_tablecloth_e01", "error":
+                                                                      "ValueError: Use the dedicated cloth/specialized owner, not this room example"}]
+    assert [(c.task, c.episode, c.output) for c in calls][:2] == [("dinner", 1, tmp_path / "restored" / "dinner_e01"),
+                                                                    ("dinner", 2, tmp_path / "restored" / "dinner_e02")]
+    assert calls[0].image == "robotagentbench:native" and calls[0].docker_host == "unix:///var/run/docker.sock"
+    assert launcher.restore_all(tasks, runtime=tmp_path / "rt", release=tmp_path / "release.json",
+                                output_root=tmp_path / "restored", image="i", docker_host="u", restore=restore)["restored"] == []
+    name = launcher.default_name({"task_id": "dinner", "episode": 1}, now=launcher.datetime(2026, 12, 4, 10, 15, 0, tzinfo=launcher.timezone.utc))
+    assert re.fullmatch(r"capx_dinner_e01_20261204T101500_[0-9a-f]{4}", name)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,80}", launcher.default_name({"task_id": "a/b c" * 30, "episode": 30}))   # the benchmark's rule
+
+
+@pytest.mark.skipif(not os.environ.get("ROBOTAGENTBENCH_ROOT"), reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout")
+def test_the_launcher_builds_the_benchmarks_own_container_command(tmp_path: Path, monkeypatch) -> None:
+    """With ROBOTAGENTBENCH_ROOT: the command the launcher assembles is the benchmark's own worker command (its
+    `worker_command`, for the same selection) up to the image, with two read-only mounts more, and it ends in the
+    harness's scene server with the arguments the benchmark's own worker gets. Docker itself is doubled: the image id
+    and the per-run caches."""
+    root = os.environ["ROBOTAGENTBENCH_ROOT"]
+    sys.path.append(str(Path(root) / "src"))
+    try:
+        from robotagentbench import namespace
+        from robotagentbench.model_examples import docker_workflow
+        from robotagentbench.simulation import native_deployment as deployment
+    finally:
+        sys.path.remove(str(Path(root) / "src"))
+    launcher = _load("rab_scene_launch_real", ROOT / "scripts" / "rab_scene_launch.py")
+    base, source, launch, selection = _deployment_world(tmp_path)
+    assert launcher.describe(selection) == {
+        "selection": str(selection), "task_id": "dinner", "episode": 1, "actual_seed": 7, "runtime": str(base),
+        "source_root": str(source), "launch": str(launch), "launch_schema": "openend.coding_room.launch.v1",
+        "launch_task_name": "openend", "public_input": True,
+        "output_root": str(source / "short_tasks/agent_probe_v1/cap_v1/native_tools/openend_control_adapter_v1/model_runs"),
+        "container_started": False, "native_started": False}
+
+    image, host = "sha256:" + "a" * 64, "unix:///var/run/docker.sock"
+    name, gpu = "capx_dinner_e01_20261204T101500_ab12", 0
+    caches = base / "native_deployments" / name
+    expected_prepare = namespace.command(base, image, "prepare-native", name=name)  # as the benchmark prepares, before anything is
+    monkeypatch.setattr(docker_workflow, "image_id", lambda asked, where: image)
+    monkeypatch.setattr(deployment, "validate", lambda runtime, episode, *, image, sdk_site: {
+        "record": {}, "root": caches, "metadata": caches / "deployment.json", "sha256": "f" * 64,
+        "icd": caches / "graphics" / "nvidia_original_icd.json",
+        "mounts": ((caches / "cache/kit", "/kit"), (caches / "cache/mdl_search", "/mdl"))})
+    monkeypatch.setenv("OMNI_KIT_ACCEPT_EULA", "YES")
+    locks, robot_dir = tmp_path / "locks", tmp_path / "robot"
+    locks.mkdir()
+    robot_dir.mkdir()
+    prepared = []
+
+    def prepare(argv, **_):                       # the CPU-only container's effect on the host: the per-run caches
+        prepared.append(argv)
+        for directory in ("cache/kit", "cache/mdl_search", "graphics"):
+            (caches / directory).mkdir(parents=True)
+        (caches / "graphics" / "nvidia_original_icd.json").write_text("{}")
+
+    def serve(run_identity=name):
+        return launcher.serve_command(selection, name=run_identity, gpu=gpu, lock_root=locks, harness=ROOT,
+                                      robot_dir=robot_dir, image="robotagentbench:native", docker_host=host, run=prepare)
+
+    cmd = serve()
+    without_name = lambda command: [x for i, x in enumerate(command) if i == 0 or command[i - 1] != "--name"]
+    assert len(prepared) == 1 and prepared[0][:3] == ["docker", "--host", host]     # its Docker socket
+    assert without_name(prepared[0][3:]) == without_name(expected_prepare[1:])      # the benchmark's own preparation
+    assert "--gpus" not in prepared[0] and prepared[0][prepared[0].index("--runtime") + 1] == "runc"   # CPU-only
+    assert prepared[0][prepared[0].index(image) + 1:][:5] == [
+        "/usr/local/bin/python3.11", "-B", "-m", "robotagentbench.simulation.native_deployment", "prepare"]
+
+    # what the benchmark starts for its own agents on the same selection, from the same helpers
+    config = tmp_path / "config"
+    config.mkdir()
+    run_json = config / "run.json"
+    theirs = docker_workflow.worker_command(run_json, {"worker": {
+        "agent": "internvla", "runtime": str(base), "image": image, "name": name, "gpu": gpu, "lock_root": str(locks),
+        "docker_host": host, "selection": str(selection)}})
+
+    def split(command):
+        cut = command.index(image)
+        head, mounts, k = [], [], 0
+        while k < cut:
+            if command[k] == "--mount":
+                mounts.append(command[k + 1])
+                k += 2
+            elif command[k] == "--name":
+                k += 2                                 # the benchmark's random container name
+            else:
+                head.append(command[k])
+                k += 1
+        return head, set(mounts), command[cut:]
+
+    mine_head, mine_mounts, mine_tail = split(cmd)
+    their_head, their_mounts, their_tail = split(theirs)
+    assert mine_head == their_head and head_is_theirs(their_head)
+    assert mine_mounts - their_mounts == {f"type=bind,src={ROOT},dst={ROOT},readonly",
+                                          f"type=bind,src={robot_dir},dst={robot_dir},readonly"}
+    assert their_mounts - mine_mounts == {f"type=bind,src={config},dst={config},readonly",       # its run configuration and
+                                          f"type=bind,src={selection.parent},dst={selection.parent},readonly"}   # its selection: `enter` reads them; the scene server gets their paths
+    owner = source / "short_tasks/agent_probe_v1/cap_v1/native_tools/openend_control_adapter_v1/model_runs"
+    assert mine_tail == [image, "/usr/local/bin/python3.11", "-B", "-u", str(ROOT / launcher.SCENE_SERVER),
+                         "--runtime", str(base), "--sdk-site", "/opt/robotagentbench/native", "--launch", str(launch),
+                         "--output", str(owner / name), "--lock-root", "/locks", "--gpu", "0", "--input-root", str(source),
+                         "--robot-dir", str(robot_dir), "--wrist-force", "joint_force", "--transport", "stdio",
+                         "--deployment", name, "--image-id", image, "--execute",
+                         "--public-input-binding", str(launch.parent / "public_input_binding.json")]
+    assert their_tail == [image, "/usr/local/bin/python3.11", "-B", "-u", "-m", "robotagentbench.model_examples.docker_workflow",
+                          "enter", str(run_json)]
+    (owner / name).mkdir(parents=True)                                  # the run identity was consumed
+    with pytest.raises(ValueError, match="already consumed"):
+        serve()
+    (owner / name).rmdir()                                              # a run that never started frees its identity:
+    again = serve()                                                     # the prepared caches are reused, not prepared twice
+    assert len(prepared) == 1 and again[again.index("--deployment") + 1] == name
+
+
+def head_is_theirs(head: list) -> bool:
+    """The benchmark's container prefix as its `namespace.command` states it: no network, interactive, read-only, unprivileged."""
+    return ("--network" in head and head[head.index("--network") + 1] == "none" and "--interactive" in head
+            and "--read-only" in head and "--cap-drop" in head and head[head.index("--cap-drop") + 1] == "ALL"
+            and "--runtime" in head and head[head.index("--runtime") + 1] == "nvidia" and "--gpus" in head)
 
 
 def test_round_robin_order(tmp_path: Path) -> None:

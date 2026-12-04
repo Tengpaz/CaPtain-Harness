@@ -562,6 +562,235 @@ def test_scene_server_commands_over_the_benchmarks_real_interfaces(tmp_path: Pat
     assert server.handle({"cmd": "close"})["status"] == "closed"      # the host's own close, then its result
 
 
+def test_what_the_scene_says_of_an_episode_and_its_timeout() -> None:
+    """A task settles a success flag and the agent's own stop is a scored attempt; a room session carries `native_outcome`
+    and the benchmark ends it by its own rules. The room's dispatcher states its no-progress timeout, nothing else does."""
+    from types import SimpleNamespace
+
+    from captain_harness.adapters.robotagentbench.scene_loop import episode_kind, no_progress_timeout
+
+    task = {"status": "running", "success": False, "scores": {"total": 0.0}}
+    assert episode_kind(task) == {"benchmark_ends_it": False, "scored_by": "success",
+                                  "ended_by": "the agent or the benchmark", "result_fields": ["scores", "status", "success"]}
+    room = {"status": "running", "evaluation_valid": False, "native_outcome": None, "last_native_frame": None, "error": None}
+    kind = episode_kind(room)                                          # an OpenEnd scenario: points only
+    assert kind["benchmark_ends_it"] and kind["scored_by"] == "points" and "success" not in kind["result_fields"]
+    assert episode_kind(dict(room, success=None))["scored_by"] == "points and a success flag"     # a long task, Task Discovery
+    assert episode_kind({})["scored_by"] == "unknown"
+    room_session = SimpleNamespace(room=SimpleNamespace(dispatch=SimpleNamespace(timeout=120.0)))
+    assert no_progress_timeout(room_session) == 120.0
+    assert no_progress_timeout(SimpleNamespace()) is None                        # a task session states none
+    assert no_progress_timeout(SimpleNamespace(room=SimpleNamespace(dispatch=SimpleNamespace(timeout=True)))) is None
+
+
+def test_the_mock_speaks_on_its_own_pipes() -> None:
+    """The stdio transport, end to end on a process: no token, the first message is init, one reply per command, binary
+    frames on the process's stdin and stdout (what a `docker run --interactive` carries between two processes)."""
+    from captain_harness.adapters.robotwin2 import wire
+
+    process = subprocess.Popen([sys.executable, "-m", SERVER, "--transport", "stdio"], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wire.send(process.stdin, {"cmd": "init", "seed": 3, "cameras": {"head": {"depth": True}, "right": {"depth": False}},
+                                  "options": {"camera_size": [48, 36]}})
+        process.stdin.flush()
+        reply = wire.recv(process.stdout)
+        assert reply["ok"] and reply["result"]["episode_id"] == "mock-scene-3"
+        assert reply["result"]["cameras"]["right"]["depth"] is False and reply["result"]["episode"]["scored_by"] == "success"
+        assert reply["result"]["episode"]["no_progress_timeout_s"] is None
+        wire.send(process.stdin, {"cmd": "step", "targets": {}, "ticks": 3})
+        process.stdin.flush()
+        assert wire.recv(process.stdout)["result"]["control_index"] == 3
+        wire.send(process.stdin, {"cmd": "close"})
+        process.stdin.flush()
+        closed = wire.recv(process.stdout)
+        assert closed["ok"] and closed["result"]["status"] == "running"   # the task double ends only at a contact
+    finally:
+        process.stdin.close()
+        assert process.wait(timeout=30) == 0
+
+
+@pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its room session")
+def test_a_room_session_of_the_benchmark_behind_its_own_session_host(tmp_path: Path, monkeypatch) -> None:
+    """The benchmark's own OpenEnd control session and its own SessionHost, loaded from the checkout, over a room double
+    with a no-progress watchdog. The scene server drives it as it drives a task; the benchmark ends the room by its own
+    rule (finished, not faulted); the result has no success flag; a close before that is incomplete."""
+    import base64
+    import importlib.util
+    import io
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    sys.path.append(str(Path(RAB_ROOT) / "src"))
+    try:
+        from robotagentbench.interfaces import mobile_base, robot_profiles as rp
+        from robotagentbench.runtime.action_host import SessionHost
+    finally:
+        sys.path.remove(str(Path(RAB_ROOT) / "src"))
+    from captain_harness.adapters.robotagentbench import scene_server
+
+    robot_dir = tmp_path / "robot"
+    export_robot_model(RAB_ROOT, robot_dir)
+    monkeypatch.setenv(scene_server.ROBOT_DIR_ENV, str(robot_dir))
+
+    adapter_path = (Path(RAB_ROOT) / "src/robotagentbench/backends/profiles/room/short_tasks/agent_probe_v1/cap_v1"
+                    "/native_tools/openend_control_adapter_v1/session_adapter.py")
+    spec = importlib.util.spec_from_file_location("rab_openend_session_adapter", adapter_path)
+    session_adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(session_adapter)
+
+    class Room:
+        """What an admitted room offers its control session: a clock, a frame counter, a dispatcher that ends the room
+        once no score increased for its timeout (as the benchmark's MultiTaskDispatcher does, at a frame boundary)."""
+
+        def __init__(self, timeout_s: float) -> None:
+            self.clock, self.frame, self.pending = SimpleNamespace(hz=60, current_time=0.0), 0, None
+            self.started, self.closed, self.faulted = True, False, False
+            self.dispatch = SimpleNamespace(ended=False, timeout=timeout_s, termination_reason=None, total_score=0.0,
+                                            last_progress_time=0.0)
+
+        def begin_control(self, robot, *, command_vw, base_velocity):
+            assert self.pending is None
+            self.pending = {"substeps": 3, "physics_hz": 60, "current_task": "cup"}
+            return dict(self.pending)
+
+        def after_physics(self, helper_report):
+            assert self.pending is not None and isinstance(helper_report, dict)
+
+        def finish_control(self, *, completed_substeps):
+            plan, self.pending = self.pending, None
+            self.clock.current_time += 0.05
+            self.frame += 1
+            idle = self.clock.current_time - self.dispatch.last_progress_time
+            timing = dict(current_task="cup", total_score=self.dispatch.total_score, elapsed_s=self.clock.current_time,
+                          no_progress_s=idle, no_progress_timeout_s=self.dispatch.timeout, timed_out=False)
+            if not self.dispatch.ended and idle > self.dispatch.timeout:
+                self.dispatch.ended, self.dispatch.termination_reason = True, "no_score_increase_timeout"
+                self.terminal_result = dict(timing, current_task=None, timed_out=True,
+                                            termination_reason="no_score_increase_timeout", scoreboard={})
+                timing = self.terminal_result
+            return {"plan": plan, "outcome": timing}
+
+        def close(self):
+            self.closed = True
+
+    order = list(rp.get(rp.MOBILE22).order)
+    limits = {n: tuple(contract.G1_ROBOT_LIMITS[n]) for n in (*order, *rp.INNER)}
+    names = list(rp.NATIVE_JOINTS)
+    driven = [n for n in names if n in limits]
+    native = rp.NativeAdapter(rp.MOBILE22, names, dict(rp.NATIVE_UNITS), driven, {n: 0.0 for n in driven}, limits)
+    buffer = io.BytesIO()
+    Image.new("RGB", (640, 480), (90, 90, 90)).save(buffer, format="PNG")      # what the benchmark's public filter admits
+    png = base64.b64encode(buffer.getvalue()).decode()
+
+    class Driver:
+        """The scene owner's side of the benchmark's driver contract, as its own CPU doubles fill it."""
+
+        def __init__(self, session) -> None:
+            self.session, self.limits, self.applied = session, {n: list(limits[n]) for n in order}, []
+            self.context, self.joints = "", {n: 0.0 for n in names}
+            for jaw in order[-2:]:
+                self.joints[jaw] = contract.GRIPPER_OPEN_RAD
+
+        def observe(self):
+            session = self.session
+            return {"episode_id": session.episode_id, "step": session.control_index, "time_s": session.clock.current_time,
+                    "instruction": session.plan["instruction"], "joints": dict(self.joints), "base_state": self.base_state(),
+                    "image_step": session.control_index, "images": {camera: png for camera in ("head", "left", "right")}}
+
+        def read_joints(self):
+            return dict(self.joints)
+
+        def base_state(self):
+            return dict(position_world_m=[0.0, 0.0, 0.0], orientation_world_xyzw=[0.0, 0.0, 0.0, 1.0],
+                        yaw_world_unwrapped_rad=0.0, linear_velocity_world_m_s=[0.0, 0.0, 0.0],
+                        angular_velocity_world_rad_s=[0.0, 0.0, 0.0])
+
+        def validate_targets(self, targets):
+            native.expand(targets)
+
+        def apply_action(self, targets, velocity):
+            self.applied.append(dict(targets))
+
+        def advance(self, dt):
+            return {"events": []}
+
+    def server_of(timeout_s: float):
+        session = session_adapter.OpenEndControlSession(Room(timeout_s), episode_id="room-1", instruction="Tidy the room.")
+        driver = Driver(session)
+        return scene_server.SceneServer(SessionHost(session, driver), rp=rp, mobile_base=mobile_base), session
+
+    server, session = server_of(timeout_s=0.5)
+    init = server.init_reply()
+    assert init["instruction"] == "Tidy the room." and init["episode"] == {
+        "benchmark_ends_it": True, "scored_by": "points", "ended_by": "the benchmark (its own rules end a room)",
+        "result_fields": ["episode_id", "error", "evaluation_valid", "last_native_frame", "native_outcome", "status",
+                          "step", "termination_reason"],
+        "no_progress_timeout_s": 0.5}
+    state = server.step({}, None, 5)                                     # 0.25 s: below the timeout
+    assert state["control_index"] == 5 and state["finished"] is False
+    running = server.handle({"cmd": "result"})
+    assert running["status"] == "running" and running["evaluation_valid"] is False and "success" not in running
+    assert running["last_native_frame"]["outcome"]["total_score"] == 0.0 and running["native_outcome"] is None
+    state = server.step({}, None, 20)                                    # the benchmark ends the room at the 11th step
+    assert state["control_index"] == 11 and state["finished"] is True
+    ended = session.result()
+    assert ended["status"] == "finished" and ended["evaluation_valid"] is True and "success" not in ended
+    assert ended["termination_reason"] == "no_score_increase_timeout" and ended["native_outcome"]["timed_out"] is True
+    assert not server.host.faulted and not server.host.closed             # the benchmark's own end is not a fault
+    with pytest.raises(ValueError, match="no longer accepts actions"):
+        server.step({}, None, 1)
+    assert server.handle({"cmd": "close"})["status"] == "finished"        # still the benchmark's settled result
+
+    server, session = server_of(timeout_s=60.0)
+    server.step({}, None, 3)
+    closed = server.handle({"cmd": "close"})                             # the agent's stop, before the benchmark's end
+    assert closed["status"] == "incomplete" and closed["evaluation_valid"] is False and closed["native_outcome"] is None
+    assert closed["step"] == 3 and closed["last_native_frame"]["outcome"]["total_score"] == 0.0
+
+
+@pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its deployment rule")
+def test_the_scene_servers_output_directory_follows_the_benchmarks_own_rule(tmp_path: Path) -> None:
+    """Without --output the scene server places an episode's output where the benchmark's own deployment does (its
+    docker_workflow.output_root), on a Runtime read by its own runtime(): one directory per owner, a fresh name each time."""
+    from captain_harness.adapters.robotagentbench import scene_server
+
+    original, base = Path("/opt/rab/original"), tmp_path / "runtime"
+    source = base / "src" / "robotagentbench"
+    source.mkdir(parents=True)
+    (base / "runtime.json").write_text(json.dumps({
+        "schema": "robotagentbench.local_installation.v1", "profile": "room", "runtime": str(original),
+        "source_root": str(original / "src" / "robotagentbench")}), encoding="utf-8")
+    sys.path.append(str(Path(RAB_ROOT) / "src"))
+    try:
+        from robotagentbench.model_examples.docker_workflow import output_root
+    finally:
+        sys.path.remove(str(Path(RAB_ROOT) / "src"))
+
+    def launch(task_name: str | None, manifest: str = "x/manifest.json") -> Path:
+        path = tmp_path / f"{task_name or 'short'}-{len(list(tmp_path.iterdir()))}.json"
+        path.write_text(json.dumps({
+            "schema": "openend.coding_room.launch.v1" if task_name else "openend.short_task.launch.v1",
+            "task_name": task_name, "manifest": manifest}), encoding="utf-8")
+        return path
+
+    cap = source / "short_tasks/agent_probe_v1/cap_v1"
+    openend = cap / "native_tools/openend_control_adapter_v1"
+    four = openend / "task_discovery_v1/four_scenarios_min10_v1"
+    expected = {launch("openend"): openend / "model_runs",
+                launch("task_discovery"): openend / "task_discovery_v1/model_runs",
+                launch("task_discovery", manifest=str(four / "generated_rooms/g/input.json")): four / "model_runs",
+                launch("long_task_17"): source / "short_tasks/agent_probe_v1/long_task_eval_setup_v1/model_runs",
+                launch(None): cap / "model_runs"}
+    for path, owner in expected.items():
+        assert output_root(source, json.loads(path.read_text())) == owner     # the benchmark's own rule, as it states it
+        placed = scene_server._native_output(base, path)
+        assert placed.parent == owner and placed.name.startswith("capx-native-") and len(placed.name) == 24
+    first = scene_server._native_output(base, next(iter(expected)))
+    assert first != scene_server._native_output(base, next(iter(expected)))    # fresh: the benchmark refuses a used one
+
+
 # --------------------------------------------------------------------------- the hand's stand-in
 from captain_harness.adapters.robotics.model import RobotCollisionModel  # noqa: E402
 from captain_harness.adapters.robotagentbench.twin import HandGeometry  # noqa: E402
@@ -661,10 +890,13 @@ class SceneServices:
         return (float(xs.mean()), float(ys.mean()))
 
 
-def _capx_config(tmp_path: Path, *, calibration=True, root=None, force_file=None) -> Path:
+def _capx_config(tmp_path: Path, *, calibration=True, root=None, force_file=None, room=None,
+                 transport: str = "socket") -> Path:
     config = {
         "primary_arm": "right",
-        "scene": {"launch_argv": [sys.executable, "-m", SERVER], "options": {"camera_size": [96, 72], "hfov_deg": 30}},
+        "scene": {"transport": transport,        # the client's side; the server's is its own --transport
+                  "launch_argv": [sys.executable, "-m", SERVER] + (["--transport", "stdio"] if transport == "stdio" else []),
+                  "options": {"camera_size": [96, 72], "hfov_deg": 30}},
         "control": {"control_frequency_hz": 20, "max_steps_per_call": 600, "osc_output_max": [0.02] * 3 + [0.2] * 3},
         "cameras": {"agentview": {"scene_camera": "head", "depth": True},
                     "robot0_eye_in_hand": {"scene_camera": "right", "depth": True}},
@@ -678,6 +910,8 @@ def _capx_config(tmp_path: Path, *, calibration=True, root=None, force_file=None
         config["robotagentbench"] = {"root": str(root)}
     if force_file is not None:
         config["control"]["force_calibration_file"] = str(force_file)
+    if room is not None:                # the double as a room the benchmark ends by its own no-progress timeout
+        config["scene"]["options"]["room"] = room
     path = tmp_path / "capx_config.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config), encoding="utf-8")
@@ -819,8 +1053,10 @@ def _exercise_every_capability(built, call: _Calls) -> None:
         assert not result.success and not result.executed, result.message
 
 
-def test_every_capability_once_over_the_mock_scene(tmp_path: Path) -> None:
-    built = _capx_world(tmp_path, _capx_config(tmp_path))
+@pytest.mark.parametrize("transport", ["socket", "stdio"])
+def test_every_capability_once_over_the_mock_scene(tmp_path: Path, transport: str) -> None:
+    """Over the loopback socket, and over the server's own pipes (the transport inside the benchmark's container)."""
+    built = _capx_world(tmp_path, _capx_config(tmp_path, transport=transport))
     call = _Calls(built.adapter)
     try:
         _exercise_every_capability(built, call)
@@ -904,6 +1140,58 @@ def test_a_benchmark_run_spends_no_control_step_before_the_first_call(tmp_path: 
             env.state = env._driver.read()
             env._sync(env.state)
             assert np.allclose(robot.planning_model().eef_pose(np.asarray(env.state.joints)), env.grip_site_pose(), atol=1e-9)
+    finally:
+        built.env.close()
+
+
+def test_a_room_the_benchmark_ends_is_scored_by_the_benchmark_alone(tmp_path: Path) -> None:
+    """An OpenEnd room has no success flag: its points are the benchmark's, settled only once its own no-progress
+    timeout has ended the room. The agent is told who ends the episode and what finish() does there; the benchmark's
+    result is kept host-side when the attempt ends and once more after the close."""
+    from captain_harness.adapters.robotagentbench.capx_episode import BENCHMARK_ENDED_EPISODE
+
+    rule = "a timeout of 2 seconds"
+    kept = tmp_path / "episode" / "robotagentbench" / "benchmark_result.json"
+    built = _capx_world(tmp_path, _capx_config(tmp_path, room={"no_progress_timeout_s": 2.0}))
+    try:
+        sim = built.env._driver.sim
+        assert sim.episode["benchmark_ends_it"] and sim.episode["scored_by"] == "points"
+        assert sim.episode["no_progress_timeout_s"] == 2.0 and "success" not in sim.episode["result_fields"]
+        assert built.task.endswith(BENCHMARK_ENDED_EPISODE.format(timeout=rule))
+        assert "do not call finish()" in built.task and "benchmark_ends_it=True" in built.logs[0]
+        assert not kept.exists()                                   # nothing is kept before the attempt ends
+        assert built.adapter.finalize().final_success is False     # no flag in a room: the scorer reads the points
+        at_finish = json.loads(kept.read_text())["at_finish"]
+        assert at_finish["episode_id"] == sim.episode_id
+        # the attempt ended for the harness, the benchmark's session is still open: it has settled nothing
+        assert at_finish["result"]["status"] == "running" and at_finish["result"]["evaluation_valid"] is False
+        assert at_finish["result"]["native_outcome"] is None and "success" not in at_finish["result"]
+    finally:
+        built.env.close()                                            # closed before the benchmark ended it
+    kept_now = json.loads(kept.read_text())
+    assert kept_now["at_close"]["result"]["status"] == "incomplete"
+    assert kept_now["at_close"]["result"]["evaluation_valid"] is False
+    assert set(kept_now) == {"at_finish", "at_close"}
+
+    # held still until the benchmark ends the room: then no action is taken any more, and the score is settled
+    out = tmp_path / "held"
+    built = _capx_world(out, _capx_config(tmp_path / "held", room={"no_progress_timeout_s": 2.0}))
+    call = _Calls(built.adapter)
+    try:
+        sim = built.env._driver.sim
+        assert call("hold", {"duration_s": 1.5}).success                    # 30 control steps: below the timeout
+        ended = call("hold", {"duration_s": 1.5})                           # the room ends inside this call, at step 41
+        assert not ended.success, ended.message
+        assert sim.result()["status"] == "finished" and sim.result()["evaluation_valid"] is True
+        later = call("navigate", {"forward_m_s": 0.1, "yaw_rate_rad_s": 0.0, "steps": 20})
+        assert not later.success and not later.executed       # one line of receipt: the traceback is the host's
+        assert later.message == "scene: robotagentbench scene navigate: ValueError: the episode no longer accepts actions"
+        assert "refused), call finish()." in built.task      # what to do once the environment ended it is part of the rule
+        assert built.adapter.finalize().final_success is False
+        at_finish = json.loads((out / "episode" / "robotagentbench" / "benchmark_result.json").read_text())["at_finish"]
+        assert at_finish["result"]["status"] == "finished" and at_finish["result"]["evaluation_valid"] is True
+        assert at_finish["result"]["native_outcome"]["total_score"] == 0
+        assert at_finish["result"]["termination_reason"] == "no_score_increase_timeout"
     finally:
         built.env.close()
 

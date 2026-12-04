@@ -44,7 +44,8 @@ def task_name(bench: str, task: dict) -> str:
     if bench == "robodojo":
         return f"{task['robodojo_task']}_L{task['layout_id']}"
     if bench == "robotagentbench":      # no suffix to strip: the harness's seed selects nothing on this backend
-        return str(task["rab_task_name"])
+        episode = task.get("rab_episode")        # a saved instance of the release: one episode per configuration
+        return str(task["rab_task_name"]) + (f"_e{int(episode):02d}" if episode is not None else "")
     return f"{task['suite']}_0_seed-{task['seed']}"
 
 

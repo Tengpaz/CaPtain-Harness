@@ -156,6 +156,9 @@ class SceneServer:
         spec = self.mobile_base.specification()
         return {"control_hz": 20, "episode_id": self.session.episode_id,
                 "instruction": self.session.plan["instruction"], "context": self.driver.context,
+                "episode": {**_loop().episode_kind(self.session.result()),   # success flag or points; who ends it
+                            "no_progress_timeout_s": _loop().no_progress_timeout(self.session)},
+                "native_output": _OPTIONS.get("output"),           # where the benchmark's own output of this run goes
                 "robot": {"kinematics_xml": model.xml, "contract": dict(model.contract),
                           "self_primitives": dict(model.self_primitives) if model.self_primitives else None},
                 "limits": {name: list(self.driver.limits[name]) for name in self.order},
@@ -443,6 +446,17 @@ class SceneServer:
         raise ValueError(f"unknown command {command!r}")
 
 
+_LOOP: Any = None
+
+
+def _loop():
+    """scene_loop.py by path, once: the harness is not installed in the benchmark's Python."""
+    global _LOOP
+    if _LOOP is None:
+        _LOOP = _by_path("rab_scene_loop", HERE / "scene_loop.py")
+    return _LOOP
+
+
 def scene_serve(host, output_stream=None) -> None:
     """The benchmark's line loop, replaced: the same host, our lines. Returns when the harness closes the episode,
     whereupon ``execute_native`` goes on with the benchmark's own result, report and shutdown."""
@@ -451,11 +465,44 @@ def scene_serve(host, output_stream=None) -> None:
     server = SceneServer(host, rp=rp, mobile_base=mobile_base)
     try:
         server.attach()
-        _by_path("rab_scene_loop", HERE / "scene_loop.py").listen(lambda: server)
+        if _OPTIONS.get("transport", "socket") == "stdio":
+            # As the benchmark's own client reaches its worker: the harness's lines come on its stdin, the replies go on
+            # the private pipe the benchmark kept of its stdout (native prints were sent to stderr). Binary frames on a
+            # duplicate of that descriptor: the benchmark's text stream is not ours to use or to close.
+            writer = getattr(output_stream, "output", output_stream)
+            if writer is None:
+                raise RuntimeError("the stdio transport needs the benchmark's output stream")
+            _loop().serve_stdio(lambda: server, sys.stdin.buffer, _loop().FdWriter(writer.fileno()))
+        else:
+            _loop().listen(lambda: server)
     finally:
         server.cleanup()
         if not host.closed:          # as the benchmark's own serve does when its lines end: the episode is closed
             host.close()
+
+
+def _native_output(runtime: Path, launch: Path) -> Path:
+    """Where the benchmark lets this launch's owner write. Its own rule (``docker_workflow.output_root``): an owner's
+    output stays in the owner's directory, which differs for short tasks, OpenEnd, Task Discovery and long tasks."""
+    from uuid import uuid4
+
+    from robotagentbench.example import runtime as configured
+    from robotagentbench.model_examples.docker_workflow import output_root
+
+    _, source, _ = configured(runtime)
+    owner = output_root(source, json.loads(launch.read_text(encoding="utf-8")))
+    return owner / f"capx-native-{uuid4().hex[:12]}"
+
+
+def _check_deployment(args) -> None:
+    """In the benchmark's container, as its own ``enter`` does before its worker: the per-run caches prepared on the host
+    are the ones of this image."""
+    from robotagentbench.simulation import native_deployment as deployment
+
+    verified = deployment.validate(args.runtime, args.deployment, image=args.image_id, sdk_site=deployment.SDK_ALIAS)
+    baseline = deployment.verify_image_baseline(sdk_site=deployment.SDK_ALIAS, check_visible_sdk=True)
+    if baseline != json.loads((verified["root"] / "image_baseline.json").read_text(encoding="utf-8")):
+        raise ValueError("Native image baseline differs from prepared caches")
 
 
 def _handoff(args, site: Path, usd: Path, physx: Path, package_root: Path) -> int:
@@ -474,7 +521,9 @@ def _handoff(args, site: Path, usd: Path, physx: Path, package_root: Path) -> in
             + f"runpy.run_path({str(script)!r},run_name='__main__')")
     forwarded = ["--runtime", str(args.runtime), "--sdk-site", str(args.sdk_site), "--launch", str(args.launch),
                  "--output", str(args.output), "--lock-root", str(args.lock_root), "--gpu", str(args.gpu),
-                 "--execute", "--wrist-force", args.wrist_force]
+                 "--execute", "--wrist-force", args.wrist_force, "--transport", args.transport]
+    if args.deployment is not None and args.image_id is not None:
+        forwarded += ["--deployment", args.deployment, "--image-id", args.image_id]
     if args.robot_dir is not None:
         forwarded += ["--robot-dir", str(Path(args.robot_dir).resolve())]
     for item in args.input_root:
@@ -511,7 +560,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--runtime", type=Path, required=True, help="the benchmark's runtime.json")
     parser.add_argument("--sdk-site", type=Path, required=True, help="the benchmark's Isaac Sim SDK site")
     parser.add_argument("--launch", type=Path, required=True, help="a prepared launch of the benchmark")
-    parser.add_argument("--output", type=Path, required=True, help="a fresh directory inside the benchmark's workspace")
+    parser.add_argument("--output", type=Path, help="a fresh directory inside the benchmark's workspace; without it the "
+                        "benchmark's own rule for the launch's owner places it")
     parser.add_argument("--lock-root", type=Path, required=True, help="the benchmark's shared GPU lock directory")
     parser.add_argument("--gpu", type=int, required=True)
     parser.add_argument("--input-root", type=Path, action="append", default=[])
@@ -520,6 +570,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--wrist-force", choices=("joint_force", "none"), default="joint_force",
                         help="joint_force: read the force through each wrist joint (unverified on a real run); "
                              "none: report no wrist force")
+    parser.add_argument("--transport", choices=("socket", "stdio"), default="socket",
+                        help="socket: a loopback TCP port; stdio: this server's own stdin and stdout, as the benchmark's "
+                             "agents reach its worker (its container has no network)")
+    parser.add_argument("--deployment", help="in the benchmark's container, with --image-id: the per-run caches prepared "
+                        "on the host, checked as its own worker does before it starts")
+    parser.add_argument("--image-id", help="the container image's immutable id (sha256:...), with --deployment")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
     if not args.execute:       # as the benchmark's own worker: without --execute nothing starts
@@ -533,15 +589,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     import robotagentbench
     from robotagentbench.example import sdk_paths
 
-    if os.environ.get(HANDOFF_MARKER) is None:     # the first interpreter only: refuse a task this server cannot serve
-        refused = _specialized(args.launch)
+    if os.environ.get(HANDOFF_MARKER) is None:     # the interpreter the harness started only
+        refused = _specialized(args.launch)        # refuse a task this server cannot serve before anything starts
         if refused is not None:
             return refused
+        if args.output is None:
+            args.output = _native_output(args.runtime, args.launch)
+    _OPTIONS["output"] = str(args.output)
     site, usd, physx = sdk_paths(args.sdk_site)
     if os.environ.get(HANDOFF_MARKER) != str(site):
         return _handoff(args, site, usd, physx, Path(robotagentbench.__file__).resolve().parents[1])
     # In the fresh interpreter the handoff started: the benchmark's own worker from here on, with our line loop
     # in place of the benchmark's (execute_native imports `serve` from this module after the simulation app is up).
+    if args.deployment is not None or args.image_id is not None:
+        if args.deployment is None or args.image_id is None:
+            raise ValueError("--deployment and --image-id go together")
+        _check_deployment(args)
     import robotagentbench.runtime.action_host as action_host
 
     action_host.serve = scene_serve

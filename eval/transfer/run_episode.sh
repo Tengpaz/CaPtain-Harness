@@ -29,6 +29,11 @@
 #               [RAB_CONFIG]: the backend config, rendered and completed by hand (the calibration numbers and the force
 #               calibration file that scripts/rab_scene_smoke.py helps measure); without it the template is rendered once
 #               per out_root, and the builder refuses an episode on a config without the measurements.
+#               [RAB_TEMPLATE]: robotagentbench_g1_capx.json (the default: scene_server.py under Isaac Sim Python), or
+#               robotagentbench_g1_capx_docker.json: the benchmark's own container, started per episode by
+#               scripts/rab_scene_launch.py from the selection.json of a restored instance of its release (what
+#               eval/transfer/robotagentbench/gen_tasks.py --release lists); ROBOTAGENTBENCH_PYTHON is then the benchmark's
+#               host Python, and [ROBOTAGENTBENCH_IMAGE], [ROBOTAGENTBENCH_DOCKER_HOST] name its image and Docker socket.
 # The episode is written to <out_root>/<task name>/ (episode_result.json, driver/ transcript, server logs, host-only files).
 set -uo pipefail
 BENCH=${1:?benchmark: robotwin2|simplerenv|robodojo|capbench|robotagentbench}; TASK=$(readlink -f "${2:?task.json}"); ROOT=${3:?out_root}; shift 3
@@ -68,9 +73,11 @@ case "$BENCH" in
   robotagentbench)
     SUITE=robotagentbench_capx
     # RAB_CONFIG: the config the operator rendered and completed (calibration numbers, force calibration file); else the
-    # template, rendered once per out_root, which has no measurements in it
+    # template, rendered once per out_root, which has no measurements in it. RAB_TEMPLATE picks the template: the
+    # default runs scene_server.py under Isaac Sim Python; robotagentbench_g1_capx_docker.json runs it in the
+    # benchmark's own container (scripts/rab_scene_launch.py) on restored instances of its release.
     if [ -n "${RAB_CONFIG:-}" ]; then CFG=$(readlink -f "${RAB_CONFIG:?}") || exit 2
-    else CFG=$(render robotagentbench_g1_capx.json robotagentbench_capx) || exit 2; fi
+    else CFG=$(render "${RAB_TEMPLATE:-robotagentbench_g1_capx.json}" robotagentbench_capx) || exit 2; fi
     CAP=200; WALL=${RAB_WALL_TIME:-3600}; ACTIONS=${RAB_MAX_ACTIONS:-2000}; CALLS=${RAB_MAX_TOOL_CALLS:-2000}; EGL=()
     export ROBOTAGENTBENCH_GPU=$GPU      # CAP is the benchmark's bound; WALL, ACTIONS and CALLS are the harness's own
     export CAPTAIN_HARNESS=$H            # the template launches the harness's scene_server.py from this checkout

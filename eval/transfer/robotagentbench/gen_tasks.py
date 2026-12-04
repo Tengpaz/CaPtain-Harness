@@ -1,30 +1,43 @@
 #!/usr/bin/env python3
-"""RobotAgentBench's standalone catalog -> the tasks the harness scene server serves, one task per line.
+"""RobotAgentBench's tasks -> the tasks the harness scene server serves, one task per line.
 
     python3 -I eval/transfer/robotagentbench/gen_tasks.py $ROBOTAGENTBENCH_ROOT > eval/transfer/robotagentbench/standalone_23.jsonl
+    python3 -I eval/transfer/robotagentbench/gen_tasks.py --release $RAB_ROOT/SavedConfigurations/release.json \
+        > eval/transfer/robotagentbench/release.jsonl
 
 The benchmark routes eleven of the 34 standalone tasks to owners of their own (its `run_original_worker`): five
 failure-recovery tasks, four atomic-coffee tasks and the two cloth tasks. Each keeps its own line loop, so the harness's
 scene_server.py refuses them before Isaac Sim starts, and nothing is listed for them here. What remains are the 23 tasks
-that go through the benchmark's generic native execution. The 23 OpenEnd scenarios go through it too, under another
-launch schema (`openend.coding_room.launch.v1`); none is listed, because nothing has run one on this backend yet.
+that go through the benchmark's generic native execution.
 
-The catalog and the three sets are read from the checkout as text (ast: none of the benchmark's code is imported), so
-the checkout stays as it is and the script runs under any Python 3.
+`--release` reads the benchmark's release of saved initial states (`robotagentbench.compact_initial_states.v1`: one
+compact state per task and episode, 30 episodes each) and lists every instance the same generic execution serves: the
+short tasks above, the four OpenEnd household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and
+Task Discovery, all through the one hook the harness replaces. Each line names the `selection.json` the benchmark's own
+restore writes for that instance (`scripts/rab_scene_launch.py restore-all`), which the container launcher then serves.
 
-One line is one prepared launch. `rab_launch` takes the place of `${ROBOTAGENTBENCH_LAUNCH}` in the backend config's
-scene.launch_argv for that episode (RabScene): prepare one launch per task where the line says, or edit the path. The
-initial state is a saved configuration inside the launch, and the harness's seed selects nothing on this backend: to run
-several configurations of a task, add one line per launch with a distinct `name` and the same `rab_task_name`.
+The checkout and the release are read as text (json and ast: none of the benchmark's code is imported), so the checkout
+stays as it is and the script runs under any Python 3. The routing of a saved instance is classified here as the
+benchmark's `saved_instance_release.restore._owner` does; an opt-in test holds the two against each other.
+
+One line is one prepared episode. `rab_launch` takes the place of `${ROBOTAGENTBENCH_LAUNCH}` in the backend config's
+scene.launch_argv for that episode (RabScene): a prepared launch for a scene server started directly, the benchmark's
+`selection.json` of a restored instance for the container launcher. The initial state is a saved configuration inside
+the launch, and the harness's seed selects nothing on this backend: to run several configurations of a task, add one
+line per launch with a distinct `name` and the same `rab_task_name`.
 """
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 LAUNCH_DIR_ENV = "ROBOTAGENTBENCH_LAUNCH_DIR"
+RELEASE_SCHEMA = "robotagentbench.compact_initial_states.v1"
+SELECTION = "selection.json"
 
 
 def assigned_strings(path: Path, name: str) -> list[str]:
@@ -63,19 +76,101 @@ def split(catalog: Path, original_backend: Path, cloth_binding: Path) -> tuple[l
     return [n for n in standalone if n not in owners], [n for n in standalone if n in owners]
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) != 1:
-        sys.stderr.write(__doc__)
-        return 2
-    source = Path(argv[0]).resolve() / "src" / "robotagentbench"
+SERVED = ("ordinary", "context", "task", "long", "room")     # the owners the generic native execution serves
+
+
+def instance_owner(row: dict, state: dict) -> str:
+    """Where the benchmark's restore routes one saved instance (`saved_instance_release.restore._owner`, read here as the
+    rules it applies to the saved state). `ordinary`, `context` and `task` are short tasks, `long` the eight long tasks,
+    `room` the four OpenEnd scenarios and Task Discovery: all go through the generic native execution. `cloth`,
+    `specialized` and `composition` are the owners that keep a line loop of their own."""
+    options, request = state.get("launch_options") or {}, state.get("task_parameters") or {}
+    name = options.get("task_name", request.get("task_name"))
+    kind = state.get("kind", row.get("kind"))
+    profile = state.get("source_profile", row.get("source_profile"))     # as `describe` completes the state from its row
+    if kind == "cloth" or profile == "cloth":
+        return "cloth"
+    if profile in ("failure_recovery", "atomic_coffee"):
+        return "specialized"
+    recipe = state.get("scene_recipe")
+    if not isinstance(recipe, dict) or not all(key in recipe for key in ("layout", "plan")):
+        raise SystemExit(f"{row.get('task_id')} episode {row.get('episode')}: the benchmark restores saved scenes only, "
+                         "and this instance has no original saved scene recipe")
+    if options.get("schema") == "openend.coding_room.launch.v1":
+        if name and name.startswith("long_task_"):
+            return "long"
+        if name in ("openend", "task_discovery"):
+            return "room"
+        raise SystemExit(f"{row.get('task_id')}: a room-owner identity the benchmark's restore does not name")
+    if options.get("schema") != "openend.short_task.launch.v1":
+        raise SystemExit(f"{row.get('task_id')}: a launch schema the benchmark's restore does not serve")
+    if name in ("select_drink", "select_snack", "select_trash", "select_sofa"):
+        return "context"                      # short tasks that carry public task context
+    policy = (recipe.get("task_scene_policy") or {}).get("task_name")
+    if policy in ("microwave_heat_take", "wipe_table", "stock_wooden_tray", "stock_wooden_tray_interference"):
+        return "task"                         # short tasks with a saved composition of their own
+    return "composition" if policy else "ordinary"     # any other policy: the benchmark asks for an owner of its own
+
+
+def release_rows(release: Path) -> tuple[list[dict], dict[str, list[str]]]:
+    """One row per saved instance the generic native execution serves; and the instances it does not serve, by owner."""
+    raw = release.read_bytes()
+    bank = json.loads(raw)
+    if bank.get("schema") != RELEASE_SCHEMA or not isinstance(bank.get("instances"), list):
+        raise SystemExit(f"{release}: expected the benchmark's release of saved initial states ({RELEASE_SCHEMA})")
+    digest = hashlib.sha256(raw).hexdigest()
+    rows, refused, seen = [], {}, set()
+    for row in bank["instances"]:
+        task, episode = row.get("task_id"), row.get("episode")
+        if (not isinstance(task, str) or not task or type(episode) is not int or not 1 <= episode <= 30
+                or (task, episode) in seen):
+            raise SystemExit(f"{release}: every instance needs one task_id and an episode from 1 through 30, once")
+        seen.add((task, episode))
+        relative = row.get("state")
+        if (not isinstance(relative, str) or relative.startswith("/") or ".." in Path(relative).parts
+                or "\\" in relative or Path(relative).as_posix() != relative):
+            raise SystemExit(f"{release}: {task} episode {episode}: the saved state must be a member of the release")
+        state = json.loads((release.parent / relative).read_text(encoding="utf-8"))
+        owner = instance_owner(row, state)
+        if owner not in SERVED:
+            refused.setdefault(owner, []).append(f"{task}_e{episode:02d}")
+            continue
+        name = f"{task}_e{episode:02d}"
+        rows.append({"name": name, "rab_task_name": task, "rab_episode": episode, "rab_owner": owner,
+                     "rab_actual_seed": row.get("actual_seed"), "rab_release_sha256": digest,
+                     "rab_launch": "${" + LAUNCH_DIR_ENV + "}/" + name + "/" + SELECTION})
+    order = sorted(rows, key=lambda r: (r["rab_task_name"], r["rab_episode"]))
+    return order, {owner: sorted(set(names)) for owner, names in sorted(refused.items())}
+
+
+def standalone(source: Path) -> tuple[list[dict], list[str]]:
     served, own = split(source / "tasks" / "catalogs.json", source / "simulation" / "original_backend.py",
                         source / "simulation" / "cloth_binding.py")
-    for name in served:
-        print(json.dumps({"name": name, "rab_task_name": name,
-                          "rab_launch": "${" + LAUNCH_DIR_ENV + "}/" + name + ".json"}))
-    sys.stderr.write(f"{len(served) + len(own)} standalone tasks: {len(served)} through the generic native execution, "
-                     f"{len(own)} on task-specific owners ({', '.join(own)})\n")
-    return 0
+    rows = [{"name": name, "rab_task_name": name,
+             "rab_launch": "${" + LAUNCH_DIR_ENV + "}/" + name + ".json"} for name in served]
+    return rows, own
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 1 and not argv[0].startswith("-"):
+        rows, own = standalone(Path(argv[0]).resolve() / "src" / "robotagentbench")
+        for row in rows:
+            print(json.dumps(row))
+        sys.stderr.write(f"{len(rows) + len(own)} standalone tasks: {len(rows)} through the generic native execution, "
+                         f"{len(own)} on task-specific owners ({', '.join(own)})\n")
+        return 0
+    if len(argv) == 2 and argv[0] == "--release":
+        rows, refused = release_rows(Path(argv[1]).resolve())
+        for row in rows:
+            print(json.dumps(row))
+        served = Counter(row["rab_owner"] for row in rows)
+        sys.stderr.write(f"{len(rows)} saved instances through the generic native execution ("
+                         + ", ".join(f"{n} {owner}" for owner, n in sorted(served.items())) + "); not served: "
+                         + ("; ".join(f"{len(names)} on the {owner} owner" for owner, names in refused.items()) or "none")
+                         + "\n")
+        return 0
+    sys.stderr.write(__doc__)
+    return 2
 
 
 if __name__ == "__main__":

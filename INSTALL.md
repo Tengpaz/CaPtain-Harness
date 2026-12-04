@@ -223,16 +223,21 @@ python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requireme
   Sim's own). A checkout of the benchmark is read at run time for its public robot model (`ROBOTAGENTBENCH_ROOT`);
   nothing of it is vendored (its GenieSim robot resources are CC BY-NC-SA 4.0).
 - **Checked without a simulator.** `.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py` runs the
-  whole stack (facade, CaP-X adapter, scene lines) over a CPU double of the scene, every capability once. With
-  `ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench` the same file also runs it over the benchmark's real G1 kinematics and
-  checks the scene server's commands against its real interface modules (opt-in: that executes third-party code).
+  whole stack (facade, CaP-X adapter, scene lines) over a CPU double of the scene, every capability once, over a socket
+  and over pipes, and a room the benchmark ends. With `ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench` the same file also
+  runs it over the benchmark's real G1 kinematics, its real OpenEnd control session and session host, and checks the
+  scene server's commands against its real interface modules; `tests/test_transfer_wiring.py` then holds the generator's
+  routing and the container launcher's command against the benchmark's own (opt-in: that executes third-party code).
 - **Measure once on the GPU machine.** The benchmark publishes no hand geometry: three calibration numbers and one
   static wrist-force calibration come from `scripts/rab_scene_smoke.py`. The order of the first run, and what each step
   has to establish, is in [docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx).
   **Nothing on the GPU side has been run yet.**
 - **Run.** `eval/transfer/run_episode.sh robotagentbench <task.json> <out_root>`, then `eval/transfer/run_jobs.py` and
   `eval/transfer/summarize.py` as in [`eval/transfer/README.md`](eval/transfer/README.md#robotagentbench-the-22-cap-x-capabilities).
-  One episode is one launch the benchmark prepared.
+  One episode is one saved instance the benchmark prepared. In the benchmark's own container (its deployment, with no
+  network in it): `scripts/rab_scene_launch.py` restores a task list with the benchmark's own restore and starts each
+  episode's container with the harness's scene server on its stdin and stdout; `RAB_TEMPLATE=robotagentbench_g1_capx_docker.json`
+  selects that config. Not run.
 - **Inputs the agent uses.** Beyond the benchmark's official observation: rendered depth (head and the primary arm's
   wrist), camera intrinsics/extrinsics, a wrist force read through the joint that carries each gripper, and SAM3 +
   Molmo2-8B. Not given: the navigation map and the second wrist camera; the frames are each camera's central square at
