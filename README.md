@@ -124,6 +124,7 @@ python3 eval/transfer/summarize.py robotwin2 runs/my-model/robotwin2
 | [Harness reference](docs/harness.md) | know exactly what the model sees, the budgets, the completion gate, the episode files and the design rules |
 | [LIBERO-family evaluation](docs/harness.md#reproduce-the-papers-evaluations) | run the LIBERO, LIBERO-PRO, LIBERO-Plus and LIBERO-MAX task lists with the paper protocol |
 | [Transfer benchmarks](eval/transfer/README.md) | run RoboTwin 2.0, RoboDojo, SimplerEnv or CaP-Bench with their official protocols and scorers |
+| [RobotAgentBench input adapter](docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress) | run its synthetic episode on a CPU; what the model sees and what stays on the host |
 | [Hardware backend](docs/harness.md#hardware-backend-real-robots) | connect a real robot: driver protocol, kinematic twin, cameras, monocular depth |
 | [AGENTS.md](AGENTS.md) | hand the repository to a coding agent: map, rules and checks |
 | [CaPtain](https://github.com/waltstephen/CaPtain) | train your own model in this harness (SFT on agent trajectories, RL with a physics critic) |
@@ -141,11 +142,32 @@ python3 eval/transfer/summarize.py robotwin2 runs/my-model/robotwin2
 | SimplerEnv | `simplerenv_sim` | `simplerenv` | SimplerEnv, SAPIEN 2.2 | WidowX 250s (Google Robot supported) |
 | CaP-Bench | `capgym_{lift,stack,restack,nut,wipe}` | `capgym` | CaP-Gym tasks rebuilt on robosuite 1.4 | Franka Panda |
 | Real robots | `hardware_real` | `hardware` | your driver + a MuJoCo kinematic twin | your arm (MJCF twin + calibration profile) |
+| RobotAgentBench (input adapter, in progress) | `robotagentbench` (real source; transport not wired yet), `robotagentbench_mock` (synthetic, CPU) | `robotagentbench` | Isaac Sim through the benchmark's own worker | AgiBot G1 (mobile dual-arm) |
 
 Every backend gives the agent the same kinds of measurements: RGB-D with intrinsics, measured joint and gripper state, and
 a wrist force or contact signal. Where these go beyond a benchmark's official observation, it is stated per benchmark in
 [INSTALL.md](INSTALL.md#5-per-backend-requirements) and [eval/transfer/README.md](eval/transfer/README.md). The agent never
-receives object poses, the success predicate or task progress.
+receives object poses, the success predicate or task progress. The RobotAgentBench input adapter is the one exception
+on the input side: it passes the benchmark's public observation only (RGB, measured state, explored map) and keeps
+contacts and forces host-side ([below](#robotagentbench-input-adapter-in-progress)).
+
+### RobotAgentBench input adapter (in progress)
+
+The input side of a RobotAgentBench backend is in place and testable on a CPU; the transport to the benchmark's Isaac Sim
+worker is not wired yet. `adapters/robotagentbench/` turns the benchmark's observation (three cameras, an explored
+navigation map, measured joint and base state, instruction and public context) into the harness observation shape, maps
+its 20 Hz joint-target interface onto low-level capabilities, and records contacts, force peaks, dropped or toppled
+objects, disturbances and context-rule state in a host-only safety probe. A synthetic source stands in for the simulator:
+
+```bash
+python scripts/rab_mock_episode.py --out runs/rab-mock --no-sandbox        # macOS (no bwrap): development run only
+python scripts/rab_mock_episode.py --out runs/rab-mock                     # Linux with bwrap
+POLICY_URL=... POLICY_MODEL=... CAPTAIN_API_KEY=... \
+  python scripts/rab_mock_episode.py --out runs/rab-mock                   # an OpenAI-compatible model instead of the fixed program
+```
+
+The public/private split, the capability mapping, what stays on the host, and what is not done yet:
+[harness reference](docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress).
 
 ## Results with CaPtain-4B
 
@@ -185,7 +207,7 @@ CaPtain-4B was trained only on LIBERO, in this harness. Success rates in % (host
 - **Adding a backend or robot.** Add a backend under `adapters/` that exposes the same capability manifest, register its
   suite, add a task list, and run `pytest tests/test_transfer_wiring.py`. For a real arm, implement the driver protocol in
   `adapters/hardware/facade.py`.
-- **Checks.** `.venv-libero/bin/python -m pytest -q tests/test_react_*.py tests/test_server_env_server.py tests/test_import_boundaries.py tests/test_transfer_wiring.py` (CPU, seconds).
+- **Checks.** `.venv-libero/bin/python -m pytest -q tests/test_react_*.py tests/test_server_env_server.py tests/test_import_boundaries.py tests/test_transfer_wiring.py tests/test_robotagentbench_adapter.py` (CPU, seconds).
 
 ## License
 

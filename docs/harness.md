@@ -139,7 +139,7 @@ These hooks are used by the RL trainer of [CaPtain](https://github.com/waltsteph
 ## Tests
 
 ```bash
-.venv-libero/bin/python -m pytest -q tests/test_react_*.py tests/test_server_env_server.py tests/test_import_boundaries.py tests/test_transfer_wiring.py   # driver + server + transfer wiring, seconds
+.venv-libero/bin/python -m pytest -q tests/test_react_*.py tests/test_server_env_server.py tests/test_import_boundaries.py tests/test_transfer_wiring.py tests/test_robotagentbench_adapter.py   # driver + server + transfer wiring + RobotAgentBench adapter, seconds
 MUJOCO_GL=osmesa .venv-libero/bin/python -m pytest -q                                                                          # everything, ~20 min CPU
 ```
 
@@ -169,9 +169,100 @@ Some adapter tests in the full suite have long-standing failures that already ex
 | `simplerenv_sim` | `adapters/simplerenv` (SAPIEN 2.2 scene server in SimplerEnv's env) | SimplerEnv, WidowX visual matching (Google Robot supported) |
 | `capgym_{lift,stack,restack,nut,wipe}` | `adapters/capgym` | CaP-Bench tasks rebuilt in robosuite 1.4 |
 | `hardware_real` | `adapters/hardware` | a real robot arm through a user-supplied driver |
+| `robotagentbench` / `robotagentbench_mock` | `adapters/robotagentbench` | RobotAgentBench input adapter: a real source's suite, and the synthetic CPU episode (below) |
 
 The transfer benchmarks, their install steps, official protocol settings and the extra inputs the harness uses on each
 of them are described in [`eval/transfer/README.md`](../eval/transfer/README.md).
+
+## RobotAgentBench backend (input adapter, work in progress)
+
+RobotAgentBench ([paper](https://arxiv.org/abs/2610.34649), [code](https://github.com/AetherLabsAI/RobotAgentBench)) is an
+open-world household benchmark on Isaac Sim with the AgiBot G1 mobile dual-arm robot. Its agent-facing interface is one
+head camera, two wrist cameras, a read-only explored navigation map, a measured 23-dimensional robot state and a
+22-dimensional action interface at 20 Hz (20 joint targets + base forward velocity and yaw rate; at most 600 control
+steps per tool call).
+
+What is in place and tested on a CPU (`adapters/robotagentbench/`, `tests/test_robotagentbench_adapter.py`):
+
+| Module | Role |
+|---|---|
+| `contract.py` | the benchmark's wire contract: observation keys, joint order, action rows, limits |
+| `source.py` | `RabSource`, the only seam to the benchmark: `reset`, `observe` (never advances physics), `send_chunk`, `close` |
+| `input_adapter.py` | `split_packet`: the public half (allowlist) and the host-only half of every observation; images, map, measured state |
+| `primitives.py` | the benchmark's control interface as capabilities, with pre / post hooks around every call |
+| `safety.py` | the host-only safety probe: contacts, force peaks, toppled or dropped objects, disturbances, context-rule state |
+| `mock_source.py` | `MockRabSource`: a synthetic episode that speaks the same wire contract |
+| `environment.py` | the `EnvironmentPort` over a source: reset, observe, execute, finalize, hidden audit |
+| `episode.py`, `task_text.py` | the env-server builder and the backend's own TASK.md text |
+
+**Run it on a CPU** (no simulator, no GPU; `runs/` is not tracked):
+
+```bash
+python scripts/rab_mock_episode.py --out runs/rab-mock --no-sandbox        # macOS has no bwrap: development run only
+python scripts/rab_mock_episode.py --out runs/rab-mock                     # Linux with bwrap
+POLICY_URL=... POLICY_MODEL=... CAPTAIN_API_KEY=... \
+  python scripts/rab_mock_episode.py --out runs/rab-mock                   # an OpenAI-compatible model instead of the fixed program
+```
+
+The script runs the production env server (`--suite robotagentbench_mock`), the real `python` tool with `robot.py`, and
+the real Loop, so the episode directory has the production layout: `calls.jsonl` (one receipt per call),
+`driver/requests.jsonl`, `driver/transcript.jsonl`, `driver/views.jsonl`, and the host-only files below. Without an
+endpoint a fixed program plays the model (`SCRIPTED_TURNS` in the script). On macOS there is no bwrap, so the script
+refuses to run without `--no-sandbox`; that mode is for development only: nothing isolates the agent's session, and the
+hidden files are protected only by being written at finish.
+
+**Suites.** `robotagentbench` takes a real source: `--rab-source package.module:factory`, called as `factory(config, task)`
+with `--rab-config` and `--rab-task` (template: `configs/benchmarks/robotagentbench_g1.json`). `robotagentbench_mock`
+runs the synthetic source and refuses any other. The two names keep a synthetic episode from being mistaken for a
+benchmark result.
+
+**What the model sees.** Seven capabilities plus `finish()`: `observe`, `get_robot_state`, `move_joints`, `move_to`,
+`navigate`, `gripper`, `look`. There are no perception services on this backend (no `segment`, `point`, depth or
+intrinsics). `observe()` returns the three camera frames and the map as images with the roles `head`, `wrist_left`,
+`wrist_right` and `map` (`value["views"]` says what each one shows), the measured joints, gripper openings and base pose,
+the map metadata, and the instruction and public context (`context_changed` when either changed). Receipts are one line
+of measured values, as on every backend.
+
+| RobotAgentBench | harness capability |
+|---|---|
+| joint-target rows (20 Hz) | `move_joints`: named targets, interpolated from the measured positions |
+| `move_eef_to(pose)` | `move_to`: the Cartesian goal of one arm, solved by the source |
+| base forward velocity / yaw rate | `navigate` |
+| gripper joint | `gripper`: open, close, or an opening fraction |
+| head yaw / pitch | `look` |
+
+A physical call is one chunk. Limits are enforced without clipping: an out-of-range target fails before anything is
+written, and the chunk is validated once more as a whole before it is sent. Only a request that never reached the
+simulator is retried (`--rab-max-retries`, default 0); a failed native write never is. A chunk the host stops early (a
+contact in the mock) returns `controller_rejected` together with the rows that did run. `pre_hook` / `post_hook` on the
+primitive layer receive every call's record (arguments, error, retries, executed steps, physics feedback).
+
+**Hidden state stays on the host.** `split_packet` builds the public half from allowlists: a field that is not named
+there stays on the host, and every dropped field is listed in `stripped_keys` (in the env server's log and in
+`hidden_rab_scores.json`). The evaluator's own fields (`navigation/private_geometry`, `target_bindings`, `task_state`,
+`process_scores`, `termination`, `safety_events`) never reach a served response; the tests scan every route and every
+model request for them. Host-only files, all written at finish: `hidden_rab_safety.jsonl` (one row per physical call and
+one per event, in the channels `collision`, `force`, `object`, `disturbance`, `context_rule`, `request`, each carrying the
+public `call_index` of `calls.jsonl`), `hidden_rab_scores.json` (process scores, termination, completion trace), and the
+env server's `hidden_object_audit.jsonl` and `hidden_success_audit.jsonl`. There is no completion gate on this backend:
+the benchmark owns its process scores and completion check, which the host reads once, at finish.
+
+**Inputs beyond the benchmark's official policy observation.** None. The agent gets the benchmark's public observation
+only: three RGB cameras, the explored map, the measured joints and base state, the instruction and the public context. It
+gets no depth, no camera calibration, no contact or force signal (contacts and force peaks go to the host-side probe
+only) and no perception services. If a real source adds an `eef` field (the forward kinematics of the measured joints,
+which the `executed_distance_m` receipt uses), that is one addition and will be stated here.
+
+**Not done, or not verified.**
+- The transport to the benchmark's Isaac Sim worker is not written. The RAB-side names above follow the paper and the
+  runtime guide; check them against the benchmark's `interfaces/` when wiring it.
+- The joint names in `contract.py` are the adapter's canonical names; map the benchmark's native names onto them.
+- Arm joint ranges are not pre-checked by the harness (the benchmark does not state them publicly); pass them in
+  `joint_limits` once they are known.
+- `MockRabSource` is synthetic: its "physics", task and scores are not the benchmark's.
+- **The model-visible text differs from the released template.** TASK.md on this backend has its own intro, observation
+  bullet, judging note and physical-tool list (opt-in overrides in `task_markdown.py`; the default rendering is unchanged
+  and a hash in the tests pins it). CaPtain-4B / CaPtain-4B-SFT are off-distribution here.
 
 ## Hardware backend (real robots)
 

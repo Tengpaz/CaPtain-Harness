@@ -10,6 +10,7 @@ task lists, protocol tools and scorers for these runs. The backends are part of 
 | RoboDojo | `robodojo_sim` | `adapters/robodojo` | RoboDojo @ cb2a37d, Isaac Sim 5.1 + IsaacLab | dual ARX X5 (RoboDojo's own embodiment) |
 | SimplerEnv | `simplerenv_sim` | `adapters/simplerenv` | SimplerEnv @ eddb569 + ManiSkill2_real2sim @ ef7a4d4, SAPIEN 2.2.2 | WidowX 250s (Bridge); Google Robot also supported |
 | CaP-Bench | `capgym_{lift,stack,restack,nut,wipe}` | `adapters/capgym` | robosuite 1.4 in the LIBERO venv | Franka Panda |
+| RobotAgentBench (input adapter, in progress) | `robotagentbench` / `robotagentbench_mock` | `adapters/robotagentbench` | Isaac Sim through the benchmark's own worker (transport not wired yet); `_mock`: a synthetic source on a CPU | AgiBot G1 (mobile dual-arm) |
 
 The policy-facing side is identical to the LIBERO evaluation: the same `python` tool, the same 22 capabilities plus
 `finish()`, the same receipts, the same TASK.md (only the one-paragraph robot introduction, the relation line that depends
@@ -45,7 +46,8 @@ Benchmark config templates are in `configs/benchmarks/`; `run_episode.sh` render
 
 CaPtain-Harness gives the agent the same kinds of measurements on every backend. Compared with the official observation
 of each benchmark, the agent additionally uses the following. It never receives object poses, the success predicate,
-task progress or any other simulator ground truth; these are read only host-side, for scoring.
+task progress or any other simulator ground truth; these are read only host-side, for scoring. The RobotAgentBench rows describe an input adapter under construction: it
+has no task list or scorer in this directory yet; see [docs/harness.md](../../docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress).
 
 | Benchmark | Official policy observation | Additionally used by CaPtain-Harness |
 |---|---|---|
@@ -53,6 +55,7 @@ task progress or any other simulator ground truth; these are read only host-side
 | RoboDojo | 3 RGB cameras, joint and end-effector state, commanded gripper value | simulated depth images, camera intrinsics/extrinsics, a simulated wrist force/torque reading (PhysX joint-6 wrench; the X5 has no wrist sensor), measured gripper aperture, SAM3 + Molmo2-8B |
 | SimplerEnv | one RGB camera (with the real-image overlay in visual matching) | rendered depth and the intrinsics/extrinsics of the same camera, an added simulated wrist camera on the gripper (512x512, fovy 75 deg, RGB-D; not part of the official protocol), a wrist contact-force signal (contact impulses on the gripper links), SAM3 + Molmo2-8B |
 | CaP-Bench | one RGB-D camera (`robot0_robotview`) and, depending on the tier, privileged poses or perception APIs | the LIBERO harness inputs: head RGB-D at CaP-Gym's camera pose, the robosuite wrist camera, calibrated wrist force; no privileged poses |
+| RobotAgentBench | RGB from one head and two wrist cameras, the explored navigation map, measured robot state, instruction and public context | nothing beyond it: no depth, no camera calibration, no contact or force signal, no perception services. Contacts and force peaks go to a host-side safety probe only |
 
 ## RoboTwin 2.0
 

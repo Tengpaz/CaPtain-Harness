@@ -197,6 +197,17 @@ python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requireme
 - **Inputs the agent uses.** The LIBERO harness inputs: head RGB-D at CaP-Gym's camera pose, robosuite's wrist camera, and
   calibrated wrist force. No privileged poses.
 
+### RobotAgentBench (input adapter, in progress)
+
+- **Environment.** Nothing extra for the synthetic episode: it needs only the harness dependencies (the base
+  requirements of `pip install -e .`). The benchmark itself (Isaac Sim in Docker, its asset release) is not wired to
+  the harness yet; until it is, the adapter runs against `MockRabSource`.
+- **Run.** `python scripts/rab_mock_episode.py --out runs/rab-mock` on Linux with bwrap; add `--no-sandbox` on macOS
+  (development only: no isolation there).
+- **Inputs the agent uses.** The benchmark's public observation only: RGB from the head and two wrist cameras, the
+  explored navigation map, measured joints and base state, the instruction and the public context. No depth, no
+  camera calibration, no contact or force signal, no perception services.
+
 ### Hardware (real robots)
 
 - **Environment.** `.venv-transfer` (MuJoCo 3 for the kinematic twin) plus your robot's own SDK.
