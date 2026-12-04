@@ -159,17 +159,13 @@ def drive(out: Path, info: Mapping[str, Any], *, client: Any, model: str, profil
                                                          deadline_monotonic=deadline),
             tool_description=python_session.tool_description(python_cell_timeout_s),
             incomplete_nudges=incomplete_nudges, incomplete_nudge_text=INCOMPLETE_NUDGE_TEXT)
-        health_cache: dict[str, Any] = {"t": 0.0, "finished": False}
-
         def environment_finished() -> bool:
-            now = time.monotonic()
-            if not health_cache["finished"] and now - health_cache["t"] >= 2.0:
-                health_cache["t"] = now
-                try:
-                    health_cache["finished"] = bool(http_json(url + "/health").get("finished"))
-                except Exception:  # noqa: BLE001 - a health hiccup must not stop the loop
-                    pass
-            return health_cache["finished"]
+            # polled before every model request, without a cache: an episode that ends inside a tool call must not
+            # cost another model request (the benchmark counts model responses)
+            try:
+                return bool(http_json(url + "/health", timeout=10).get("finished"))
+            except Exception:  # noqa: BLE001 - a health hiccup must not stop the loop
+                return False
 
         loop.stop_when = environment_finished
         holder: dict[str, Any] = {}

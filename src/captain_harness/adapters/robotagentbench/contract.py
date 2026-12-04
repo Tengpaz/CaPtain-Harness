@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Mapping
 
 OBSERVATION_SCHEMA = "rab-observation/v1"
 NAVIGATION_PACKET = "openend.native_map_only.v1"
