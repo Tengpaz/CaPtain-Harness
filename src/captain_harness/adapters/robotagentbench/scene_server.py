@@ -89,7 +89,7 @@ class SceneServer:
         self.settings = self.stage = self.rep = self.robot = None
         self.dof_names, self.wrist = [], None
         self.cameras, self.resolutions, self.depth_enabled = {}, {}, {}
-        self.products, self.depth = [], {}
+        self.products, self.depth, self._aspect_checked = [], {}, set()
 
     def attach(self) -> None:
         """Bind what only the running simulation has: the stage, a robot view, a depth annotator per camera."""
@@ -147,7 +147,7 @@ class SceneServer:
         model = _by_path("rab_kinematics", HERE / "kinematics.py").load_robot_model(directory)
         spec = self.mobile_base.specification()
         return {"control_hz": 20, "episode_id": self.session.episode_id,
-                "instruction": self.session.plan["instruction"], "context": "",
+                "instruction": self.session.plan["instruction"], "context": self.driver.context,
                 "robot": {"kinematics_xml": model.xml, "contract": dict(model.contract),
                           "self_primitives": dict(model.self_primitives) if model.self_primitives else None},
                 "limits": {name: list(self.driver.limits[name]) for name in self.order},
@@ -220,6 +220,10 @@ class SceneServer:
                 raise ValueError(f"{name!r} is not a trunk joint (torso lift, waist, head)")
             command[name] = float(value)
         self.driver.validate_targets(command)       # the benchmark's own limits check, the paired fingers included
+        for name, target in command.items():        # and, as the benchmark's host checks a chunk: every target in limits
+            low, high = self.driver.limits[name]
+            if not low <= target <= high:
+                raise ValueError("Joint target outside native limits")
         return command
 
     def _base(self, base: Sequence[float] | None) -> dict[str, float]:
@@ -233,8 +237,11 @@ class SceneServer:
             raise RuntimeError("the outcome of the last write is uncertain; the scene cannot resume")
         if self.host.closed or self.session.result()["status"] != "running":
             raise ValueError("the episode no longer accepts actions")
-        actual = self.driver.base_state()
         try:
+            now = self.session.clock.current_time
+            actual = self.driver.base_state()
+            if self.session.clock.current_time != now:
+                raise RuntimeError("Base measurement advanced physics")
             interval = self.session.begin_control(
                 {"xy": actual["position_world_m"][:2], "yaw": math.degrees(actual["yaw_world_unwrapped_rad"])},
                 command_vw=tuple(base[name] for name in self.mobile_base.NAMES),
@@ -307,7 +314,9 @@ class SceneServer:
         return depth
 
     def _calibration(self, path: str, size: Sequence[int]) -> dict[str, Any]:
-        """Pinhole intrinsics of the camera prim and its optical frame in base_link (both read from the stage)."""
+        """Pinhole intrinsics of the camera prim and its optical frame in base_link (both read from the stage). The
+        intrinsics follow the benchmark's own reading of these prims (focal length over aperture per axis, the frame
+        centre as the principal point: its `HeadCamera` frame check and its navigation FOVs)."""
         np = self.np
         from pxr import UsdGeom
 
@@ -320,6 +329,13 @@ class SceneServer:
                    float(camera.GetVerticalApertureOffsetAttr().Get() or 0.0))
         if not (focal > 0 and aperture_w > 0 and aperture_h > 0) or max(map(abs, offsets)) > 1e-9:
             raise RuntimeError(f"{path}: a camera with a shifted aperture or no optics is not supported")
+        if path not in self._aspect_checked:
+            self._aspect_checked.add(path)
+            if abs(aperture_w / aperture_h - width / height) > 0.01 * (width / height):
+                # then the renderer may keep one field of view and fit the other to the image: the first run has to
+                # say which, against a point of known position (docs/harness.md)
+                sys.stderr.write(f"scene_server: {path}: aperture aspect {aperture_w / aperture_h:.3f} differs from the "
+                                 f"image aspect {width / height:.3f}; check the intrinsics against a known point\n")
         intrinsics = np.eye(3)
         intrinsics[0, 0], intrinsics[1, 1] = width * focal / aperture_w, height * focal / aperture_h
         intrinsics[0, 2], intrinsics[1, 2] = width / 2.0, height / 2.0
@@ -378,6 +394,8 @@ def scene_serve(host, output_stream=None) -> None:
         _by_path("rab_scene_loop", HERE / "scene_loop.py").listen(lambda: server)
     finally:
         server.cleanup()
+        if not host.closed:          # as the benchmark's own serve does when its lines end: the episode is closed
+            host.close()
 
 
 def _handoff(args, site: Path, usd: Path, physx: Path, package_root: Path) -> int:

@@ -73,7 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="libero_spatial/object/goal/10/90; with --libero-variant pro|plus any suite of that fork's registry "
                         "(e.g. libero_goal_swap, libero_object_task); transfer benchmarks: robotwin2_sim, robodojo_sim, "
                         "simplerenv_sim, capgym_{lift,stack,restack,nut,wipe}; real robot: hardware_real; "
-                        "RobotAgentBench: robotagentbench (real source) or robotagentbench_mock (synthetic episode, CPU)")
+                        "RobotAgentBench: robotagentbench_capx (the CaP-X stack over the benchmark's G1, scene server), "
+                        "robotagentbench (official observation only) or robotagentbench_mock (synthetic episode, CPU)")
     p.add_argument("--libero-variant", choices=("libero", "pro", "plus"), default="libero",
                    help="pro = LIBERO-PRO, plus = LIBERO-plus (forks of the libero package; run this server with the fork's venv)")
     p.add_argument("--libero-checkout", type=Path, default=None, help="fork repository root (default ~/benchmarks/LIBERO-PRO|LIBERO-plus)")
@@ -172,6 +173,9 @@ def episode_builder(suite: str):
     if suite == "hardware_real":
         from captain_harness.adapters.hardware.episode import build_hardware_episode
         return build_hardware_episode
+    if suite == "robotagentbench_capx":
+        from captain_harness.adapters.robotagentbench.capx_episode import build_robotagentbench_capx_episode
+        return build_robotagentbench_capx_episode
     if suite in ("robotagentbench", "robotagentbench_mock"):
         from captain_harness.adapters.robotagentbench.episode import build_robotagentbench_episode
         return build_robotagentbench_episode

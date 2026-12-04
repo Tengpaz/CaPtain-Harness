@@ -94,7 +94,8 @@ def box_signed_separation(center_a, rotation_a, half_a, center_b, rotation_b, ha
 
 class RobotCollisionModel:
     def __init__(self, xml: str, *, joints: list[str], gripper_joints: list[str],
-                 base: str, end_effector: str, gripper_prefix: str, angle_unit: str | None = None):
+                 base: str, end_effector: str, gripper_prefix: str, angle_unit: str | None = None,
+                 fixed_joints: Mapping[str, float] | None = None):
         import mujoco
         if angle_unit is not None:
             if angle_unit not in {'radian', 'degree'}:
@@ -108,7 +109,7 @@ class RobotCollisionModel:
         self._description_xml = xml
         self._description_options = {'joints': list(joints), 'gripper_joints': list(gripper_joints),
             'base': base, 'end_effector': end_effector, 'gripper_prefix': gripper_prefix,
-            'angle_unit': angle_unit}
+            'angle_unit': angle_unit, 'fixed_joints': dict(fixed_joints) if fixed_joints else None}
         self.carried_geometry_name = None
         self._rigid_eef_geometry_names = set()
         self.mj = mujoco
@@ -117,6 +118,11 @@ class RobotCollisionModel:
         self.joints = [m.joint(name).id for name in joints]
         self.qadr = m.jnt_qposadr[self.joints]
         self.vadr = m.jnt_dofadr[self.joints]
+        # joints above the arm that it hangs from and nobody commands here (a robot's trunk), at the position the
+        # backend measured: set with every state, because nothing else in this model moves them. None on every backend
+        # whose arm starts at the base.
+        self._fixed_qadr = np.asarray([m.jnt_qposadr[m.joint(name).id] for name in (fixed_joints or {})], int)
+        self._fixed_values = np.asarray([float(value) for value in (fixed_joints or {}).values()], float)
         self.gripper = [m.joint(name).id for name in gripper_joints]
         self.limits = m.jnt_range[self.joints].copy()
         self.eef_id, self.base_id = m.body(end_effector).id, m.body(base).id
@@ -306,6 +312,8 @@ class RobotCollisionModel:
         if q.shape != self.qadr.shape or not np.isfinite(q).all():
             raise ValueError('joint configuration must be finite and match the robot')
         self.data.qpos[self.qadr] = q
+        if len(self._fixed_qadr):
+            self.data.qpos[self._fixed_qadr] = self._fixed_values
         for jid in self.gripper:
             low, high = self.model.jnt_range[jid]
             # Open is the endpoint farther from zero for either finger sign.

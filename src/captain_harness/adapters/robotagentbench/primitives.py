@@ -46,6 +46,7 @@ from .contract import (
     ACTION_SIZE,
     ARM_JOINTS,
     BASE_EPS,
+    base_profile,
     BASE_FORWARD_INDEX,
     BASE_MAX_ABS,
     BASE_MAX_ACCELERATION,
@@ -496,47 +497,23 @@ class RabPrimitiveLayer:
         return self._interpolate(targets, steps, f"{arm} end effector to the requested pose over {steps} control steps")
 
     def _plan_navigate(self, arguments: Mapping[str, Any]) -> Plan:
-        """A trapezoidal profile in one base mode: ramp from the last command, cruise, ramp to rest, one idle row.
-        When `steps` is too short for the requested speed the peak is lowered (the receipt says which); a speed above
-        the limit is refused before anything is sent. Nothing is ever clipped."""
+        """One base mode per call, a profile that ends at rest (`contract.base_profile`); the receipt says which
+        cruise speed was reached when the call was too short for the requested one."""
         forward, yaw_rate = float(arguments["forward_m_s"]), float(arguments["yaw_rate_rad_s"])
         steps = self._steps(arguments)
-        if abs(forward) > BASE_EPS and abs(yaw_rate) > BASE_EPS:
-            return Plan(refusal="the base drives straight or turns in place, not both: give forward_m_s or yaw_rate_rad_s")
-        index = 1 if abs(yaw_rate) > BASE_EPS else 0
-        requested = (forward, yaw_rate)[index]
-        before, other = self._base_command[index], self._base_command[1 - index]
-        if abs(requested) > BASE_EPS and abs(other) > BASE_EPS:
-            return Plan(refusal="stop the base before switching between straight motion and turning")
-        accel = self.accel_step[index]
-        sign = 1.0 if requested >= 0 else -1.0
-
-        def profile(peak: float) -> list[float]:
-            up = math.ceil(abs(peak - before) / accel - 1e-9)
-            down = math.ceil(abs(peak) / accel - 1e-9)
-            return ([before + math.copysign(min(accel * (i + 1), abs(peak - before)), peak - before) for i in range(up)]
-                    + [peak] * (steps - up - down - 1)
-                    + [peak - math.copysign(min(accel * (i + 1), abs(peak)), peak) for i in range(down)]
-                    + [0.0])
-
-        values = None
-        for ramps in range(min(steps, int(abs(requested) / accel) + 1), -1, -1):
-            candidate = profile(sign * min(abs(requested), accel * ramps))
-            if len(candidate) == steps:
-                values, peak = candidate, sign * min(abs(requested), accel * ramps)
-                break
-        if values is None:                   # too short even to stop from the last command: brake as far as it goes
-            values = [before - math.copysign(min(accel * (i + 1), abs(before)), before) for i in range(steps)]
-            peak = values[-1]
-        rows = tuple(_row(self._held, *((value, 0.0) if index == 0 else (0.0, value))) for value in values)
-        if index == 0:
-            details = {"cruise_m_s": round(abs(peak), 4)}
-            message = (f"base forward at {abs(peak):.3f} m/s (requested {forward:.3f}), accelerated and stopped over "
+        try:
+            values, cruise = base_profile(forward, yaw_rate, steps, before=self._base_command, accel_step=self.accel_step)
+        except ValueError as exc:
+            return Plan(refusal=str(exc))
+        rows = tuple(_row(self._held, *value) for value in values)
+        if abs(yaw_rate) > BASE_EPS:
+            details = {"cruise_yaw_rate_rad_s": round(cruise, 4)}
+            message = (f"base turning at {cruise:.3f} rad/s (requested {yaw_rate:.3f}), accelerated and stopped over "
                        f"{steps} control steps")
         else:
-            details = {"cruise_yaw_rate_rad_s": round(abs(peak), 4)}
-            message = (f"base turning at {abs(peak):.3f} rad/s (requested {yaw_rate:.3f}), accelerated and stopped "
-                       f"over {steps} control steps")
+            details = {"cruise_m_s": round(cruise, 4)}
+            message = (f"base forward at {cruise:.3f} m/s (requested {forward:.3f}), accelerated and stopped over "
+                       f"{steps} control steps")
         return Plan(rows=rows, message=message, details=details)
 
     def _plan_gripper(self, arguments: Mapping[str, Any]) -> Plan:

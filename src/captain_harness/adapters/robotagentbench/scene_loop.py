@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 PORT_ENV = "CAPTAIN_SCENE_PORT"
 TOKEN_ENV = "CAPTAIN_SCENE_TOKEN"
+ROBOT_DIR_ENV = "CAPTAIN_SCENE_ROBOT_DIR"       # where the benchmark's exported robot model is, when there is one
 ACCEPT_TIMEOUT_S = 600.0
 
 try:

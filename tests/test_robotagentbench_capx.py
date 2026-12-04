@@ -163,7 +163,8 @@ from captain_harness.adapters.robotagentbench.scene import PORT_ENV, TOKEN_ENV, 
 from captain_harness.adapters.robotagentbench.sim_driver import ArmDriver  # noqa: E402
 
 SERVER = "captain_harness.adapters.robotagentbench.mock_scene_server"
-CAMERAS = {"agentview": {"scene_camera": "head", "depth": True}, "wrist": {"scene_camera": "right", "depth": True}}
+WRIST = "robot0_eye_in_hand"          # the stack's own name for the primary arm's wrist camera
+CAMERAS = {"agentview": {"scene_camera": "head", "depth": True}, WRIST: {"scene_camera": "right", "depth": True}}
 TURN_ROWS = [(0.0, 0.015 * i) for i in range(1, 17)] + [(0.0, 0.24)] * 10 + [(0.0, 0.015 * i) for i in range(16, 0, -1)] + [(0.0, 0.0)]
 
 
@@ -181,6 +182,36 @@ def _world(tmp_path: Path):
     return sim, drivers
 
 
+def test_fit_frame_keeps_pixels_depth_and_intrinsics_in_step() -> None:
+    """A 48x36 frame goes to the stack's 512x512 square: its central 36x36, scaled. Whatever sits at a pixel must land
+    where the ray of the returned intrinsics says, with its own depth; a frame of the stack's size is returned as is."""
+    from captain_harness.adapters.robotagentbench.sim_driver import fit_frame
+
+    width, height = 48, 36
+    k = np.array([[40.0, 0.0, (width - 1) / 2], [0.0, 35.0, (height - 1) / 2], [0.0, 0.0, 1.0]])
+    rgb = np.zeros((height, width, 3), np.uint8)
+    depth = np.full((height, width), 2.0, np.float32)
+    marks = ((18, 33), (5, 8))                     # (row, column): one right of the centre, one left and above
+    for row, column in marks:
+        rgb[row, column] = 255
+        depth[row, column] = 1.0
+    fitted, far, new_k = fit_frame(rgb, depth, k)
+    assert fitted.shape == (512, 512, 3) and far.shape == (512, 512) and far.dtype == np.float32
+    assert new_k[2].tolist() == [0.0, 0.0, 1.0] and new_k[0, 1] == new_k[1, 0] == 0.0
+    s = 512 / 36
+    for row, column in marks:
+        u, v = s * (column - 6 + 0.5) - 0.5, s * (row + 0.5) - 0.5     # where Pillow puts a pixel centre
+        # nearest-neighbour depth: the source pixel fills the output rows whose centres fall on it
+        rows = np.nonzero(far[:, round(u)] == 1.0)[0].tolist()
+        assert rows == list(range(int(s * row - 0.5) + 1, int(s * (row + 1) - 0.5) + 1))
+        assert np.isclose((u - new_k[0, 2]) / new_k[0, 0], (column - k[0, 2]) / k[0, 0])   # the same ray
+        assert np.isclose((v - new_k[1, 2]) / new_k[1, 1], (row - k[1, 2]) / k[1, 1])
+        assert np.argmax(fitted[round(v), :, 0]) == round(u) and np.argmax(fitted[:, round(u), 0]) == round(v)
+    plain = np.zeros((512, 512, 3), np.uint8)
+    same_rgb, same_depth, same_k = fit_frame(plain, None, np.eye(3))      # the stack's size already: as is
+    assert same_rgb is plain and same_depth is None and np.array_equal(same_k, np.eye(3))
+
+
 def test_scene_client_and_arm_driver_over_the_mock_scene_server(tmp_path: Path) -> None:
     sim, drivers = _world(tmp_path)
     try:
@@ -190,16 +221,20 @@ def test_scene_client_and_arm_driver_over_the_mock_scene_server(tmp_path: Path) 
         driver = drivers["right"]
         start = driver.read()
         assert start.joints.shape == (7,) and start.gripper_open_fraction == pytest.approx(1.0)
-        assert start.wrist_force_world is None                    # no contact yet: the double reports none
+        assert np.allclose(start.wrist_force_world, 0.0)             # no contact yet: the scene drivers' zero reading
         goal = driver.fk(start.joints)                            # the grip site in base_link
         goal[2, 3] += 0.05
         state = driver.command(goal, 1.0)                         # one control interval toward the goal, jaw closing
         assert sim.state["control_index"] == 1 and state.time_s == pytest.approx(0.05)
         assert np.allclose(state.joints, sim.state["arms"]["right"]["q"]) and state.gripper_open_fraction < 1.0
-        frames = driver.frames(["agentview", "wrist"])
-        assert frames["agentview"].rgb.shape == (36, 48, 3) and frames["agentview"].depth_m.shape == (36, 48)
-        assert frames["agentview"].intrinsics[0, 0] == pytest.approx(24.0 / math.tan(math.radians(40.0)))
-        assert frames["wrist"].optical_in_robot_base[2, 3] == pytest.approx(0.95)
+        frames = driver.frames(["agentview", WRIST])
+        assert frames["agentview"].rgb.shape == (512, 512, 3) and frames["agentview"].depth_m.shape == (512, 512)
+        # the stack's square of the double's 48x36 frame: the central 36x36, scaled by 512/36. The principal point
+        # is at half the image (the GPU server's convention): 6 px left of the crop's centre, and Pillow's half-pixel
+        k = frames["agentview"].intrinsics
+        assert k[0, 0] == pytest.approx(24.0 / math.tan(math.radians(40.0)) * 512 / 36)
+        assert k[0, 2] == pytest.approx((24.0 - 6.0 + 0.5) * 512 / 36 - 0.5) and k[1, 2] == pytest.approx(k[0, 2])
+        assert frames[WRIST].optical_in_robot_base[2, 3] == pytest.approx(0.95)
         assert np.isfinite(frames["agentview"].depth_m).all() and (frames["agentview"].depth_m > 0).all()
         driver.hold()
         assert driver.navigate(TURN_ROWS) == len(TURN_ROWS)       # base rows, arms and trunk held
@@ -228,7 +263,7 @@ def test_facade_follows_the_trunk_through_the_opt_in_hook(tmp_path: Path) -> Non
     try:
         driver = drivers["right"]
         env = XR1FacadeEnv(driver, robot_xml_path=tmp_path / "twin_right.xml", camera_names=list(CAMERAS),
-                           camera_links={"agentview": "head_link2", "wrist": "gripper_r_base_link"},
+                           camera_links={"agentview": "head_link2", WRIST: "gripper_r_base_link"},
                            depth_cameras=list(CAMERAS), osc_output_max=(0.02, 0.02, 0.02, 0.2, 0.2, 0.2))
         before = env.grip_site_pose()
         sim.step({}, ticks=1, trunk={"idx01_body_joint1": 0.45})     # the torso lift: a measured trunk joint
@@ -237,8 +272,8 @@ def test_facade_follows_the_trunk_through_the_opt_in_hook(tmp_path: Path) -> Non
         assert env.grip_site_pose()[2, 3] - before[2, 3] == pytest.approx(0.25, abs=1e-6)
         assert np.allclose(env.grip_site_pose(), driver.fk(driver._arm_state()["q"]))
         observation, _, _, _ = env.step([0.0] * 6 + [1.0])           # one tick: hold the pose, close the jaw (+1 closes)
-        assert observation["agentview_image"].shape == (36, 48, 3)   # robosuite convention: rows flipped back
-        assert observation["agentview_depth"].shape == (36, 48) and env.frame("wrist").depth_m is not None
+        assert observation["agentview_image"].shape == (512, 512, 3)   # robosuite convention: rows flipped back
+        assert observation["agentview_depth"].shape == (512, 512) and env.frame(WRIST).depth_m is not None
         assert env.state.gripper_open_fraction < 1.0 and sim.state["control_index"] == 2
         # the facade itself does not know the trunk: with the twin's torso joint put back to zero, the same measured
         # arm joints give the old grip height, and nothing but the hook puts the measured value in
@@ -320,6 +355,7 @@ def test_scene_server_commands_over_the_benchmarks_real_interfaces(tmp_path: Pat
     class Driver:
         def __init__(self) -> None:
             self.adapter, self.limits, self.applied = adapter, {n: list(limits[n]) for n in order}, []
+            self.context = "Household memory: the residents drink from the blue cup."     # as the benchmark's driver keeps it
             self.joints = {n: 0.0 for n in names}
             for jaw in order[-2:]:                                     # the two commanded jaws
                 self.joints[jaw] = contract.GRIPPER_OPEN_RAD
@@ -383,6 +419,7 @@ def test_scene_server_commands_over_the_benchmarks_real_interfaces(tmp_path: Pat
     assert init["limits"] == {n: list(limits[n]) for n in order}
     assert init["base_limits"] == {"max_abs": [0.18, 0.25], "max_acceleration": [0.12, 0.3]}
     assert init["robot"]["contract"]["arms"]["left"] == list(contract.LEFT_ARM) and init["instruction"] == "Test instruction"
+    assert init["context"] == driver.context                     # the benchmark's public task context, as its driver keeps it
     assert init["state"]["control_index"] == 0 and len(init["state"]["joints"]) == 34
 
     state = server.step({"right": {"q": [0.1] * 7, "open": 0.5}}, None, 3, {"idx01_body_joint1": 0.3})
@@ -397,6 +434,8 @@ def test_scene_server_commands_over_the_benchmarks_real_interfaces(tmp_path: Pat
         server.step({"left": {"q": [9.0] * 7}}, None, 1)
     with pytest.raises(ValueError, match="not a trunk joint"):
         server.step({}, None, 1, {"idx21_arm_l_joint1": 0.1})
+    with pytest.raises(ValueError, match="outside USD limit"):       # the trunk too; the host's own check follows it
+        server.step({}, None, 1, {"idx01_body_joint1": 0.9})
     with pytest.raises(ValueError, match="acceleration"):            # the benchmark's own base rules refuse
         server.navigate([(0.0, 0.25)])
     with pytest.raises(ValueError, match="not both"):
@@ -419,3 +458,362 @@ def test_scene_server_commands_over_the_benchmarks_real_interfaces(tmp_path: Pat
     with pytest.raises(RuntimeError, match="uncertain"):
         server.step({}, None, 1)
     assert server.handle({"cmd": "close"})["status"] == "closed"      # the host's own close, then its result
+
+
+# --------------------------------------------------------------------------- the hand's stand-in
+from captain_harness.adapters.robotics.model import RobotCollisionModel  # noqa: E402
+from captain_harness.adapters.robotagentbench.twin import HandGeometry  # noqa: E402
+
+FACADE_ARM = [f"robot0_joint{k}" for k in range(1, 8)]
+FACADE_FINGERS = ["gripper0_finger_joint1", "gripper0_finger_joint2"]
+
+
+def _collision_model(xml: str) -> RobotCollisionModel:
+    return RobotCollisionModel(xml, joints=FACADE_ARM, gripper_joints=FACADE_FINGERS, base=BASE_BODY,
+                               end_effector="gripper0_eef", gripper_prefix="gripper0_")
+
+
+def test_arm_twin_fingers_follow_the_stacks_convention_and_never_collide_with_each_other(tmp_path: Path) -> None:
+    """The hand's stand-in: two fingers sliding outwards along the TCP's x (the closing axis, as the benchmark's own task
+    tools name it), a pad on each inner face at the tip, and the scene's limits on the arm joints. In the stack's own
+    collision model a jaw shuts from open to closed without a self-collision."""
+    model = _synthetic_model(tmp_path)
+    hand = HandGeometry(max_width_m=0.08, fingertip_depth_m=0.05)
+    limits = {name: (-1.2, 0.9) for name in RIGHT}
+    twin = mujoco.MjModel.from_xml_string(build_arm_twin(model, "right", hand=hand, limits=limits))
+    for k, name in enumerate(RIGHT, start=1):
+        assert twin.jnt_range[twin.joint(f"robot0_joint{k}").id].tolist() == pytest.approx(limits[name])
+    assert twin.jnt_axis[twin.joint("gripper0_finger_joint1").id].tolist() == [-1.0, 0.0, 0.0]
+    assert twin.jnt_range[twin.joint("gripper0_finger_joint1").id].tolist() == pytest.approx([0.0, 0.04])
+    assert twin.nexclude == 1                         # the two fingers never collide with each other
+    collision = _collision_model(build_arm_twin(model, "right", hand=hand, limits=limits))
+    q = np.linspace(-0.5, 0.5, 7)
+    for aperture in np.linspace(0.0, 1.0, 11):
+        verdict = collision.collision(q, float(aperture), np.zeros((0, 3)))
+        assert not verdict["collision"] and not verdict["self_collisions"], (aperture, verdict)
+    collision.set_state(q, 1.0)
+    eef = collision.eef_pose()
+    pads = [collision.geom_pose(g)[0] for g in sorted((g for g in collision.geometries
+                                                        if g.name.endswith("_pad_collision")), key=lambda g: g.name)]
+    across = eef[:3, :3] @ np.array([1.0, 0.0, 0.0])
+    assert abs(float((pads[1] - pads[0]) @ across)) == pytest.approx(0.08 + 0.004)   # inner faces 8 cm apart, open
+    along = eef[:3, :3] @ np.array([0.0, 0.0, 1.0])
+    assert float((pads[0] - eef[:3, 3]) @ along) == pytest.approx(0.05 - 0.012)      # the pad centre near the tip
+    with pytest.raises(ValueError, match="not this arm's"):
+        build_arm_twin(model, "right", hand=hand, limits={"idx01_body_joint1": (0.0, 0.5)})
+    with pytest.raises(ValueError, match="has to measure"):
+        HandGeometry.from_config({"max_width_m": 0.08})
+    with pytest.raises(ValueError, match="unknown hand geometry"):
+        HandGeometry.from_config({"max_width_m": 0.08, "fingertip_depth_m": 0.05, "tentacles": 6})
+
+
+# --------------------------------------------------------------------------- the full stack over the CPU double
+CA_PX_22 = {
+    "observe", "segment", "select_detection", "point", "mark_point", "get_robot_state", "gripper_state",
+    "read_motion_trajectory", "move_to", "hold", "recover", "release", "preview_motion", "measure_image_points",
+    "transform_pose", "robot_geometry", "check_motion", "inspect_contact_geometry", "compare_object_observations",
+    "inspect_release_geometry", "measure_object_geometry"}
+NEEDS_OPENCV = {"track_target", "compare_object_observations"}       # visual_tracking.py and temporal_target_surface.py
+# the double scene's objects, by the colour of their front faces (their top faces are lit)
+MOCK_COLOURS = {"vase": (30, 160, 90), "coffee": (60, 60, 60), "cup": (40, 90, 220), "white": (240, 240, 240)}
+
+
+class SceneServices:
+    """Perception double of the scene tests: SAM3 and Molmo answer with the pixels of the named object's colour. The
+    plain double's full-image mask is no object, and over a wide field of view the stack's 5 mm point-cloud filter
+    drops every far pixel as noise; so the double scene's head camera is given a narrow field of view instead."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def _mask(self, image: np.ndarray, text: str) -> np.ndarray | None:
+        for key, colour in MOCK_COLOURS.items():
+            if key in text.lower():
+                colour = np.asarray(colour, float)
+                near = np.abs(image.astype(float) - colour).max(axis=2) < 12
+                lit = np.abs(image.astype(float) - colour * 1.3).max(axis=2) < 12
+                if (near | lit).any():
+                    return near | lit
+        return None
+
+    def segment_text(self, image: np.ndarray, text: str) -> list:
+        self.calls.append("sam3_text")
+        mask = self._mask(image, text)
+        if mask is None:
+            return []
+        from captain_harness.adapters.capx.backend import MaskCandidate
+
+        ys, xs = np.nonzero(mask)
+        return [MaskCandidate(mask, 0.9, (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())), text)]
+
+    def segment_point(self, image: np.ndarray, point_xy) -> list:
+        self.calls.append("sam3_point")
+        return []
+
+    def point(self, image: np.ndarray, text: str):
+        self.calls.append("molmo")
+        mask = self._mask(image, text)
+        if mask is None:
+            return (1.0, 1.0)
+        ys, xs = np.nonzero(mask)
+        return (float(xs.mean()), float(ys.mean()))
+
+
+def _capx_config(tmp_path: Path, *, calibration=True, root=None, force_file=None) -> Path:
+    config = {
+        "primary_arm": "right",
+        "scene": {"launch_argv": [sys.executable, "-m", SERVER], "options": {"camera_size": [96, 72], "hfov_deg": 30}},
+        "control": {"control_frequency_hz": 20, "max_steps_per_call": 600, "osc_output_max": [0.02] * 3 + [0.2] * 3},
+        "cameras": {"agentview": {"scene_camera": "head", "depth": True},
+                    "robot0_eye_in_hand": {"scene_camera": "right", "depth": True}},
+        # numbers a test may use: they only have to be finite and positive
+        "calibration": {"tcp_offset_local_m": [0.0, 0.0, 0.03],
+                        "gripper": {"max_width_m": 0.08, "fingertip_depth_m": 0.05}},
+    }
+    if not calibration:
+        del config["calibration"]
+    if root is not None:                # a checkout: the benchmark's own robot model drives the mock physics
+        config["robotagentbench"] = {"root": str(root)}
+    if force_file is not None:
+        config["control"]["force_calibration_file"] = str(force_file)
+    path = tmp_path / "capx_config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+class _Calls:
+    """Every capability called once through the adapter, and what came back."""
+
+    def __init__(self, adapter) -> None:
+        self.adapter, self.seen = adapter, {}
+
+    def __call__(self, name: str, arguments: dict):
+        result = self.adapter.execute(name, arguments)
+        self.seen[name] = result
+        return result
+
+
+def _capx_world(tmp_path: Path, config: Path, *, calibrate=False):
+    """The built episode over the CPU double: everything a GPU machine runs except Isaac Sim and the services."""
+    from captain_harness.adapters.robotagentbench.capx_episode import build_robotagentbench_capx_episode
+    from captain_harness.server import env_server
+
+    out = tmp_path / "episode"
+    argv = ["--suite", "robotagentbench_capx", "--task-id", "0", "--seed", "1", "--output-dir", str(out),
+            "--rab-config", str(config)] + ([] if calibrate else ["--no-contact-calibration"])
+    logs: list[str] = []
+    built = build_robotagentbench_capx_episode(env_server.build_parser().parse_args(argv), out, logs.append,
+                                               services=SceneServices())
+    built.logs = logs
+    return built
+
+
+def _object_in_base(sim, name: str) -> np.ndarray:
+    return np.asarray(sim.objects()[name]["pose"], float)[:3, 3] - [sim.state["base"]["position_world_m"][0],
+                                                                    sim.state["base"]["position_world_m"][1], 0.0]
+
+
+def _exercise_every_capability(built, call: _Calls) -> None:
+    """The 22 capabilities and navigate, once each, with what each has to hold. Read-only queries return measured
+    geometry; motion moves the mock's arm by what was asked; refusals are the stack's own rules."""
+    sim = built.env._driver.sim
+    assert set(CA_PX_22) | {"navigate"} <= {spec.name for spec in built.adapter.capabilities().capabilities}
+
+    # read-only: the robot, its hand, what the cameras see
+    observation = call("observe", {})
+    assert observation.success and {camera["camera_name"] for camera in observation.value["cameras"]} == {
+        "agentview", "robot0_eye_in_hand"}
+    handle = observation.value["observation_handle"]
+    state = call("get_robot_state", {})
+    assert state.success and len(state.value["joint_positions_rad"]) == 7
+    gripper = call("gripper_state", {})
+    assert gripper.success and gripper.value["measured_open_fraction"] == pytest.approx(1.0)
+    geometry = call("robot_geometry", {})
+    assert geometry.success and geometry.value["closing_axis_eef"] == pytest.approx([1.0, 0.0, 0.0])
+    assert geometry.value["eef_to_pad_center_local_m"] == pytest.approx([0.0, 0.0, 0.05 - 0.024 / 2])
+    p, q = list(state.value["end_effector_position_m"]), list(state.value["end_effector_quaternion_wxyz"])
+    moved = call("transform_pose", {"position": p, "quaternion": q, "translation": [0.0, 0.0, 0.05]})
+    assert moved.success and moved.value["position"] == pytest.approx(np.asarray(p) + [0.0, 0.0, 0.05])
+
+    # perception: the double answers for an object the head camera really sees
+    found = call("segment", {"prompt": "vase", "observation_handle": handle, "camera_name": "agentview"})
+    assert found.success, found.message
+    vase = found.value["detections"][0]
+    assert vase["backend"] == "sam3_text" and vase["score"] == pytest.approx(0.9)
+    assert np.linalg.norm(np.asarray(vase["centroid_m"]) - _object_in_base(sim, "vase")) < 0.15
+    assert call("select_detection", {"detection_id": vase["detection_id"]}).success
+    assert call("point", {"prompt": "vase", "observation_handle": handle, "camera_name": "agentview"}).success
+    assert call("mark_point", {"observation_handle": handle, "camera_name": "agentview", "x_norm": 0.5, "y_norm": 0.5,
+                               "label": "vase"}).success
+    pixels = call("measure_image_points", {"camera": "agentview", "pixels": [[0.5, 0.5]]})
+    assert pixels.success and len(pixels.value["points"]) == 1
+    point = pixels.value["points"][0]
+    frame = built.env.frame("agentview")
+    optical = np.asarray(frame.optical_in_robot_base, float)
+    ray = np.linalg.solve(np.asarray(frame.intrinsics, float), [*point["pixel_xy"], 1.0]) * point["depth_m"]
+    expected = optical[:3, 3] + optical[:3, :3] @ ray          # the pixel's ray, `depth` ahead, in robot_base
+    assert np.linalg.norm(np.asarray(point["robot_base_point_m"]) - expected) < 1e-6
+
+    # geometry queries on the selected object
+    assert call("check_motion", {"position": p, "quaternion": q, "target_detection_id": vase["detection_id"]}).success
+    assert call("inspect_contact_geometry", {"target_detection_id": vase["detection_id"], "position": p,
+                                             "quaternion": q}).success
+    shape = call("measure_object_geometry", {"target_detection_id": vase["detection_id"]})
+    assert shape.success and shape.value["object"]["height_m"] == pytest.approx(0.18, abs=0.04)
+    preview = call("preview_motion", {"action": "move_to", "arguments": {"gripper": "close"}})
+    assert preview.success and preview.value["physical_action_executed"] is False
+
+    # motion: a jaw closes while the arm holds; a Cartesian move goes where asked; recover brings it back
+    before = np.asarray(state.value["joint_positions_rad"])
+    closed = call("move_to", {"gripper": "close"})
+    assert closed.success, closed.message
+    held = call("get_robot_state", {})
+    assert held.value["gripper_open_fraction"] < 0.05 and np.allclose(held.value["joint_positions_rad"], before, atol=2e-3)
+    released = call("release", {})
+    assert released.executed and released.value["stopped_reason"] == "release_opening_limit"
+    assert released.value["measured_open_fraction"] > 0.2          # opened, with nothing held to unload
+    assert call("move_to", {"gripper": "open"}).success
+    start = call("get_robot_state", {}).value
+    p, q = list(start["end_effector_position_m"]), list(start["end_effector_quaternion_wxyz"])
+    goal = [p[0] + 0.03, p[1], p[2]]
+    swept = call("move_to", {"position": goal, "quaternion": q})
+    assert swept.success, swept.message
+    assert call("get_robot_state", {}).value["end_effector_position_m"] == pytest.approx(goal, abs=5e-3)
+    assert call("recover", {}).success
+    assert call("get_robot_state", {}).value["end_effector_position_m"] == pytest.approx(p, abs=5e-3)
+    assert call("hold", {"duration_s": 0.1}).success
+    # a trajectory handle is issued by the tool layer under the direct API (here its linear sweep); the capability pages it
+    linear = built.adapter._tools.move_linear([1.0, 0.0, 0.0], 0.02)
+    assert linear.success, linear.message
+    page = call("read_motion_trajectory", {"trajectory_handle": linear.value["trajectory_handle"], "offset": 0, "limit": 5})
+    assert page.success and 0 < len(page.value["samples"]) <= 5
+
+    # the base: one trapezoid forward (both objects stay in view), then the world is new
+    driven = call("navigate", {"forward_m_s": 0.1, "yaw_rate_rad_s": 0.0, "steps": 60})
+    assert driven.success, driven.message
+    assert driven.value["executed_steps"] == 60 and driven.value["cruise_m_s"] == pytest.approx(0.1)
+    assert 0.15 < driven.value["moved_m"] < 0.3 and driven.value["base_after"]["x"] > driven.value["base_before"]["x"]
+    handle = call("observe", {}).value["observation_handle"]
+    ids = {}
+    for prompt in ("vase", "coffee machine"):
+        found = call("segment", {"prompt": prompt, "observation_handle": handle, "camera_name": "agentview"})
+        assert found.success, found.message
+        ids[prompt] = found.value["detections"][0]["detection_id"]
+        assert call("select_detection", {"detection_id": ids[prompt]}).success
+    support = call("measure_object_geometry", {"target_detection_id": ids["coffee machine"]}).value["object"]
+    released_on = call("inspect_release_geometry", {
+        "target_detection_id": ids["vase"], "destination_detection_id": ids["coffee machine"], "position": p,
+        "quaternion": q, "surface_height_m": support["top_z_m"]})
+    assert released_on.success, released_on.message
+    assert len(released_on.value["support_polygon_xy_m"]) >= 3
+    turned = call("navigate", {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.2, "steps": 60})
+    assert turned.success and turned.value["cruise_yaw_rate_rad_s"] == pytest.approx(0.2) and turned.value["turned_rad"] > 0.3
+    short = call("navigate", {"forward_m_s": 0.18, "yaw_rate_rad_s": 0.0, "steps": 21})
+    assert short.success and 0 < short.value["cruise_m_s"] < 0.18        # a short call reaches less: the receipt says so
+    for refused in ({"forward_m_s": 0.1, "yaw_rate_rad_s": 0.1, "steps": 20},        # both modes at once
+                    {"forward_m_s": 0.5, "yaw_rate_rad_s": 0.0, "steps": 20}):       # above the benchmark's limit
+        result = call("navigate", refused)
+        assert not result.success and not result.executed, result.message
+
+
+def test_every_capability_once_over_the_mock_scene(tmp_path: Path) -> None:
+    built = _capx_world(tmp_path, _capx_config(tmp_path))
+    call = _Calls(built.adapter)
+    try:
+        _exercise_every_capability(built, call)
+        assert "control_steps_at_first_call=0" in built.logs[0]           # nothing moves before the agent's first call
+        assert (tmp_path / "episode" / "robotagentbench" / "calibration_profile.json").is_file()
+    finally:
+        built.env.close()                                                 # the primary facade owns the scene server
+
+
+@pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its robot model")
+def test_every_capability_once_over_the_mock_scene_with_the_benchmarks_robot_model(tmp_path: Path) -> None:
+    """The same, on the benchmark's own G1 kinematics (its exported robot model drives the double's physics)."""
+    built = _capx_world(tmp_path, _capx_config(tmp_path, root=RAB_ROOT))
+    assert (tmp_path / "episode" / "robotagentbench" / "robot" / "robot_arm_kinematics.xml").is_file()
+    try:
+        _exercise_every_capability(built, _Calls(built.adapter))
+    finally:
+        built.env.close()
+
+
+def test_tracking_capabilities_over_the_mock_scene(tmp_path: Path) -> None:
+    """track_target and compare_object_observations read image motion with OpenCV."""
+    pytest.importorskip("cv2", reason="requirements-libero.txt / requirements-transfer.txt declare opencv-python-headless")
+    built = _capx_world(tmp_path, _capx_config(tmp_path))
+    call = _Calls(built.adapter)
+    try:
+        handle = call("observe", {}).value["observation_handle"]
+        found = call("segment", {"prompt": "vase", "observation_handle": handle, "camera_name": "agentview"})
+        first = found.value["detections"][0]["detection_id"]
+        assert call("select_detection", {"detection_id": first}).success
+        assert call("track_target", {"detection_id": first, "observation_handle": handle}).success
+        assert call("move_to", {"gripper": "close"}).success
+        assert call("move_to", {"gripper": "open"}).success
+        handle = call("observe", {}).value["observation_handle"]
+        found = call("segment", {"prompt": "vase", "observation_handle": handle, "camera_name": "agentview"})
+        second = found.value["detections"][0]["detection_id"]
+        assert call("select_detection", {"detection_id": second}).success
+        compared = call("compare_object_observations", {"before_detection_id": first, "after_detection_id": second})
+        assert compared.success, compared.message
+        assert compared.value["physical_action_executed"] is False
+    finally:
+        built.env.close()
+
+
+def test_a_benchmark_run_spends_no_control_step_before_the_first_call(tmp_path: Path) -> None:
+    """A static wrist-force calibration (measured once offline) is loaded, not re-measured by moving both arms; the
+    per-episode calibration re-reads every arm afterwards, because the scene advanced under the last arm's motion."""
+    from captain_harness.adapters.libero.contact_residual import ForceCalibration
+
+    def record(**overrides):
+        value = ForceCalibration(bias_world_n=[0.0, 0.0, 0.0], gain=[0.0] * 3, sigma_axis_n=[0.1] * 3, norm_median_n=0.1,
+                                 norm_mad_n=0.01, hold_norm_median_n=0.1, hold_norm_mad_n=0.01, method="static",
+                                 hold_samples=20, motion_samples=20, notes="measured offline")
+        for name, item in overrides.items():
+            setattr(value, name, item)
+        return value.to_json()
+
+    static = tmp_path / "force_calibration.json"
+    static.write_text(json.dumps({"arms": {"left": record(), "right": record(notes="right arm")}, "measured_on": "a smoke run"}))
+    built = _capx_world(tmp_path, _capx_config(tmp_path, force_file=static))
+    try:
+        sim = built.env._driver.sim
+        assert sim.state["control_index"] == 0 and "static calibration" in built.logs[0]
+        robots = built.adapter._robots
+        assert robots["right"]._force_calibration.notes == "right arm" and robots["left"]._force_calibration.notes == "measured offline"
+        assert built.adapter._require_robot().make_contact_detector() is not None      # the residual detector is on
+        receipt = json.loads((tmp_path / "episode" / "force_calibration.json").read_text())
+        assert receipt["source"] == "static_file" and receipt["native_actions"] == 0 and set(receipt["arms"]) == {"left", "right"}
+    finally:
+        built.env.close()
+
+    built = _capx_world(tmp_path / "calibrated", _capx_config(tmp_path / "calibrated"), calibrate=True)
+    try:
+        sim = built.env._driver.sim
+        assert sim.state["control_index"] > 0 and "per-episode free-space calibration" in built.logs[0]
+        for arm, env in built.adapter._envs.items():          # no facade holds the state of an earlier command
+            assert np.allclose(env.state.joints, sim.state["arms"][arm]["q"], atol=1e-9)
+        # the detached planning model loads the twin into fresh data: its forward kinematics is the facade's, trunk included
+        for arm, robot in built.adapter._robots.items():
+            env = built.adapter._envs[arm]
+            env.state = env._driver.read()
+            env._sync(env.state)
+            assert np.allclose(robot.planning_model().eef_pose(np.asarray(env.state.joints)), env.grip_site_pose(), atol=1e-9)
+    finally:
+        built.env.close()
+
+
+def test_full_stack_builder_refuses_to_guess_the_gripper(tmp_path: Path) -> None:
+    from captain_harness.adapters.robotagentbench.capx_episode import build_robotagentbench_capx_episode
+    from captain_harness.server import env_server
+
+    args = env_server.build_parser().parse_args([
+        "--suite", "robotagentbench_capx", "--task-id", "0", "--seed", "1", "--output-dir", str(tmp_path / "episode"),
+        "--rab-config", str(_capx_config(tmp_path, calibration=False))])
+    with pytest.raises(ValueError, match="does not publish") as refused:
+        build_robotagentbench_capx_episode(args, tmp_path / "episode", lambda line: None, services=object())
+    assert "tcp_offset_local_m" in str(refused.value) and "gripper.max_width_m" in str(refused.value)
+    assert not (tmp_path / "episode").exists()        # refused before any scene server was launched

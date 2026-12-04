@@ -29,22 +29,33 @@ import numpy as np
 from captain_harness.adapters.robotwin2 import wire
 from .kinematics import RobotModel
 
-from .scene_loop import PORT_ENV, TOKEN_ENV  # noqa: E402  (names shared with the servers)
+from .scene_loop import PORT_ENV, ROBOT_DIR_ENV, TOKEN_ENV  # noqa: E402  (names shared with the servers)
 
 STARTUP_TIMEOUT_S = 600.0     # Isaac Sim takes minutes to come up
 ARMS = ("left", "right")
 
 
+OUTPUT_ENV = "CAPTAIN_SCENE_OUTPUT"                # a fresh directory for the benchmark's own episode output
+NATIVE_OUTPUT_PREFIX = "capx-native-"
+
+
 class RabScene:
     """The scene of one episode, reached over a socket."""
 
-    def __init__(self, config: Mapping, task: Mapping, *, seed: int, log_path: Path | None = None) -> None:
+    def __init__(self, config: Mapping, task: Mapping, *, seed: int, log_path: Path | None = None,
+                 robot_dir: Path | None = None) -> None:
         self.config = config
         self.task = task
         scene = config["scene"]
         self.control_frequency = int(config["control"]["control_frequency_hz"])
         self.primary = config.get("primary_arm", "right")
-        self._stream, self._process = self._connect(scene, log_path)
+        launch_env = {}
+        if robot_dir is not None:      # the GPU server reads the robot model from there and states it back at init
+            launch_env[ROBOT_DIR_ENV] = str(Path(robot_dir).resolve())
+        if scene.get("output"):        # the benchmark insists on a fresh output directory of its own
+            launch_env[OUTPUT_ENV] = str(Path(os.path.expandvars(str(scene["output"]))).resolve()
+                                         / f"{NATIVE_OUTPUT_PREFIX}{os.getpid()}-{int(time.time() * 1000) % 1_000_000:06d}")
+        self._stream, self._process = self._connect(scene, log_path, launch_env)
         # the scene knows its own cameras (head, left, right); which of them the harness uses is the config's business
         cameras = {}
         for cam in config["cameras"].values():
@@ -61,12 +72,14 @@ class RabScene:
         self.control_frequency = int(info.get("control_hz", self.control_frequency))
         self.camera_info = {str(name): frame for name, frame in info["cameras"].items()}   # by scene camera
         self.episode_id = info.get("episode_id", "")
+        self.instruction = str(info.get("instruction") or "")
+        self.context = str(info.get("context") or "")       # the benchmark's public task context (official input)
         self.state = info["state"]
         self._frames_cache: tuple[float, dict] | None = None
 
     # ------------------------------------------------------------------ transport
     @staticmethod
-    def _connect(scene: Mapping, log_path: Path | None):
+    def _connect(scene: Mapping, log_path: Path | None, launch_env: Mapping[str, str] | None = None):
         if scene.get("connect"):        # an operator-started server
             where = scene["connect"]
             host, port = str(where.get("host", "127.0.0.1")), int(where["port"])
@@ -75,7 +88,7 @@ class RabScene:
             argv = [os.path.expandvars(str(value)) for value in scene["launch_argv"]]
             host, port = "127.0.0.1", int(scene.get("port", 0)) or _free_port()
             token = os.environ.get(TOKEN_ENV) or secrets.token_hex(16)
-            env = {**os.environ, PORT_ENV: str(port), TOKEN_ENV: token}
+            env = {**os.environ, **dict(launch_env or {}), PORT_ENV: str(port), TOKEN_ENV: token}
             log = open(log_path, "ab") if log_path else subprocess.DEVNULL
             process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env)
             stream = _await(host, port, process)

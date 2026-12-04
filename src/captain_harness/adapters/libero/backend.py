@@ -423,7 +423,7 @@ class LiberoActionBackend(ContactMotionMixin):
             self._planning_model = RobotCollisionModel(robot.robot_model.get_xml(),
                 joints=list(robot.robot_model.joints), gripper_joints=list(robot.gripper.joints),
                 base='robot0_base', end_effector='gripper0_eef', gripper_prefix='gripper0_',
-                angle_unit='radian')
+                angle_unit='radian', fixed_joints=getattr(self, '_planning_fixed_joints', None))
             if not np.allclose(self._planning_model.limits, self._joint_limits, rtol=0, atol=1e-9):
                 self._planning_model = None
                 raise ValueError('detached robot limits disagree with the hardware controller model')

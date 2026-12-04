@@ -1,0 +1,243 @@
+"""env_server builder of the robotagentbench_capx suite: the 22 CaP-X capabilities over the benchmark's G1.
+
+The episode is the benchmark's own (the scene server admits a prepared launch); the robot is reached through the
+facade's driver protocol, so the CaP-X stack is the one the other backends run, with the backend-specific additions
+kept as opt-in attributes of its adapter (`navigate`). What the agent gets beyond the benchmark's official policy
+observation is stated in docs/harness.md: depth, camera calibration, a wrist force, perception services, and the
+`navigate` capability.
+
+This backend does not guess what the benchmark does not publish. The gripper geometry and the TCP offset come from the
+backend config as the operator's measurements, and the builder refuses to start without them: before any scene is
+launched. The benchmark counts an episode's control steps from its first action, so a benchmark run also loads the
+wrist-force calibration from a file measured once offline (`control.force_calibration_file`) instead of letting the
+stack calibrate it by moving both arms before the agent's first call.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+from .contract import MAX_STEPS_PER_CALL
+from .kinematics import RobotModel, export_robot_model
+from .scene import RabScene
+from .sim_driver import ArmDriver
+from .twin import HandGeometry, build_arm_twin
+
+SUITE = "robotagentbench_capx"
+ARMS = ("right", "left")
+# the stack's own camera names; its model-visible text names exactly these two, so the benchmark's third camera (the
+# other wrist) is not given to the model
+SCENE_CAMERA, WRIST_CAMERA = "agentview", "robot0_eye_in_hand"
+CALIBRATION_SCHEMA = "captain-calibration/v1"
+
+INTRO = """You are operating a simulated AgiBot G1 mobile dual-arm household robot (RobotAgentBench benchmark, Isaac Sim
+physics) through a small Python API. There is no other way to act. The right arm is the primary arm: every call without
+`arm` acts on it; pass `arm='left'` to the arm tools to use the left arm. The robot_base frame is the robot's base_link
+and moves with the base: after `navigate(...)` earlier detections no longer match the cameras, so observe again."""
+RELATION = ("base_link: front = +x (the direction the robot faces), left = +y, within about 0.10 m of the reference "
+            "object.")
+PHYSICAL_ACTION_TOOLS = "`move_to`, `navigate`, `hold`, `recover`, `release`"
+
+
+@dataclass
+class RabWorld:
+    sim: RabScene
+    drivers: Mapping[str, ArmDriver]
+    twin_paths: Mapping[str, Path]
+
+
+# --------------------------------------------------------------------------- the operator's measurements
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and abs(value) < 1e308
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def stack_cameras(config: Mapping[str, Any], primary: str) -> dict[str, Any]:
+    """The config's cameras: the scene's head camera as the stack's scene camera, the primary arm's wrist camera as its
+    wrist camera. Anything else would be dropped from every observation without a word, so it is refused here."""
+    cameras = dict(config.get("cameras") or {})
+    stated = {name: _mapping(cameras.get(name)) for name in (SCENE_CAMERA, WRIST_CAMERA)}
+    problems = []
+    if set(cameras) != {SCENE_CAMERA, WRIST_CAMERA}:
+        problems.append(f"expected exactly {SCENE_CAMERA} and {WRIST_CAMERA}, got {sorted(cameras) or 'none'}")
+    else:
+        if stated[SCENE_CAMERA].get("scene_camera") != "head":
+            problems.append(f"{SCENE_CAMERA!r} has to be the scene's 'head' camera, not {stated[SCENE_CAMERA].get('scene_camera')!r}")
+        if stated[WRIST_CAMERA].get("scene_camera") != primary:
+            problems.append(f"{WRIST_CAMERA!r} has to be the {primary} arm's wrist camera ({primary!r}), "
+                            f"not {stated[WRIST_CAMERA].get('scene_camera')!r}")
+    if problems:
+        raise ValueError("the backend config's cameras: " + "; ".join(problems)
+                         + ". The stack's cameras are its scene camera and its primary arm's wrist camera.")
+    return cameras
+
+
+@dataclass(frozen=True)
+class MeasuredCalibration:
+    """What the operator measured on the GPU machine. The benchmark publishes none of it: its contract states the jaw
+    in joint radians and its kinematics model has no finger bodies."""
+
+    tcp_offset_local_m: tuple[float, float, float]     # the grasp contact centre in the TCP frame
+    hand: HandGeometry
+    profile_id: str = "robotagentbench-g1-v0"
+    finger_height_m: float | None = None              # the calibration profile's optional number, passed on
+
+    def profile(self, model: RobotModel) -> dict[str, Any]:
+        """captain-calibration/v1 for the G1: the hand-to-EEF transform is the benchmark's own (its robot contract puts
+        the TCP at the gripper's centre link); everything else is measured."""
+        gripper: dict[str, Any] = {"profile_id": "agibot-g1-hand-v0", "max_width_m": self.hand.max_width_m,
+                                   "fingertip_depth_m": self.hand.fingertip_depth_m}
+        if self.finger_height_m is not None:
+            gripper["finger_height_m"] = self.finger_height_m
+        return {
+            "schema_version": CALIBRATION_SCHEMA, "profile_id": self.profile_id,
+            "frame": "robot_base", "calibration_residual_m": 0.0,
+            "residual_basis": ("RobotAgentBench AgiBot G1: EEF = the benchmark's TCP (gripper centre link) in the gripper "
+                               "base frame, taken from its public robot contract; the TCP offset and the gripper geometry "
+                               "are the operator's measurements on the GPU machine."),
+            "tcp_offset_local_m": list(self.tcp_offset_local_m),
+            "pyroki_hand_to_libero_eef_4x4": [value for row in model.hand_to_tcp("right") for value in row],
+            "graspnet_to_libero_eef_4x4": None, "graspnet_calibration": None,
+            "gripper": gripper,
+        }
+
+
+def measured_calibration(config: Mapping[str, Any]) -> MeasuredCalibration:
+    """The backend config's `calibration` block. Refuses what is not measured, naming it."""
+    stated, gripper = _mapping(config.get("calibration")), _mapping(_mapping(config.get("calibration")).get("gripper"))
+    offset = stated.get("tcp_offset_local_m")
+    missing = [] if isinstance(offset, (list, tuple)) and len(offset) == 3 and all(_number(v) for v in offset) else [
+        "tcp_offset_local_m"]
+    missing += [f"gripper.{name}" for name in ("max_width_m", "fingertip_depth_m")
+                if not (_number(gripper.get(name)) and gripper[name] > 0)]
+    if missing:
+        raise ValueError("this backend needs measurements the benchmark does not publish: " + ", ".join(missing)
+                         + ". Put them under \"calibration\" in the backend config (see docs/harness.md);"
+                         " nothing is guessed.")
+    height = gripper.get("finger_height_m")
+    hand = HandGeometry.from_config({name: value for name, value in gripper.items() if name != "finger_height_m"})
+    return MeasuredCalibration(tcp_offset_local_m=(float(offset[0]), float(offset[1]), float(offset[2])), hand=hand,
+                                profile_id=str(stated.get("profile_id", "robotagentbench-g1-v0")),
+                                finger_height_m=float(height) if _number(height) and height > 0 else None)
+
+
+def force_calibration(config: Mapping[str, Any], calibrate_in_episode: bool) -> tuple[dict[str, Any] | None, bool]:
+    """(a calibration measured once offline, or None; whether the stack may calibrate by moving the arms at reset).
+    The second spends control steps before the agent's first call, which a benchmark run must not do: give
+    `control.force_calibration_file` (scripts/rab_scene_smoke.py --calibrate writes it)."""
+    path = _mapping(config.get("control")).get("force_calibration_file")
+    if not path:
+        return None, bool(calibrate_in_episode)
+    record = json.loads(Path(os.path.expandvars(str(path))).read_text(encoding="utf-8"))
+    arms = _mapping(record.get("arms"))
+    if [arm for arm in ARMS if not _mapping(arms.get(arm))]:
+        raise ValueError(f"{path}: the force calibration needs an entry for each arm, {', '.join(ARMS)}")
+    return record, False
+
+
+def build_world(config: Mapping[str, Any], task: Mapping[str, Any], *, seed: int, output_dir: Path,
+                robot_dir: Path | None, hand: HandGeometry | None = None) -> RabWorld:
+    """The scene server of one episode, a twin and a driver per arm."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sim = RabScene(config, task, seed=seed, log_path=output_dir / "scene_server.log", robot_dir=robot_dir)
+    camera_map = {name: cam["scene_camera"] for name, cam in config["cameras"].items()}
+    depth = [name for name, cam in config["cameras"].items() if cam.get("depth")]
+    drivers, paths = {}, {}
+    for arm in ARMS:
+        xml = build_arm_twin(sim.robot, arm, hand=hand, limits={name: sim.limits[name] for name in sim.robot.arm_joints(arm)})
+        path = output_dir / f"twin_{arm}.xml"
+        path.write_text(xml, encoding="utf-8")
+        drivers[arm] = ArmDriver(sim, arm, xml, camera_map=camera_map, depth_cameras=depth)
+        paths[arm] = path
+    return RabWorld(sim=sim, drivers=drivers, twin_paths=paths)
+
+
+def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=None):
+    """The env_server builder of the suite. `services` is the perception interface; a test can pass a double."""
+    from captain_harness.adapters.capx import CapXHttpToolServices, CapXServiceEndpoints, ToolApiLevel
+    from captain_harness.adapters.hardware.facade import XR1FacadeEnv
+    from captain_harness.adapters.robotwin2.episode import RELATION_LIBERO
+    from captain_harness.core.experience import ExperienceKey, ExperienceSnapshot
+    from captain_harness.server.env_server import BuiltEpisode
+
+    from .capx_environment import CapXRobotAgentBenchEnvironmentAdapter
+
+    root = args.harness_root.resolve()
+    output_dir = Path(output_dir)
+    config = json.loads(Path(args.rab_config).read_text(encoding="utf-8"))
+    task = json.loads(Path(args.rab_task).read_text(encoding="utf-8")) if getattr(args, "rab_task", None) else {}
+    calibration = measured_calibration(config)          # before anything starts: nothing missing is guessed
+    force, per_episode = force_calibration(config, getattr(args, "contact_calibration", False))
+    robot_dir = None
+    if config.get("robotagentbench", {}).get("root"):   # a checkout: export its robot model for the GPU scene server
+        robot_dir = output_dir / "robotagentbench" / "robot"
+        export_robot_model(os.path.expandvars(str(config["robotagentbench"]["root"])), robot_dir)
+    control = config["control"]
+    cameras = stack_cameras(config, config.get("primary_arm", "right"))
+    world = build_world(config, task, seed=args.seed, output_dir=output_dir / "robotagentbench", robot_dir=robot_dir,
+                        hand=calibration.hand)
+    envs = {
+        arm: XR1FacadeEnv(
+            driver, robot_xml_path=world.twin_paths[arm], camera_names=list(cameras),
+            camera_links={name: "head_link2" for name in cameras},   # unused: every frame carries its extrinsics
+            depth_cameras=[name for name, cam in cameras.items() if cam.get("depth")],
+            osc_output_max=control["osc_output_max"],
+            max_goal_step_m=float(control.get("max_goal_step_m", 0.01)),
+            max_goal_step_rad=float(control.get("max_goal_step_rad", 0.08)),
+            workspace_box=config.get("workspace_box_robot_base_m"))
+        for arm, driver in world.drivers.items()
+    }
+    primary = config.get("primary_arm", "right")
+    if services is None:
+        services = CapXHttpToolServices(
+            CapXServiceEndpoints(sam3=args.sam3_url, molmo=args.molmo_url, openeta_revision="robotagentbench-unused"),
+            attempts=1, timeout_s=args.tool_service_timeout)
+    # the benchmark's bound: at most 600 physical control steps in one tool call
+    step_cap = min(int(args.motion_max_steps), int(control.get("max_steps_per_call", MAX_STEPS_PER_CALL)))
+    key = ExperienceKey(environment_id="robotagentbench-sim", environment_revision=config.get("robot", "agibot-g1"),
+                        tool_revisions={"sam3": "server", "molmo": "server"},
+                        implementation_revision=args.experience_implementation_revision)
+    profile_path = output_dir / "robotagentbench" / "calibration_profile.json"
+    profile_path.write_text(json.dumps(calibration.profile(world.sim.robot), indent=2) + "\n", encoding="utf-8")
+    adapter = CapXRobotAgentBenchEnvironmentAdapter(
+        envs, primary=primary, services=services, api_level=ToolApiLevel("S3"),
+        tool_backend_options={"motion_position_tolerance_m": args.motion_position_tolerance,
+                              "motion_orientation_tolerance_rad": args.motion_orientation_tolerance},
+        public_safe_release=False, service_aligned=True, dehardcoded=True, v15_protocol=True,
+        motion_tools=True, coding_control=True,
+        completion_protocol=root / args.completion_protocol,
+        experience_snapshot=ExperienceSnapshot.cold(key),
+        completion_gate=False, completion_goals=None,
+        observation_dir=output_dir / "observations", horizon=args.horizon,
+        final_predicate=world.drivers[primary].success,
+        backend_options={"motion_max_steps": step_cap, "cartesian_max_steps": step_cap,
+                         "contact_detector": args.contact_detector,
+                         "contact_calibration": per_episode,
+                         "control_frequency": int(control["control_frequency_hz"])},
+        calibration_profile=profile_path,
+        task_markdown_overrides={"intro": INTRO, "standards_replace": {RELATION_LIBERO: RELATION},
+                                 "physical_action_tools": PHYSICAL_ACTION_TOOLS})
+    adapter.enable_navigate()
+    if force is not None:
+        adapter.set_static_force_calibration(force, str(control["force_calibration_file"]))
+    initial = adapter.reset(args.seed)
+    if force is not None:
+        force_note = f"static calibration {control['force_calibration_file']}"
+    elif per_episode:
+        force_note = "per-episode free-space calibration (it moves both arms before the agent's first call)"
+    else:
+        force_note = "no calibration, the fixed guard"
+    log(f"robotagentbench_capx episode ready episode_id={world.sim.episode_id} instruction={world.sim.instruction!r} "
+        f"cameras={list(cameras)} step_cap={step_cap} control_steps_at_first_call="
+        f"{world.sim.state['control_index']} wrist_force={force_note}")
+    instruction = world.sim.instruction or str(task.get("instruction", ""))
+    if world.sim.context:      # the benchmark's public task context (the household memory of some short tasks)
+        instruction = f"{instruction}\n\nTask context from the benchmark:\n{world.sim.context}"
+    return BuiltEpisode(env=envs[primary], adapter=adapter, task=instruction, initial=initial)

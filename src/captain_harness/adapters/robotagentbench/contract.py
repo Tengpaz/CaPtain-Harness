@@ -133,6 +133,44 @@ def base_specification() -> dict[str, object]:
             "joint_action_dimensions": len(JOINT_ORDER), "base_action_dimensions": len(BASE_NAMES)}
 
 
+def base_profile(forward: float, yaw_rate: float, steps: int, *, before: tuple[float, float],
+                 accel_step: tuple[float, float] = BASE_ACCEL_STEP) -> tuple[list[tuple[float, float]], float]:
+    """Rows of (forward m/s, yaw rate rad/s), one per control step: accelerate from the last command, cruise, brake
+    to rest, one idle row. One base mode per profile. When `steps` is too short for the requested speed the peak is
+    lowered and returned with the rows; it is never clipped silently.
+
+    Raises ValueError for what no profile can honour: both modes at once, or a mode switch while the base still moves.
+    Speed limits are not checked here (the caller states them before anything is sent)."""
+    if abs(forward) > BASE_EPS and abs(yaw_rate) > BASE_EPS:
+        raise ValueError("the base drives straight or turns in place, not both: give forward_m_s or yaw_rate_rad_s")
+    index = 1 if abs(yaw_rate) > BASE_EPS else 0
+    requested = (forward, yaw_rate)[index]
+    start, other = float(before[index]), float(before[1 - index])
+    if abs(requested) > BASE_EPS and abs(other) > BASE_EPS:
+        raise ValueError("stop the base before switching between straight motion and turning")
+    accel = float(accel_step[index])
+    sign = 1.0 if requested >= 0 else -1.0
+
+    def profile(peak: float) -> list[float]:
+        up = math.ceil(abs(peak - start) / accel - 1e-9)
+        down = math.ceil(abs(peak) / accel - 1e-9)
+        return ([start + math.copysign(min(accel * (i + 1), abs(peak - start)), peak - start) for i in range(up)]
+                + [peak] * (steps - up - down - 1)
+                + [peak - math.copysign(min(accel * (i + 1), abs(peak)), peak) for i in range(down)]
+                + [0.0])
+
+    values, peak = None, 0.0
+    for ramps in range(min(steps, int(abs(requested) / accel) + 1), -1, -1):
+        candidate = profile(sign * min(abs(requested), accel * ramps))
+        if len(candidate) == steps:
+            values, peak = candidate, sign * min(abs(requested), accel * ramps)
+            break
+    if values is None:                     # too short even to stop from the last command: brake as far as it goes
+        values = [start - math.copysign(min(accel * (i + 1), abs(start)), start) for i in range(steps)]
+        peak = values[-1]
+    return [(value, 0.0) if index == 0 else (0.0, value) for value in values], abs(peak)
+
+
 @dataclass(frozen=True, slots=True)
 class RabActionChunk:
     """One action chunk: rows of 22 values each (20 joint targets + two base-velocity commands), one per 20 Hz step."""

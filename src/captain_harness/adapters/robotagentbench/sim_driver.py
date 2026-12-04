@@ -23,6 +23,36 @@ from captain_harness.adapters.hardware.facade import ARM_JOINTS, GRIP_SITE, Came
 from .twin import TRUNK_JOINTS
 
 
+FRAME_SIZE = (512, 512)     # what the CaP-X LIBERO backend assumes of every camera (libero/backend.py: image_size)
+
+
+def fit_frame(rgb: np.ndarray, depth: np.ndarray | None, intrinsics: np.ndarray,
+              size: tuple[int, int] = FRAME_SIZE) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """One camera frame at the stack's size. The benchmark's cameras have three sizes (head 1280x800, wrists 848x480);
+    the stack wants one square. So each frame is cropped to the central square of its aspect and scaled, RGB and depth
+    alike, and the intrinsics follow the crop and the scale exactly. The agent therefore sees the central square of
+    each official camera, not its full field of view."""
+    from PIL import Image
+
+    height, width = rgb.shape[:2]
+    side = min(height, width)
+    x0, y0 = (width - side) // 2, (height - side) // 2
+    if (height, width) == size and side == height:
+        return rgb, depth, intrinsics
+    target_w, target_h = int(size[0]), int(size[1])
+    square = np.ascontiguousarray(rgb[y0:y0 + side, x0:x0 + side])
+    fitted = np.asarray(Image.fromarray(square).resize((target_w, target_h), Image.BILINEAR), np.uint8)
+    if depth is not None:
+        depth = np.asarray(Image.fromarray(np.ascontiguousarray(depth[y0:y0 + side, x0:x0 + side], np.float32), "F")
+                           .resize((target_w, target_h), Image.NEAREST), np.float32)
+    k = np.array(intrinsics, float)
+    # Pillow maps a pixel centre by p' = (p + 1/2) * s - 1/2 (the half-pixel convention), after the crop took x0, y0
+    sx, sy = target_w / side, target_h / side
+    fit = np.array([[sx, 0.0, 0.5 * (sx - 1.0)], [0.0, sy, 0.5 * (sy - 1.0)], [0.0, 0.0, 1.0]])
+    shift = np.array([[1.0, 0.0, -x0], [0.0, 1.0, -y0], [0.0, 0.0, 1.0]])
+    return fitted, depth, fit @ shift @ k
+
+
 class ArmDriver:
     """XR1Driver protocol for one arm of a `RabScene`."""
 
@@ -58,7 +88,9 @@ class ArmDriver:
         force = st.get("wrist_force_base")
         return DriverState(joints=np.asarray(st["q"], float), joint_velocities=np.asarray(st["dq"], float),
                            gripper_open_fraction=float(np.clip(st["opening"], 0.0, 1.0)),
-                           wrist_force_world=None if force is None else np.asarray(force, float),
+                           # zeros when the scene offers no force reading (the convention of the other scene drivers):
+                           # guarded moves then stop on their tracking rules alone
+                           wrist_force_world=np.zeros(3) if force is None else np.asarray(force, float),
                            time_s=float(self.sim.state["time_s"]))
 
     def sync_twin_joints(self, data: mujoco.MjData) -> None:
@@ -130,10 +162,11 @@ class ArmDriver:
         out = {}
         for name in camera_names:
             frame = raw[self._camera_map[name]]
-            out[name] = CameraFrame(rgb=np.asarray(frame["rgb"], np.uint8),
-                                    depth_m=(np.asarray(frame["depth"], np.float32)
-                                             if name in self._depth and frame.get("depth") is not None else None),
-                                    intrinsics=np.asarray(frame["intrinsics"], float),
+            rgb, depth, intrinsics = fit_frame(
+                np.asarray(frame["rgb"], np.uint8),
+                np.asarray(frame["depth"], np.float32) if name in self._depth and frame.get("depth") is not None else None,
+                np.asarray(frame["intrinsics"], float))
+            out[name] = CameraFrame(rgb=rgb, depth_m=depth, intrinsics=intrinsics,
                                     optical_in_robot_base=np.asarray(frame["optical_in_robot_base"], float))
         return out
 

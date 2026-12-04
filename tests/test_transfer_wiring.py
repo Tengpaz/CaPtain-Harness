@@ -26,10 +26,11 @@ def test_suite_dispatch_and_arguments() -> None:
 
     names = {suite: getattr(env_server.episode_builder(suite), "__name__", None)
              for suite in ("robotwin2_sim", "robodojo_sim", "simplerenv_sim", "capgym_stack", "hardware_real",
-                           "robotagentbench", "robotagentbench_mock", "libero_goal")}
+                           "robotagentbench", "robotagentbench_mock", "robotagentbench_capx", "libero_goal")}
     assert names == {"robotwin2_sim": "build_robotwin_episode", "robodojo_sim": "build_robodojo_episode",
                      "simplerenv_sim": "build_simplerenv_episode", "capgym_stack": "build_capgym_episode",
-                     "hardware_real": "build_hardware_episode", "robotagentbench": "build_robotagentbench_episode",
+                     "hardware_real": "build_hardware_episode", "robotagentbench_capx": "build_robotagentbench_capx_episode",
+                     "robotagentbench": "build_robotagentbench_episode",
                      "robotagentbench_mock": "build_robotagentbench_episode", "libero_goal": None}
     args = env_server.build_parser().parse_args(
         ["--suite", "robotwin2_sim", "--task-id", "0", "--output-dir", "/tmp/x", "--robotwin-config", "c.json",

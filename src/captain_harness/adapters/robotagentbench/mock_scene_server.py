@@ -27,12 +27,13 @@ from .contract import (
     DEFAULT_JOINT_LIMITS,
     GRIPPER_OPEN_RAD,
     JOINT_ORDER,
+    JOINT_UNITS,
     LEFT_ARM,
     RIGHT_ARM,
 )
 from .kinematics import RobotModel, load_robot_model
 from .mock_source import MockScene, MockSession
-from .scene_loop import listen
+from .scene_loop import ROBOT_DIR_ENV, listen
 from .twin import TRUNK_JOINTS
 
 HFOV_RAD = math.radians(80.0)
@@ -42,6 +43,10 @@ OPTICAL_IN_BASE = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
 # fixed camera mounts of the double (the real ones ride on head_link2 and the gripper bases)
 CAMERA_MOUNTS = {"head": (0.08, 0.0, 1.20), "left": (0.35, -0.15, 0.95), "right": (0.35, 0.15, 0.95)}
 WRIST_PITCH_RAD = math.radians(45.0)       # wrist cameras look forward and down
+WALL_DEPTH_M = 4.0                 # the wall the head camera faces: behind everything that stands in the room
+# each object as the box it stands in: half the footprint, and the height above its standing position
+# (the head camera is 1.2 m up: the tops of these are below it, so their top faces are seen)
+OBJECT_SHAPE = {"cup": (0.05, 0.12), "white_cup": (0.05, 0.12), "coffee_machine": (0.10, 0.22), "vase": (0.06, 0.18)}
 
 
 def synthetic_robot_model() -> RobotModel:
@@ -81,7 +86,8 @@ def synthetic_robot_model() -> RobotModel:
         "model": "robot_arm_kinematics.xml",
         "arms": {"left": left, "right": right},
         "tcp": {s: {"site": f"gripper_{s}_center_link", "parent_T_tcp": np.eye(4).tolist()} for s in "lr"},
-        "state_joints": [{"name": n, "unit": "rad", "limits": [-1.0, 1.0]} for group in groups for n in group],
+        "state_joints": [{"name": n, "unit": JOINT_UNITS[n], "limits": list(DEFAULT_JOINT_LIMITS[n])}
+                         for group in groups for n in group],       # the benchmark's stated limits, as its contract has them
     }
     return RobotModel(xml=xml, contract=contract)
 
@@ -106,11 +112,16 @@ class MockSceneServer:
         if self.session is not None:
             raise ValueError("the episode of this server is already set")
         options = dict(init.get("options") or {})
-        robot_dir = options.get("robot_dir")
+        # as the GPU server: the benchmark's exported robot model from the environment RabScene sets
+        robot_dir = options.get("robot_dir") or os.environ.get(ROBOT_DIR_ENV)
         self.robot = load_robot_model(os.path.expandvars(str(robot_dir))) if robot_dir else synthetic_robot_model()
         self.limits = {**DEFAULT_JOINT_LIMITS, **self.robot.limits()}   # what the model states wins
         size = options.get("camera_size") or DEFAULT_CAMERA_SIZE
         self.size = (int(size[0]), int(size[1]))
+        hfov = float(options.get("hfov_deg", math.degrees(HFOV_RAD)))     # a narrow field of view makes far pixels dense
+        if not 5.0 <= hfov <= 150.0:
+            raise ValueError("hfov_deg must be between 5 and 150")
+        self.hfov = math.radians(hfov)
         self.scene = MockScene(seed=int(init.get("seed", 0)), joint_limits={n: self.limits[n] for n in JOINT_ORDER})
         self.session = MockSession(self.scene)
         self.cameras = {mount: {"depth": True} for mount in CAMERA_MOUNTS}
@@ -152,9 +163,10 @@ class MockSceneServer:
         return pose
 
     def intrinsics(self) -> np.ndarray:
+        """Pinhole intrinsics with the GPU server's convention: the principal point at half the image size."""
         width, height = self.size
-        focal = 0.5 * width / math.tan(HFOV_RAD / 2.0)
-        return np.array([[focal, 0.0, (width - 1) / 2.0], [0.0, focal, (height - 1) / 2.0], [0.0, 0.0, 1.0]])
+        focal = 0.5 * width / math.tan(self.hfov / 2.0)
+        return np.array([[focal, 0.0, width / 2.0], [0.0, focal, height / 2.0], [0.0, 0.0, 1.0]])
 
     # ------------------------------------------------------------------ one control interval
     def _check(self, targets: Mapping[str, Any], base: Sequence[float] | None, trunk: Mapping[str, Any] | None) -> None:
@@ -251,39 +263,55 @@ class MockSceneServer:
         wall = np.array([205, 203, 192]) * light
         floor = np.array([152, 121, 96]) * light
         rgb = np.empty((height, width, 3), np.uint8)
-        depth = np.full((height, width), 2.5, np.float32)
+        depth = np.full((height, width), WALL_DEPTH_M, np.float32)
         camera_height = self.camera_pose(camera)[2, 3]
+        cy = self.intrinsics()[1, 2]
         for row in range(height):       # below the optical axis the ray meets the floor, above it the far wall
-            below = math.atan((row - (height - 1) / 2.0) / focal)
+            below = math.atan((row - cy) / focal)
             if below > 0.0:
-                depth[row, :] = min(2.5, camera_height / math.tan(below))
+                depth[row, :] = min(WALL_DEPTH_M, camera_height / math.tan(below))
                 rgb[row, :, :] = floor
             else:
                 rgb[row, :, :] = wall
         if camera == "head":
-            self._draw_objects(rgb, depth, focal)
+            self._draw_objects(rgb, depth)
         return rgb, depth
 
-    def _draw_objects(self, rgb: np.ndarray, depth: np.ndarray, focal: float) -> None:
+    def _draw_objects(self, rgb: np.ndarray, depth: np.ndarray) -> None:
+        """The objects as the boxes they stand in, through the head camera's own pose: a ray per pixel, the nearest face
+        of each box, its colour and its depth along the optical axis. A top face is lit from above; the floor and the
+        wall behind show wherever no box is nearer."""
         width, height = self.size
-        facing = self.scene.base["yaw"] + self.scene.joints["idx11_head_joint1"]
+        k = self.intrinsics()
+        columns, rows = np.meshgrid(np.arange(width, dtype=float), np.arange(height, dtype=float))
+        rays = np.stack([(columns - k[0, 2]) / k[0, 0], (rows - k[1, 2]) / k[1, 1], np.ones_like(columns)], axis=-1)
+        pose = self.camera_pose("head")                       # optical frame in base_link
+        base = self.scene.base
+        c, s = math.cos(base["yaw"]), math.sin(base["yaw"])
+        world_from_base = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        origin = np.asarray(pose[:3, 3], float) + [base["x"], base["y"], 0.0]
+        directions = rays @ pose[:3, :3].T @ world_from_base.T     # row vectors: optical -> base_link -> world
+        directions = np.where(np.abs(directions) < 1e-12, 1e-12, directions)
         for name, item in sorted(self.scene.objects.items()):
             if item["held"]:
                 continue
-            dx = item["position"][0] - self.scene.base["x"]
-            dy = item["position"][1] - self.scene.base["y"]
-            bearing = math.atan2(math.sin(math.atan2(dy, dx) - facing), math.cos(math.atan2(dy, dx) - facing))
-            distance = math.hypot(dx, dy)
-            if abs(bearing) >= HFOV_RAD / 2.0 or distance >= 4.0:
+            half, tall = OBJECT_SHAPE[name]
+            low = np.asarray(item["position"], float) - [half, half, 0.0]
+            high = low + [2.0 * half, 2.0 * half, tall]
+            entry, exit_ = (low - origin) / directions, (high - origin) / directions
+            near = np.minimum(entry, exit_).max(axis=-1)
+            far = np.maximum(entry, exit_).min(axis=-1)
+            visible = (far > np.maximum(near, 0.0)) & (near > 0.0) & (near < depth)
+            if not visible.any():
                 continue
-            scale = max(0.15, min(1.0, 1.6 - distance))
-            size = max(2, int(scale * min(width, height) * 0.3))
-            column = int((width - 1) / 2.0 + focal * math.tan(bearing))
-            top = int(height * 0.60 - scale * height * 0.2)
-            rows = slice(max(0, top - size // 2), min(height, top - size // 2 + size))
-            columns = slice(max(0, column - size // 2), min(width, column - size // 2 + size))
-            rgb[rows, columns, :] = np.clip(np.array(item["color"], float) * self.scene.lighting, 0, 255).astype(np.uint8)
-            depth[rows, columns] = distance
+            points = origin + near[visible, None] * directions[visible]           # world
+            in_base = (points - [base["x"], base["y"], 0.0]) @ world_from_base
+            in_optical = (in_base - pose[:3, 3]) @ pose[:3, :3]
+            top = np.abs(points[:, 2] - high[2]) < 1e-9
+            colour = np.asarray(item["color"], float) * self.scene.lighting
+            shades = np.where(top[:, None], colour * 1.3, colour)
+            rgb[visible] = np.clip(shades, 0, 255).astype(np.uint8)
+            depth[visible] = in_optical[:, 2]
 
     def result(self) -> dict[str, Any]:
         task = self.scene.task_state()

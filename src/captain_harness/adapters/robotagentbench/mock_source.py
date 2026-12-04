@@ -71,7 +71,7 @@ OBJECTS: Mapping[str, Mapping[str, Any]] = {
     "cup": {"color": (40, 90, 220), "position": [1.0, 2.7, 0.75]},
     "white_cup": {"color": (240, 240, 240), "position": [1.25, 2.5, 0.75]},
     "coffee_machine": {"color": (60, 60, 60), "position": [2.9, 0.3, 0.95]},
-    "vase": {"color": (30, 160, 90), "position": [2.9, -0.6, 0.95]},
+    "vase": {"color": (30, 160, 90), "position": [2.9, 0.8, 0.95]},        # left of the coffee machine in the head camera's view
 }
 BASE_RADIUS_M = 0.30
 BODY_FOOTPRINT_RADIUS_M = 0.35
@@ -83,6 +83,9 @@ DROP_SPEED_M_S = 0.15
 REACH_M = 0.7
 TOPPLE_RADIUS_M = 1.0          # something standing this close to the base falls over when the base hits furniture
 L1, L2 = 0.35, 0.25            # the mock's two-link arm, used by its pose solver and its end-effector positions
+# where an episode's arms start, joint 1..7 of each: bent in front of the body. All zeros is the benchmark robot's
+# stretched-out pose, where a straight arm cannot move further out and every Cartesian move starts at a singularity.
+ARM_HOME_RAD = (0.0, 0.5, 0.0, 1.2, 0.0, 0.0, 0.0)
 DISTURBANCES: tuple[tuple[int, str, str], ...] = (
     (300, "human_intervention", "a resident moves the coffee machine 20 cm while the robot works"),
     (600, "lighting_change", "the room lights are dimmed"),
@@ -139,6 +142,9 @@ class MockScene:
         rng = random.Random(self.seed)
         self.joints = {name: 0.0 for name in NATIVE_JOINTS}
         self.joints["idx01_body_joint1"] = 0.2
+        for index, value in enumerate(ARM_HOME_RAD, start=1):
+            self.joints[f"idx{20 + index}_arm_l_joint{index}"] = value
+            self.joints[f"idx{60 + index}_arm_r_joint{index}"] = value
         for joint in GRIPPER_JOINTS:
             self.joints[joint] = GRIPPER_OPEN_RAD
         for inner, outer in GRIPPER_FOLLOWERS.items():
