@@ -10,7 +10,7 @@ task lists, protocol tools and scorers for these runs. The backends are part of 
 | RoboDojo | `robodojo_sim` | `adapters/robodojo` | RoboDojo @ cb2a37d, Isaac Sim 5.1 + IsaacLab | dual ARX X5 (RoboDojo's own embodiment) |
 | SimplerEnv | `simplerenv_sim` | `adapters/simplerenv` | SimplerEnv @ eddb569 + ManiSkill2_real2sim @ ef7a4d4, SAPIEN 2.2.2 | WidowX 250s (Bridge); Google Robot also supported |
 | CaP-Bench | `capgym_{lift,stack,restack,nut,wipe}` | `adapters/capgym` | robosuite 1.4 in the LIBERO venv | Franka Panda |
-| RobotAgentBench (input adapter, in progress) | `robotagentbench` / `robotagentbench_mock` | `adapters/robotagentbench` | Isaac Sim through the benchmark's own worker (transport not wired yet); `_mock`: a synthetic source on a CPU | AgiBot G1 (mobile dual-arm) |
+| RobotAgentBench (input adapter, in progress) | `robotagentbench` / `robotagentbench_mock` | `adapters/robotagentbench` | the benchmark's own bridge over JSONL (its worker needs Linux + Isaac Sim); `_mock`: a synthetic episode on a CPU | AgiBot G1 (mobile dual-arm) |
 
 The policy-facing side is identical to the LIBERO evaluation: the same `python` tool, the same 22 capabilities plus
 `finish()`, the same receipts, the same TASK.md (only the one-paragraph robot introduction, the relation line that depends

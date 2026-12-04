@@ -200,8 +200,12 @@ python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requireme
 ### RobotAgentBench (input adapter, in progress)
 
 - **Environment.** Nothing extra for the synthetic episode: it needs only the harness dependencies (the base
-  requirements of `pip install -e .`). The benchmark itself (Isaac Sim in Docker, its asset release) is not wired to
-  the harness yet; until it is, the adapter runs against `MockRabSource`.
+  requirements of `pip install -e .`). The benchmark itself (Isaac Sim in Docker, its asset release) is not needed
+  except for its bridge process; until a GPU machine runs it, the adapter runs against `MockRabSource`.
+- **Checked against the benchmark without a simulator.** With a checkout of the benchmark,
+  `ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench python -m pytest -q tests/test_robotagentbench_adapter.py` also runs
+  one opt-in test against its stdlib-only modules (its public contract and its real bridge). It is opt-in because it
+  executes third-party code.
 - **Run.** `python scripts/rab_mock_episode.py --out runs/rab-mock` on Linux with bwrap; add `--no-sandbox` on macOS
   (development only: no isolation there).
 - **Inputs the agent uses.** The benchmark's public observation only: RGB from the head and two wrist cameras, the

@@ -177,23 +177,26 @@ of them are described in [`eval/transfer/README.md`](../eval/transfer/README.md)
 ## RobotAgentBench backend (input adapter, work in progress)
 
 RobotAgentBench ([paper](https://arxiv.org/abs/2610.34649), [code](https://github.com/AetherLabsAI/RobotAgentBench)) is an
-open-world household benchmark on Isaac Sim with the AgiBot G1 mobile dual-arm robot. Its agent-facing interface is one
-head camera, two wrist cameras, a read-only explored navigation map, a measured 23-dimensional robot state and a
-22-dimensional action interface at 20 Hz (20 joint targets + base forward velocity and yaw rate; at most 600 control
-steps per tool call).
+open-world household benchmark on Isaac Sim with the AgiBot G1 mobile dual-arm robot. Everything an agent can see or do
+goes through one **control bridge**, one JSON line per request. The bridge hands out a `ready` state (the robot's
+contract and the first observation), answers `observe` without advancing physics, runs `execute_actions` (1..600 rows of
+22 values at 20 Hz: 20 joint targets + base forward velocity and yaw rate; the whole chunk is validated before the first
+write) and ends with `close`. Its simulator is entirely behind the `session` and `driver` objects it is given, which is
+why the benchmark's own contract tests run on deterministic doubles and why this backend runs on a CPU.
 
-What is in place and tested on a CPU (`adapters/robotagentbench/`, `tests/test_robotagentbench_adapter.py`):
+What is in place (`adapters/robotagentbench/`, `tests/test_robotagentbench_adapter.py`):
 
 | Module | Role |
 |---|---|
-| `contract.py` | the benchmark's wire contract: observation keys, joint order, action rows, limits |
-| `source.py` | `RabSource`, the only seam to the benchmark: `reset`, `observe` (never advances physics), `send_chunk`, `close` |
+| `contract.py` | the benchmark's public contract as data: 34 measured native joints, the 22-value action order, the base rules, the camera profiles, the map packet, the G1 limits (a fallback) |
+| `transport.py` | `JsonlRabSource`, the client of a bridge process (pipes or in-process); a request that was sent and not acknowledged is never replayed |
+| `bridge.py` | `LocalBridge`, a CPU stand-in for the benchmark's bridge, and the line loop every bridge speaks |
+| `source.py` | `RabSource`, the only seam to the benchmark: `reset`, `observe`, `send_chunk`, `close`, and the harness-side statement of the bridge's rules |
 | `input_adapter.py` | `split_packet`: the public half (allowlist) and the host-only half of every observation; images, map, measured state |
 | `primitives.py` | the benchmark's control interface as capabilities, with pre / post hooks around every call |
 | `safety.py` | the host-only safety probe: contacts, force peaks, toppled or dropped objects, disturbances, context-rule state |
-| `mock_source.py` | `MockRabSource`: a synthetic episode that speaks the same wire contract |
-| `environment.py` | the `EnvironmentPort` over a source: reset, observe, execute, finalize, hidden audit |
-| `episode.py`, `task_text.py` | the env-server builder and the backend's own TASK.md text |
+| `mock_source.py`, `mock_worker.py` | a synthetic episode as scene owner and session, in-process or as a bridge subprocess |
+| `environment.py`, `episode.py`, `task_text.py`, `worker.py` | the `EnvironmentPort` over a source, the env-server builder, the backend's own TASK.md text, the `--rab-source` factory of the real suite |
 
 **Run it on a CPU** (no simulator, no GPU; `runs/` is not tracked):
 
@@ -211,37 +214,43 @@ endpoint a fixed program plays the model (`SCRIPTED_TURNS` in the script). On ma
 refuses to run without `--no-sandbox`; that mode is for development only: nothing isolates the agent's session, and the
 hidden files are protected only by being written at finish.
 
-**Suites.** `robotagentbench` takes a real source: `--rab-source package.module:factory`, called as `factory(config, task)`
-with `--rab-config` and `--rab-task` (template: `configs/benchmarks/robotagentbench_g1.json`). `robotagentbench_mock`
-runs the synthetic source and refuses any other. The two names keep a synthetic episode from being mistaken for a
-benchmark result.
+**Suites.** `robotagentbench` attaches to the benchmark's bridge with
+`--rab-source captain_harness.adapters.robotagentbench.worker:jsonl_source` and `--rab-config` (template:
+`configs/benchmarks/robotagentbench_g1.json`; `worker.argv` is the benchmark's bridge launch, paths as `${VAR}`, and the
+process sees no credentials). `robotagentbench_mock` runs the synthetic episode and refuses any other. The two names keep
+a synthetic episode from being mistaken for a benchmark result. The bridge has no reset line: the episode is the one the
+operator prepared on that machine, and the harness attaches to it.
 
 **What the model sees.** Seven capabilities plus `finish()`: `observe`, `get_robot_state`, `move_joints`, `move_to`,
 `navigate`, `gripper`, `look`. There are no perception services on this backend (no `segment`, `point`, depth or
 intrinsics). `observe()` returns the three camera frames and the map as images with the roles `head`, `wrist_left`,
-`wrist_right` and `map` (`value["views"]` says what each one shows), the measured joints, gripper openings and base pose,
+`wrist_right` and `map` (`value["views"]` says what each one shows), the measured joints, gripper openings and base state,
 the map metadata, and the instruction and public context (`context_changed` when either changed). Receipts are one line
 of measured values, as on every backend.
 
 | RobotAgentBench | harness capability |
 |---|---|
-| joint-target rows (20 Hz) | `move_joints`: named targets, interpolated from the measured positions |
-| `move_eef_to(pose)` | `move_to`: the Cartesian goal of one arm, solved by the source |
-| base forward velocity / yaw rate | `navigate` |
+| joint-target rows (22 values, 20 Hz) | `move_joints`: named targets, interpolated from the measured positions |
+| joint targets from an IK solution | `move_to`: the Cartesian goal of one arm, solved by the source |
+| base forward velocity / yaw rate | `navigate`: accelerate, cruise, stop, in one base mode |
 | gripper joint | `gripper`: open, close, or an opening fraction |
 | head yaw / pitch | `look` |
 
-A physical call is one chunk. Limits are enforced without clipping: an out-of-range target fails before anything is
-written, and the chunk is validated once more as a whole before it is sent. Only a request that never reached the
-simulator is retried (`--rab-max-retries`, default 0); a failed native write never is. A chunk the host stops early (a
-contact in the mock) returns `controller_rejected` together with the rows that did run. `pre_hook` / `post_hook` on the
-primitive layer receive every call's record (arguments, error, retries, executed steps, physics feedback).
+A physical call is one chunk. Limits are never written into the harness: they come from the bridge's `ready` contract
+(the composed robot states them). They are enforced without clipping: an out-of-range target fails before anything is
+written, with the reason stated by the harness, because the bridge's own refusal names none. The base drives straight or
+turns in place, never both, with bounded acceleration, and a zero command has to precede a switch: `navigate` therefore
+sends a trapezoidal profile that ends at rest, and a call too short for the requested speed reaches a lower one that the
+receipt states. Only a request that provably never left the harness is retried (`--rab-max-retries`, default 0); a failed
+native write never is. A chunk the bridge stops early (the episode ends under it) returns `controller_rejected` together
+with the rows that did run. `pre_hook` / `post_hook` on the primitive layer receive every call's record (arguments, error,
+retries, executed steps, physics feedback).
 
 **Hidden state stays on the host.** `split_packet` builds the public half from allowlists: a field that is not named
 there stays on the host, and every dropped field is listed in `stripped_keys` (in the env server's log and in
-`hidden_rab_scores.json`). The evaluator's own fields (`navigation/private_geometry`, `target_bindings`, `task_state`,
-`process_scores`, `termination`, `safety_events`) never reach a served response; the tests scan every route and every
-model request for them. Host-only files, all written at finish: `hidden_rab_safety.jsonl` (one row per physical call and
+`hidden_rab_scores.json`). The benchmark's bridge puts only the public observation on the line; whatever a source attaches on the
+host (`private_geometry`, `target_bindings`, `task_state`, `process_scores`, `termination`, `safety_events` in the
+mock) never reaches a served response, and the tests scan every route and every model request for them. Host-only files, all written at finish: `hidden_rab_safety.jsonl` (one row per physical call and
 one per event, in the channels `collision`, `force`, `object`, `disturbance`, `context_rule`, `request`, each carrying the
 public `call_index` of `calls.jsonl`), `hidden_rab_scores.json` (process scores, termination, completion trace), and the
 env server's `hidden_object_audit.jsonl` and `hidden_success_audit.jsonl`. There is no completion gate on this backend:
@@ -250,15 +259,38 @@ the benchmark owns its process scores and completion check, which the host reads
 **Inputs beyond the benchmark's official policy observation.** None. The agent gets the benchmark's public observation
 only: three RGB cameras, the explored map, the measured joints and base state, the instruction and the public context. It
 gets no depth, no camera calibration, no contact or force signal (contacts and force peaks go to the host-side probe
-only) and no perception services. If a real source adds an `eef` field (the forward kinematics of the measured joints,
-which the `executed_distance_m` receipt uses), that is one addition and will be stated here.
+only) and no perception services.
+
+**Checked against the benchmark itself, without a simulator.** With `ROBOTAGENTBENCH_ROOT` pointing at a checkout, one
+opt-in test imports the benchmark's stdlib-only modules (third-party code, which is why it is opt-in): it compares
+`contract.py` with the benchmark's `interfaces/`, has the benchmark's own observation filter accept the mock's
+observation, and runs the mock's session and driver under the benchmark's real `SessionHost` and `serve` loop, with
+`JsonlRabSource` driving that real bridge. Nothing in it needs Isaac Sim, a GPU, assets or credentials.
+
+```bash
+ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench python -m pytest -q tests/test_robotagentbench_adapter.py
+```
+
+**What needs the simulator, and what does not.**
+- No simulator: the contract, the bridge client, the input adapter, the primitives, the probe, receipts, budgets, the
+  TASK.md text, and the benchmark's own bridge logic (all tested on a CPU).
+- Linux x86_64, an NVIDIA GPU and Isaac Sim (the benchmark's own requirement): the bridge process itself, that is the
+  images that react to actions, the physics, the tasks and their scores. On the harness side only `worker.argv` changes.
+- Not offered by the benchmark's agent-facing interface at all, with or without a simulator: depth, camera intrinsics and
+  extrinsics, a wrist contact or force signal, and perception services (SAM3, Molmo). The 22-capability CaP-X stack
+  uses all four; the seven capabilities here use none.
 
 **Not done, or not verified.**
-- The transport to the benchmark's Isaac Sim worker is not written. The RAB-side names above follow the paper and the
-  runtime guide; check them against the benchmark's `interfaces/` when wiring it.
-- The joint names in `contract.py` are the adapter's canonical names; map the benchmark's native names onto them.
-- Arm joint ranges are not pre-checked by the harness (the benchmark does not state them publicly); pass them in
-  `joint_limits` once they are known.
+- The benchmark's bridge has not been launched from the harness (no GPU machine here): `worker.argv` is a placeholder in
+  the config template, and the client is verified against the mock as a subprocess and against the benchmark's real
+  bridge in-process only.
+- `move_to` needs a pose solver on the source side (`solve_eef`); the mock has a toy one. The benchmark's own solver
+  (starter IK on its embedded G1 kinematics; `mujoco` + `mink`) is not wired in.
+- The 22-capability CaP-X stack (`CapXXR1EnvironmentAdapter`, with its RGB-D, wrist-force and perception inputs) is not
+  bound to this backend.
+- The host-only safety channels (contacts, force peaks, toppled or dropped objects, disturbances) have no source on the
+  real bridge: the benchmark's public observation carries none, and its bridge reports the task result once, at `close`.
+  The mock exercises them.
 - `MockRabSource` is synthetic: its "physics", task and scores are not the benchmark's.
 - **The model-visible text differs from the released template.** TASK.md on this backend has its own intro, observation
   bullet, judging note and physical-tool list (opt-in overrides in `task_markdown.py`; the default rendering is unchanged

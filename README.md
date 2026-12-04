@@ -142,7 +142,7 @@ python3 eval/transfer/summarize.py robotwin2 runs/my-model/robotwin2
 | SimplerEnv | `simplerenv_sim` | `simplerenv` | SimplerEnv, SAPIEN 2.2 | WidowX 250s (Google Robot supported) |
 | CaP-Bench | `capgym_{lift,stack,restack,nut,wipe}` | `capgym` | CaP-Gym tasks rebuilt on robosuite 1.4 | Franka Panda |
 | Real robots | `hardware_real` | `hardware` | your driver + a MuJoCo kinematic twin | your arm (MJCF twin + calibration profile) |
-| RobotAgentBench (input adapter, in progress) | `robotagentbench` (real source; transport not wired yet), `robotagentbench_mock` (synthetic, CPU) | `robotagentbench` | Isaac Sim through the benchmark's own worker | AgiBot G1 (mobile dual-arm) |
+| RobotAgentBench (input adapter, in progress) | `robotagentbench` (the benchmark's bridge over JSONL; needs Linux + Isaac Sim), `robotagentbench_mock` (synthetic, CPU) | `robotagentbench` | Isaac Sim through the benchmark's own worker | AgiBot G1 (mobile dual-arm) |
 
 Every backend gives the agent the same kinds of measurements: RGB-D with intrinsics, measured joint and gripper state, and
 a wrist force or contact signal. Where these go beyond a benchmark's official observation, it is stated per benchmark in
@@ -153,8 +153,9 @@ contacts and forces host-side ([below](#robotagentbench-input-adapter-in-progres
 
 ### RobotAgentBench input adapter (in progress)
 
-The input side of a RobotAgentBench backend is in place and testable on a CPU; the transport to the benchmark's Isaac Sim
-worker is not wired yet. `adapters/robotagentbench/` turns the benchmark's observation (three cameras, an explored
+The bridge client, the input adapter and the primitive mapping of a RobotAgentBench backend are in place and tested on a
+CPU, down to the benchmark's own bridge logic (launching its Isaac Sim worker is the part that needs a GPU machine).
+`adapters/robotagentbench/` turns the benchmark's observation (three cameras, an explored
 navigation map, measured joint and base state, instruction and public context) into the harness observation shape, maps
 its 20 Hz joint-target interface onto low-level capabilities, and records contacts, force peaks, dropped or toppled
 objects, disturbances and context-rule state in a host-only safety probe. A synthetic source stands in for the simulator:

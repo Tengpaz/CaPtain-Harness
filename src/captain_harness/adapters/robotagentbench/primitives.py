@@ -1,8 +1,8 @@
 """Primitive mapping: RobotAgentBench's low-level control interface as harness capabilities.
 
 RobotAgentBench's action interface is 20 Hz physical-unit rows: 20 joint targets plus two base-velocity commands,
-at most 600 rows (30 s of simulated time) per tool call; its agent harness adds thin control functions such as
-``move_eef_to()``. CaPtain's model-visible surface is its own capability manifest (low-level primitives, one-line
+at most 600 rows (30 s of simulated time) per tool call; its own agent tools (``move_to``, ``execute_actions``,
+``move_base``, ``turn_base``, ``look``, ``wait``) are thin control functions over the same rows. CaPtain's model-visible surface is its own capability manifest (low-level primitives, one-line
 receipts, failures that never raise). This module maps one onto the other:
 
 =====================================  ==============================================================
