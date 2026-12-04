@@ -224,10 +224,12 @@ python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requireme
   nothing of it is vendored (its GenieSim robot resources are CC BY-NC-SA 4.0).
 - **Checked without a simulator.** `.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py` runs the
   whole stack (facade, CaP-X adapter, scene lines) over a CPU double of the scene, every capability once, over a socket
-  and over pipes, and a room the benchmark ends. With `ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench` the same file also
-  runs it over the benchmark's real G1 kinematics, its real OpenEnd control session and session host, and checks the
-  scene server's commands against its real interface modules; `tests/test_transfer_wiring.py` then holds the generator's
-  routing and the container launcher's command against the benchmark's own (opt-in: that executes third-party code).
+  and over pipes, and a room the benchmark ends; and once more over a mock worker on the benchmark's own lines, the
+  second connection. With `ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench` the same file also runs it over the
+  benchmark's real G1 kinematics, its real OpenEnd control session and session host, checks the scene server's commands
+  against its real interface modules, and runs the second connection's scene against its real session host and pipe
+  loop; `tests/test_transfer_wiring.py` then holds the generator's routing and both container commands of the launcher
+  against the benchmark's own (opt-in: that executes third-party code).
 - **Measure once on the GPU machine.** The benchmark publishes no hand geometry: three calibration numbers and one
   static wrist-force calibration come from `scripts/rab_scene_smoke.py`. The order of the first run, and what each step
   has to establish, is in [docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx).
@@ -238,10 +240,19 @@ python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requireme
   network in it): `scripts/rab_scene_launch.py` restores a task list with the benchmark's own restore and starts each
   episode's container with the harness's scene server on its stdin and stdout; `RAB_TEMPLATE=robotagentbench_g1_capx_docker.json`
   selects that config. Not run.
+- **The second connection: the benchmark's own worker, from outside.** `RAB_TEMPLATE=robotagentbench_g1_capx_worker.json`
+  (`scene.lines: benchmark`) is how the benchmark's own Codex agent is connected: the container runs the benchmark's
+  worker unmodified and the harness drives it over its lines. It needs the monocular depth service
+  (`services/depth_server.py`, reached through `CAPTAIN_DEPTH_URL`) and the camera calibration file the smoke run writes
+  with `--camera-file` (`ROBOTAGENTBENCH_CAMERA_CALIBRATION`), and nothing of the harness is installed in the container.
+  It gives the agent the official observation and no simulator depth, calibration or force
+  ([docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx)). Not run.
 - **Inputs the agent uses.** Beyond the benchmark's official observation: rendered depth (head and the primary arm's
   wrist), camera intrinsics/extrinsics, a wrist force read through the joint that carries each gripper, and SAM3 +
   Molmo2-8B. Not given: the navigation map and the second wrist camera; the frames are each camera's central square at
-  512x512. A run on this backend is not comparable with the benchmark's RGB-only agents.
+  512x512. A run on this backend is not comparable with the benchmark's RGB-only agents. On the second connection the
+  agent gets no simulator depth, no simulator calibration and no force: depth is a monocular estimate of the official RGB
+  and the camera calibration a file measured once with the other connection.
 
 ### Hardware (real robots)
 

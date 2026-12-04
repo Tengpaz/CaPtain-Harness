@@ -125,7 +125,7 @@ python3 eval/transfer/summarize.py robotwin2 runs/my-model/robotwin2
 | [LIBERO-family evaluation](docs/harness.md#reproduce-the-papers-evaluations) | run the LIBERO, LIBERO-PRO, LIBERO-Plus and LIBERO-MAX task lists with the paper protocol |
 | [Transfer benchmarks](eval/transfer/README.md) | run RoboTwin 2.0, RoboDojo, SimplerEnv or CaP-Bench with their official protocols and scorers |
 | [RobotAgentBench input adapter](docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress) | run its synthetic episode on a CPU; what the model sees and what stays on the host |
-| [RobotAgentBench with the 22 capabilities](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx) | run CaPtain as the benchmark's coding agent with the CaP-X inputs; the first run on a GPU machine |
+| [RobotAgentBench with the 22 capabilities](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx) | run CaPtain as the benchmark's coding agent with the CaP-X inputs, or on the benchmark's own worker as its Codex agent is connected; the first run on a GPU machine |
 | [Hardware backend](docs/harness.md#hardware-backend-real-robots) | connect a real robot: driver protocol, kinematic twin, cameras, monocular depth |
 | [AGENTS.md](AGENTS.md) | hand the repository to a coding agent: map, rules and checks |
 | [CaPtain](https://github.com/waltstephen/CaPtain) | train your own model in this harness (SFT on agent trajectories, RL with a physics critic) |
@@ -144,7 +144,7 @@ python3 eval/transfer/summarize.py robotwin2 runs/my-model/robotwin2
 | CaP-Bench | `capgym_{lift,stack,restack,nut,wipe}` | `capgym` | CaP-Gym tasks rebuilt on robosuite 1.4 | Franka Panda |
 | Real robots | `hardware_real` | `hardware` | your driver + a MuJoCo kinematic twin | your arm (MJCF twin + calibration profile) |
 | RobotAgentBench (input adapter, in progress) | `robotagentbench` (the benchmark's bridge over JSONL; needs Linux + Isaac Sim), `robotagentbench_mock` (synthetic, CPU) | `robotagentbench` | Isaac Sim through the benchmark's own worker | AgiBot G1 (mobile dual-arm) |
-| RobotAgentBench (the 22 CaP-X capabilities) | `robotagentbench_capx` (GPU side not run yet; a CPU double runs the stack) | `robotagentbench` | the benchmark's own Isaac Sim episode behind the harness's scene server | AgiBot G1 (mobile dual-arm) |
+| RobotAgentBench (the 22 CaP-X capabilities) | `robotagentbench_capx` (GPU side not run yet; a CPU double runs the stack) | `robotagentbench` | the benchmark's own Isaac Sim episode behind the harness's scene server, or behind the benchmark's own worker (`scene.lines`) | AgiBot G1 (mobile dual-arm) |
 
 Every backend gives the agent the same kinds of measurements: RGB-D with intrinsics, measured joint and gripper state, and
 a wrist force or contact signal. Where these go beyond a benchmark's official observation, it is stated per benchmark in
@@ -179,7 +179,10 @@ benchmark gives to a coding agent. The episode stays the benchmark's own (its pr
 timeouts); the harness replaces only the agent-facing line loop inside the benchmark's worker and serves the scene to a
 MuJoCo twin per arm, as on RoboTwin 2.0 and RoboDojo. It gives the agent depth, camera calibration, a wrist force and the
 perception services, which the benchmark's official observation does not have: a run on it is not comparable with the
-benchmark's RGB-only agents. **The GPU side has not been run.** The stack is tested over a CPU double of the scene and,
+benchmark's RGB-only agents. A second connection (`scene.lines: benchmark`) is the one the benchmark's own Codex agent
+uses: the benchmark's worker runs unmodified and the harness drives it from outside over its lines, with the official
+observation only (monocular depth estimated from the RGB, the camera calibration measured once by hand, no force): the
+one to compare with the benchmark's own agents. **The GPU side has not been run.** The stack is tested over a CPU double of the scene and,
 with a checkout, over the benchmark's real G1 kinematics, its OpenEnd control session and its deployment helpers; the
 task lists, the container launcher, the runner and the scorer are wired for the 23 standalone tasks the benchmark's
 generic path serves and for every instance of its release (the four OpenEnd scenarios, the long tasks, Task Discovery

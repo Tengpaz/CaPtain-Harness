@@ -19,9 +19,15 @@ establish (docs/harness.md, "The first run on a GPU machine"):
   --calibrate   on a throwaway episode with a complete config: the stack's per-episode wrist-force calibration, written
             as the static file every later episode loads (control.force_calibration_file), so that a benchmark run
             spends no control step before the agent's first call
+  --camera-file write the camera calibration of the other connection (configs/benchmarks/robotagentbench_g1_capx_worker.json:
+            the benchmark's own worker, whose lines carry no calibration): each camera's intrinsics and its optical
+            frame in its link, for scene.camera_calibration_file. With it the run turns the head and reads the head
+            camera again: the pose in the link has to be the same (camera_in_link.max_abs_diff), which it is only if
+            the benchmark's public robot model puts the link where the simulator does
 
     python scripts/rab_scene_smoke.py --config configs/benchmarks/robotagentbench_g1_capx.rendered.json --out runs/rab-smoke
     python scripts/rab_scene_smoke.py --config ... --out runs/rab-smoke --calibrate --force-file runs/rab-smoke/force_calibration.json
+    python scripts/rab_scene_smoke.py --config ... --out runs/rab-smoke --camera-file runs/rab-smoke/camera_calibration.json
 
 Nothing is asserted blindly: every step prints what was measured and the script stops at the first refusal with the
 scene's own reason. Exit status 0 means every step ran, not that the numbers are right.
@@ -75,8 +81,10 @@ def _grasp_centre(pads: dict) -> list[float]:
     return [round(float(value), 4) for value in centre]
 
 
-def smoke(config: dict, task: dict, out: Path, *, seed: int) -> dict:
-    from captain_harness.adapters.robotagentbench.capx_episode import ARMS, build_world
+def smoke(config: dict, task: dict, out: Path, *, seed: int, camera_file: Path | None = None) -> dict:
+    from captain_harness.adapters.robotagentbench.capx_episode import ARMS, SCENE_CAMERA, build_world
+    from captain_harness.adapters.robotagentbench.twin import CAMERA_LINK_BODIES
+    from captain_harness.adapters.robotagentbench.worker_scene import LinkKinematics, calibration_record
 
     root = (config.get("robotagentbench") or {}).get("root")
     robot_dir = None
@@ -100,8 +108,12 @@ def smoke(config: dict, task: dict, out: Path, *, seed: int) -> dict:
             "twin_files": {arm: str(path) for arm, path in world.twin_paths.items()}}
         _show("init", report["init"])
         report["frames"] = {}
+        stated = {}                      # what the scene stated per camera, for the calibration file
+        joints_at_init = dict(sim.state["joints"])
         for name, camera in cameras.items():
             raw = sim.frames([camera["scene_camera"]])[camera["scene_camera"]]
+            stated[camera["scene_camera"]] = {"rgb": np.asarray(raw["rgb"]), "intrinsics": raw["intrinsics"],
+                                              "optical_in_robot_base": raw["optical_in_robot_base"]}
             rgb, depth = np.asarray(raw["rgb"]), raw["depth"]
             Image.fromarray(rgb).save(frames_dir / f"{name}.png")
             if depth is not None:
@@ -114,6 +126,35 @@ def smoke(config: dict, task: dict, out: Path, *, seed: int) -> dict:
                 "intrinsics": raw["intrinsics"], "optical_in_robot_base": raw["optical_in_robot_base"],
                 "files": [str(frames_dir / f"{name}.png")] + ([str(frames_dir / f"{name}_depth.npy")] if depth is not None else [])}
             _show(f"frame {name}", report["frames"][name])
+
+        if camera_file is not None:
+            # the head camera's pose in its link, read twice: at init, and with the head turned. The worker connection
+            # takes that transform as fixed and follows the measured joints with the public robot model
+            links = LinkKinematics(sim.robot.xml)
+            scene_camera = cameras[SCENE_CAMERA]["scene_camera"]
+            link = CAMERA_LINK_BODIES[scene_camera]
+            in_link = lambda frame: np.linalg.inv(links.pose(sim.state["joints"], link)) @ np.asarray(  # noqa: E731
+                frame["optical_in_robot_base"], float)
+            at_init = in_link(stated[scene_camera])
+            yaw = "idx11_head_joint1"
+            low, high = sim.limits[yaw]
+            before = float(sim.state["joints"][yaw])
+            sim.step({}, ticks=12, trunk={yaw: min(max(before + 0.3, low), high)})
+            turned = in_link(sim.frames([scene_camera])[scene_camera])
+            turned_by = float(sim.state["joints"][yaw])
+            sim.step({}, ticks=12, trunk={yaw: before})
+            report["camera_in_link"] = {"scene_camera": scene_camera, "link": link, "at_init": at_init, "head_turned": turned,
+                                        "max_abs_diff": float(np.abs(turned - at_init).max()),
+                                        "head_joint_rad": [before, turned_by],
+                                        "note": "the optical frame in the camera's link, from the stage, at two head poses. "
+                                                "Near zero diff: the public robot model's link is the simulator's, and the "
+                                                "worker connection may follow the joints with it. Not zero: it may not; "
+                                                "the model's head_link2 is not the stage's"}
+            _show("camera in its link", report["camera_in_link"])
+            camera_file.parent.mkdir(parents=True, exist_ok=True)
+            camera_file.write_text(json.dumps(_plain(calibration_record(sim.robot, joints_at_init, stated), 9)) + "\n",
+                                   encoding="utf-8")
+            print(f"camera calibration for {', '.join(stated)} written to {camera_file}")
 
         # hold: nothing commanded, five control intervals
         before = {arm: np.asarray(sim.state["arms"][arm]["q"]) for arm in ARMS}
@@ -235,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--calibrate", action="store_true", help="measure the wrist-force calibration instead of the smoke run")
     parser.add_argument("--force-file", type=Path, help="with --calibrate: the static calibration file to write")
+    parser.add_argument("--camera-file", type=Path,
+                        help="write the camera calibration file of the worker connection (scene.camera_calibration_file)")
     args = parser.parse_args(argv)
     if args.calibrate and args.force_file is None:
         parser.error("--calibrate needs --force-file")
@@ -243,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         calibrate(args.config, args.task, args.out, args.force_file, seed=args.seed)
         return 0
     config = json.loads(args.config.read_text(encoding="utf-8"))
-    report = smoke(config, task, args.out, seed=args.seed)
+    report = smoke(config, task, args.out, seed=args.seed, camera_file=args.camera_file)
     report["bounds"] = {"max_steps_per_call": MAX_STEPS_PER_CALL}
     (args.out / "report.json").write_text(json.dumps(_plain(report), indent=2) + "\n", encoding="utf-8")
     print(f"report written to {args.out / 'report.json'}")

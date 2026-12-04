@@ -11,7 +11,7 @@ task lists, protocol tools and scorers for these runs. The backends are part of 
 | SimplerEnv | `simplerenv_sim` | `adapters/simplerenv` | SimplerEnv @ eddb569 + ManiSkill2_real2sim @ ef7a4d4, SAPIEN 2.2.2 | WidowX 250s (Bridge); Google Robot also supported |
 | CaP-Bench | `capgym_{lift,stack,restack,nut,wipe}` | `adapters/capgym` | robosuite 1.4 in the LIBERO venv | Franka Panda |
 | RobotAgentBench (input adapter, in progress) | `robotagentbench` / `robotagentbench_mock` | `adapters/robotagentbench` | the benchmark's own bridge over JSONL (its worker needs Linux + Isaac Sim); `_mock`: a synthetic episode on a CPU | AgiBot G1 (mobile dual-arm) |
-| RobotAgentBench (the 22 CaP-X capabilities) | `robotagentbench_capx` | `adapters/robotagentbench` (scene server under the benchmark's Isaac Sim Python) | the benchmark's own Isaac Sim episode behind the harness's scene server | AgiBot G1 (mobile dual-arm) |
+| RobotAgentBench (the 22 CaP-X capabilities) | `robotagentbench_capx` | `adapters/robotagentbench` (scene server under the benchmark's Isaac Sim Python; or a client of the benchmark's own worker) | the benchmark's own Isaac Sim episode behind the harness's scene server (`scene.lines: harness`), or behind the benchmark's own worker driven from outside, as its Codex agent is (`scene.lines: benchmark`) | AgiBot G1 (mobile dual-arm) |
 
 RobotAgentBench is not one of the paper's four benchmarks; its two backends are later additions.
 
@@ -55,7 +55,8 @@ of each benchmark, the agent additionally uses the following. It never receives 
 task progress or any other simulator ground truth; these are read only host-side, for scoring. The first RobotAgentBench
 row is an input adapter under construction with no task list here
 ([docs/harness.md](../../docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress)); the second is the
-full stack, [below](#robotagentbench-the-22-cap-x-capabilities).
+full stack, [below](#robotagentbench-the-22-cap-x-capabilities); it reaches the episode on one of two connections,
+and the second gives the agent less than the first.
 
 | Benchmark | Official policy observation | Additionally used by CaPtain-Harness |
 |---|---|---|
@@ -64,7 +65,8 @@ full stack, [below](#robotagentbench-the-22-cap-x-capabilities).
 | SimplerEnv | one RGB camera (with the real-image overlay in visual matching) | rendered depth and the intrinsics/extrinsics of the same camera, an added simulated wrist camera on the gripper (512x512, fovy 75 deg, RGB-D; not part of the official protocol), a wrist contact-force signal (contact impulses on the gripper links), SAM3 + Molmo2-8B |
 | CaP-Bench | one RGB-D camera (`robot0_robotview`) and, depending on the tier, privileged poses or perception APIs | the LIBERO harness inputs: head RGB-D at CaP-Gym's camera pose, the robosuite wrist camera, calibrated wrist force; no privileged poses |
 | RobotAgentBench (`robotagentbench`) | RGB from one head and two wrist cameras, the explored navigation map, measured robot state, instruction and public context | nothing beyond it: no depth, no camera calibration, no contact or force signal, no perception services. Contacts and force peaks go to a host-side safety probe only |
-| RobotAgentBench (`robotagentbench_capx`) | the same | rendered depth (head and the primary arm's wrist), camera intrinsics/extrinsics, a wrist force read through the joint that carries each gripper, SAM3 + Molmo2-8B. Not given: the navigation map and the second wrist camera; the two frames are each camera's central square at 512x512 |
+| RobotAgentBench (`robotagentbench_capx`, `scene.lines: harness`) | the same | rendered depth (head and the primary arm's wrist), camera intrinsics/extrinsics read off the stage, a wrist force read through the joint that carries each gripper, SAM3 + Molmo2-8B. Not given: the navigation map and the second wrist camera; the two frames are each camera's central square at 512x512 |
+| RobotAgentBench (`robotagentbench_capx`, `scene.lines: benchmark`) | the same, on the benchmark's own lines and nothing else | no simulator depth, no simulator calibration, no force: depth (if any) is a monocular estimate of the official RGB (MoGe-2, a perception service like SAM3 + Molmo2-8B), the camera calibration is a file the operator measured once with the other connection, and the camera pose follows the measured joints through the benchmark's public robot model. Not given: the navigation map and the second wrist camera; the two frames are each camera's central square at 512x512 |
 
 ## RoboTwin 2.0
 
@@ -200,8 +202,8 @@ a sustained press into the table, which the guarded motion primitives do not pro
 
 ## RobotAgentBench (the 22 CaP-X capabilities)
 
-The backend, its inputs beyond the official observation and the first run on a GPU machine are in
-[docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx). **Nothing on the GPU side
+The backend, its two connections, its inputs beyond the official observation and the first run on a GPU machine are
+in [docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx). **Nothing on the GPU side
 has been run yet**: the task lists, the container launcher and the scorer are wired and tested against the benchmark's
 own catalog, routing, saved-instance routing and deployment helpers, and the whole stack is tested over a CPU double of
 the scene, but no episode has run in Isaac Sim or in the benchmark's container.
@@ -236,6 +238,15 @@ The release list runs in the benchmark's own container ([docs/harness.md](../../
 `RAB_TEMPLATE=robotagentbench_g1_capx_docker.json` makes `run_episode.sh` render the config whose scene command is the
 launcher (`serve`), on the container's stdin and stdout.
 
+The same list runs on the second connection, `RAB_TEMPLATE=robotagentbench_g1_capx_worker.json`: the launcher's `serve
+--lines benchmark` ends the benchmark's own container command in its own worker, unmodified, and the harness drives it
+from outside over its lines, as the benchmark's own Codex agent is connected. Nothing of the harness runs in the
+container. It needs the depth service (`services/depth_server.py`, `CAPTAIN_DEPTH_URL`), the camera calibration file the
+first connection's smoke run writes (`ROBOTAGENTBENCH_CAMERA_CALIBRATION`, from `scripts/rab_scene_smoke.py
+--camera-file`) and the hand's three numbers, and it gives the agent less: [the table above](#inputs-beyond-each-benchmarks-official-policy-observation)
+and [docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx). It is the connection to
+compare with the benchmark's own agents.
+
 **Bounds.** 200 model responses (`--max-requests`), the benchmark's own bound for a coding-agent trial, and 600 control
 steps per motion (the benchmark's bound per tool call; a program with several motions can run longer here). The wall time
 (`RAB_WALL_TIME`, 3600 s) and the action and perception budgets (`RAB_MAX_ACTIONS`, `RAB_MAX_TOOL_CALLS`, 2000 each) are
@@ -245,13 +256,17 @@ the harness's own; the benchmark sets none of the three.
 the operator rendered and completed: the template carries no calibration number, and the builder refuses an episode on a
 config without them. The numbers and the static wrist-force calibration come from the first GPU run
 (`scripts/rab_scene_smoke.py`, [docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx)).
+On the second connection there is no force to calibrate (a `force_calibration_file` there is refused), and a camera with
+`depth: true` is refused too: nothing serves one.
 
 **Scoring.** Two kinds of episode, from what the scene said of its episode at `init` and from the benchmark's private
 result the builder keeps host-side (`robotagentbench/benchmark_result.json`):
 
 - *A task* (the short tasks): host = the benchmark's own success flag, read when the episode ended; strict = host and
   the agent's own `finish()`; ever = the flag after some action, latched. Per task (`rab_task_name`) and the mean over
-  tasks; an episode whose flag was never read is counted under `_counts`, not as a failure.
+  tasks; an episode whose flag was never read is counted under `_counts`, not as a failure. Behind the benchmark's own
+  worker the result exists only once the lines are closed, so the builder closes them at that moment, before the flag is
+  read: host is the benchmark's own there too, and `ever` is only the final flag.
 - *A room the benchmark ends by its own rules* (`kind: room`: OpenEnd, the long tasks, Task Discovery): the benchmark
   settles the evaluation only when it ended the room itself. `score` is its settled `total_score` over the valid
   attempts; `invalid` counts the others by the status the benchmark's session gives them (`incomplete`: the agent's

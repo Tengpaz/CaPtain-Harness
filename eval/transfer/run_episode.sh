@@ -32,8 +32,13 @@
 #               [RAB_TEMPLATE]: robotagentbench_g1_capx.json (the default: scene_server.py under Isaac Sim Python), or
 #               robotagentbench_g1_capx_docker.json: the benchmark's own container, started per episode by
 #               scripts/rab_scene_launch.py from the selection.json of a restored instance of its release (what
-#               eval/transfer/robotagentbench/gen_tasks.py --release lists); ROBOTAGENTBENCH_PYTHON is then the benchmark's
-#               host Python, and [ROBOTAGENTBENCH_IMAGE], [ROBOTAGENTBENCH_DOCKER_HOST] name its image and Docker socket.
+#               eval/transfer/robotagentbench/gen_tasks.py --release lists), with the harness's scene server in it; or
+#               robotagentbench_g1_capx_worker.json: the same container with the benchmark's own worker, unmodified, driven
+#               by the harness from outside over its lines (the connection of its Codex agent; the official observation only:
+#               monocular depth from services/depth_server.py at [CAPTAIN_DEPTH_URL], the camera calibration file
+#               ROBOTAGENTBENCH_CAMERA_CALIBRATION from scripts/rab_scene_smoke.py --camera-file, no wrist force).
+#               For the last two ROBOTAGENTBENCH_PYTHON is the benchmark's host Python, and [ROBOTAGENTBENCH_IMAGE],
+#               [ROBOTAGENTBENCH_DOCKER_HOST] name its image and Docker socket.
 # The episode is written to <out_root>/<task name>/ (episode_result.json, driver/ transcript, server logs, host-only files).
 set -uo pipefail
 BENCH=${1:?benchmark: robotwin2|simplerenv|robodojo|capbench|robotagentbench}; TASK=$(readlink -f "${2:?task.json}"); ROOT=${3:?out_root}; shift 3
@@ -75,7 +80,8 @@ case "$BENCH" in
     # RAB_CONFIG: the config the operator rendered and completed (calibration numbers, force calibration file); else the
     # template, rendered once per out_root, which has no measurements in it. RAB_TEMPLATE picks the template: the
     # default runs scene_server.py under Isaac Sim Python; robotagentbench_g1_capx_docker.json runs it in the
-    # benchmark's own container (scripts/rab_scene_launch.py) on restored instances of its release.
+    # benchmark's own container (scripts/rab_scene_launch.py) on restored instances of its release;
+    # robotagentbench_g1_capx_worker.json runs the benchmark's own worker there instead, driven by the harness from outside.
     if [ -n "${RAB_CONFIG:-}" ]; then CFG=$(readlink -f "${RAB_CONFIG:?}") || exit 2
     else CFG=$(render "${RAB_TEMPLATE:-robotagentbench_g1_capx.json}" robotagentbench_capx) || exit 2; fi
     CAP=200; WALL=${RAB_WALL_TIME:-3600}; ACTIONS=${RAB_MAX_ACTIONS:-2000}; CALLS=${RAB_MAX_TOOL_CALLS:-2000}; EGL=()

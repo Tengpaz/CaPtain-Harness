@@ -77,17 +77,19 @@ class CapXRobotAgentBenchEnvironmentAdapter(CapXRoboTwinEnvironmentAdapter):
 
     _navigate_tool = False
     _static_force_calibration: tuple[dict[str, Any], str] | None = None
-    at_finalize: Callable[[], Any] | None = None     # the episode builder's: called once the final flag was read
+    at_finalize: Callable[[], Any] | None = None     # the episode builder's: called where the episode ends, before the
+    #                                                 final flag is read (behind the benchmark's own worker the result
+    #                                                 exists only once the lines are closed: worker_scene.py)
 
     def enable_navigate(self) -> None:
         """Add `navigate` to the manifest at the next reset (the builder calls it before the first one)."""
         self._navigate_tool = True
 
     def finalize(self):
-        completion = super().finalize()
         if self.at_finalize is not None:
-            self.at_finalize()       # the benchmark's private result of the ended episode, kept host-side
-        return completion
+            self.at_finalize()       # the benchmark's private result of the ended episode, kept host-side; read first,
+                                     # so that the final flag below is the benchmark's on either lines
+        return super().finalize()
 
     def set_static_force_calibration(self, record: Mapping[str, Any], source: str) -> None:
         """A wrist-force calibration measured once offline, per arm (the builder's: the builder then keeps the stack's

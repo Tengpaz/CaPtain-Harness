@@ -120,7 +120,9 @@ def test_robotagentbench_config_template_needs_only_the_operators_variables(monk
     assert argv[argv.index("--launch") + 1] == "$ROBOTAGENTBENCH_LAUNCH" and argv[-2:] == ["--robot-dir", "$CAPTAIN_SCENE_ROBOT_DIR"]
     left = {m.group(1) or m.group(3) for value in argv for m in scene._VARIABLE.finditer(value)}
     assert left == {"ROBOTAGENTBENCH_LAUNCH", "CAPTAIN_SCENE_OUTPUT", "CAPTAIN_SCENE_ROBOT_DIR"} <= set(scene.EPISODE_VARIABLES)
-    assert (scene.LAUNCH_ENV, scene.OUTPUT_ENV, scene.ROBOT_DIR_ENV, scene.PORT_ENV, scene.TOKEN_ENV) == tuple(scene.EPISODE_VARIABLES)
+    assert (scene.LAUNCH_ENV, scene.OUTPUT_ENV, scene.RECEIPT_ENV, scene.ROBOT_DIR_ENV, scene.PORT_ENV, scene.TOKEN_ENV) == tuple(
+        scene.EPISODE_VARIABLES)
+    assert scene.lines_of({"lines": "harness"}) == "harness" and scene.lines_of({}) == "harness"
     assert scene.LAUNCH_PLACEHOLDER.search("--launch=$ROBOTAGENTBENCH_LAUNCH") and scene.LAUNCH_PLACEHOLDER.search("${ROBOTAGENTBENCH_LAUNCH}")
     assert not scene.LAUNCH_PLACEHOLDER.search("$ROBOTAGENTBENCH_LAUNCH_DIR/x.json")      # another variable
 
@@ -152,6 +154,53 @@ def test_robotagentbench_container_template_is_the_direct_one_with_another_scene
     assert left == {"ROBOTAGENTBENCH_LAUNCH", "CAPTAIN_SCENE_ROBOT_DIR"} <= set(scene.EPISODE_VARIABLES)
     script = (TRANSFER / "run_episode.sh").read_text()
     assert 'render "${RAB_TEMPLATE:-robotagentbench_g1_capx.json}" robotagentbench_capx' in script
+
+
+def test_robotagentbench_worker_template_is_the_docker_one_with_another_scene(monkeypatch) -> None:
+    """The worker template is the second way to connect the stack, the benchmark's own Codex connection: the benchmark's
+    own worker, driven by the harness from outside. It needs what the docker template needs and two things more, the
+    camera calibration file (the lines carry none) and the depth service's address (--hardware-depth-url); its cameras
+    estimate their depth from the official RGB, because the lines carry no rendered depth either."""
+    from captain_harness.adapters.robotagentbench import scene
+    from captain_harness.adapters.robotagentbench.capx_episode import force_calibration, scene_inputs
+
+    render = _load("render_config", TRANSFER / "render_config.py")
+    read = lambda name: json.loads((ROOT / "configs" / "benchmarks" / name).read_text())
+    docker, worker = read("robotagentbench_g1_capx_docker.json"), read("robotagentbench_g1_capx_worker.json")
+    strip = lambda config: {k: v for k, v in config.items() if k not in ("scene", "notes", "cameras", "robot", "mono_depth")}
+    assert strip(worker) == strip(docker) and "mono_depth" not in docker
+    assert worker["cameras"] == {"agentview": {"scene_camera": "head", "depth": "mono"},
+                                 "robot0_eye_in_hand": {"scene_camera": "right", "depth": "mono"}}
+    assert worker["mono_depth"] == {"model": "moge2", "align": "none"}
+    for name in ("CAPTAIN_HARNESS", "ROBOTAGENTBENCH_ROOT", "ROBOTAGENTBENCH_PYTHON", "ROBOTAGENTBENCH_LOCK_ROOT",
+                 "ROBOTAGENTBENCH_CAMERA_CALIBRATION"):
+        monkeypatch.setenv(name, "/opt/" + name.lower())
+    for name in ("ROBOTAGENTBENCH_RUNTIME", "ROBOTAGENTBENCH_SDK_SITE", "ROBOTAGENTBENCH_NATIVE_OUT", "ROBOTAGENTBENCH_IMAGE",
+                 "ROBOTAGENTBENCH_DOCKER_HOST", "ROBOTAGENTBENCH_LAUNCH", "ROBOTAGENTBENCH_GPU"):
+        monkeypatch.delenv(name, raising=False)
+    config = json.loads(render.render((ROOT / "configs" / "benchmarks" / "robotagentbench_g1_capx_worker.json").read_text()))
+    assert scene.lines_of(config["scene"]) == "benchmark"                # what the config says and what its command says agree
+    assert config["scene"]["transport"] == "stdio" and "output" not in config["scene"]
+    assert config["scene"]["camera_calibration_file"] == "/opt/robotagentbench_camera_calibration"
+    argv = config["scene"]["launch_argv"]
+    assert argv[:3] == ["/opt/robotagentbench_python", "/opt/captain_harness/scripts/rab_scene_launch.py", "serve"]
+    assert dict(zip(argv[3::2], argv[4::2])) == {
+        "--selection": "$ROBOTAGENTBENCH_LAUNCH", "--lines": "benchmark", "--gpu": "0",
+        "--lock-root": "/opt/robotagentbench_lock_root", "--image": "robotagentbench:native",
+        "--docker-host": "unix:///var/run/docker.sock", "--receipt": "$CAPTAIN_SCENE_RECEIPT"}
+    left = {m.group(1) or m.group(3) for value in argv for m in scene._VARIABLE.finditer(value)}
+    assert left == {"ROBOTAGENTBENCH_LAUNCH", "CAPTAIN_SCENE_RECEIPT"} <= set(scene.EPISODE_VARIABLES)
+    assert scene_inputs(config) == ("benchmark", [], ["agentview", "robot0_eye_in_hand"])
+    # the scene server's depth is not honoured behind the worker; the stack's own calibration has no force to measure
+    config["cameras"]["agentview"]["depth"] = True
+    with pytest.raises(ValueError, match="carries no depth"):
+        scene_inputs(config)
+    config["cameras"]["agentview"]["depth"] = "mono"
+    config["control"]["force_calibration_file"] = "/nowhere/force.json"
+    with pytest.raises(ValueError, match="a sensor that is not there"):
+        force_calibration(config, True, "benchmark")
+    del config["control"]["force_calibration_file"]
+    assert force_calibration(config, True, "benchmark") == (None, False)     # the flag is moot there: nothing moves at reset
 
 
 def test_robotagentbench_list_follows_the_benchmarks_routing(tmp_path: Path) -> None:
@@ -416,6 +465,45 @@ def test_the_launcher_restores_a_list_and_names_a_run(tmp_path: Path) -> None:
     assert re.fullmatch(r"[A-Za-z0-9_-]{1,80}", launcher.default_name({"task_id": "a/b c" * 30, "episode": 30}))   # the benchmark's rule
 
 
+def _docker_double(monkeypatch, docker_workflow, deployment, namespace, base: Path, image: str, host: str, name: str):
+    """Docker, doubled: the image's id, the per-run caches its CPU-only container prepares on the host. Returns what
+    the launcher's `run` does (the preparation's effect), for `serve_command`."""
+    caches = base / "native_deployments" / name
+    expected_prepare = namespace.command(base, image, "prepare-native", name=name)  # as the benchmark prepares, before anything is
+    monkeypatch.setattr(docker_workflow, "image_id", lambda asked, where: image)
+    monkeypatch.setattr(deployment, "validate", lambda runtime, episode, *, image, sdk_site: {
+        "record": {}, "root": caches, "metadata": caches / "deployment.json", "sha256": "f" * 64,
+        "icd": caches / "graphics" / "nvidia_original_icd.json",
+        "mounts": ((caches / "cache/kit", "/kit"), (caches / "cache/mdl_search", "/mdl"))})
+    monkeypatch.setenv("OMNI_KIT_ACCEPT_EULA", "YES")
+    prepared: list[list[str]] = []
+
+    def prepare(argv, **_):                       # the CPU-only container's effect on the host: the per-run caches
+        prepared.append(argv)
+        for directory in ("cache/kit", "cache/mdl_search", "graphics"):
+            (caches / directory).mkdir(parents=True)
+        (caches / "graphics" / "nvidia_original_icd.json").write_text("{}")
+
+    return expected_prepare, prepared, prepare
+
+
+def _split_command(command: list, image: str, cut_at: int) -> tuple[list, set, list]:
+    """(the benchmark's container prefix, its mounts, what follows the image), without the random container name."""
+    cut = command.index(image)
+    assert cut > cut_at
+    head, mounts, k = [], [], 0
+    while k < cut:
+        if command[k] == "--mount":
+            mounts.append(command[k + 1])
+            k += 2
+        elif command[k] == "--name":
+            k += 2
+        else:
+            head.append(command[k])
+            k += 1
+    return head, set(mounts), command[cut:]
+
+
 @pytest.mark.skipif(not os.environ.get("ROBOTAGENTBENCH_ROOT"), reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout")
 def test_the_launcher_builds_the_benchmarks_own_container_command(tmp_path: Path, monkeypatch) -> None:
     """With ROBOTAGENTBENCH_ROOT: the command the launcher assembles is the benchmark's own worker command (its
@@ -441,24 +529,10 @@ def test_the_launcher_builds_the_benchmarks_own_container_command(tmp_path: Path
 
     image, host = "sha256:" + "a" * 64, "unix:///var/run/docker.sock"
     name, gpu = "capx_dinner_e01_20261204T101500_ab12", 0
-    caches = base / "native_deployments" / name
-    expected_prepare = namespace.command(base, image, "prepare-native", name=name)  # as the benchmark prepares, before anything is
-    monkeypatch.setattr(docker_workflow, "image_id", lambda asked, where: image)
-    monkeypatch.setattr(deployment, "validate", lambda runtime, episode, *, image, sdk_site: {
-        "record": {}, "root": caches, "metadata": caches / "deployment.json", "sha256": "f" * 64,
-        "icd": caches / "graphics" / "nvidia_original_icd.json",
-        "mounts": ((caches / "cache/kit", "/kit"), (caches / "cache/mdl_search", "/mdl"))})
-    monkeypatch.setenv("OMNI_KIT_ACCEPT_EULA", "YES")
+    expected_prepare, prepared, prepare = _docker_double(monkeypatch, docker_workflow, deployment, namespace, base, image, host, name)
     locks, robot_dir = tmp_path / "locks", tmp_path / "robot"
     locks.mkdir()
     robot_dir.mkdir()
-    prepared = []
-
-    def prepare(argv, **_):                       # the CPU-only container's effect on the host: the per-run caches
-        prepared.append(argv)
-        for directory in ("cache/kit", "cache/mdl_search", "graphics"):
-            (caches / directory).mkdir(parents=True)
-        (caches / "graphics" / "nvidia_original_icd.json").write_text("{}")
 
     def serve(run_identity=name):
         return launcher.serve_command(selection, name=run_identity, gpu=gpu, lock_root=locks, harness=ROOT,
@@ -480,22 +554,8 @@ def test_the_launcher_builds_the_benchmarks_own_container_command(tmp_path: Path
         "agent": "internvla", "runtime": str(base), "image": image, "name": name, "gpu": gpu, "lock_root": str(locks),
         "docker_host": host, "selection": str(selection)}})
 
-    def split(command):
-        cut = command.index(image)
-        head, mounts, k = [], [], 0
-        while k < cut:
-            if command[k] == "--mount":
-                mounts.append(command[k + 1])
-                k += 2
-            elif command[k] == "--name":
-                k += 2                                 # the benchmark's random container name
-            else:
-                head.append(command[k])
-                k += 1
-        return head, set(mounts), command[cut:]
-
-    mine_head, mine_mounts, mine_tail = split(cmd)
-    their_head, their_mounts, their_tail = split(theirs)
+    mine_head, mine_mounts, mine_tail = _split_command(cmd, image, 0)
+    their_head, their_mounts, their_tail = _split_command(theirs, image, 0)
     assert mine_head == their_head and head_is_theirs(their_head)
     assert mine_mounts - their_mounts == {f"type=bind,src={ROOT},dst={ROOT},readonly",
                                           f"type=bind,src={robot_dir},dst={robot_dir},readonly"}
@@ -516,6 +576,86 @@ def test_the_launcher_builds_the_benchmarks_own_container_command(tmp_path: Path
     (owner / name).rmdir()                                              # a run that never started frees its identity:
     again = serve()                                                     # the prepared caches are reused, not prepared twice
     assert len(prepared) == 1 and again[again.index("--deployment") + 1] == name
+
+
+@pytest.mark.skipif(not os.environ.get("ROBOTAGENTBENCH_ROOT"), reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout")
+def test_the_launcher_starts_the_benchmarks_own_worker_unmodified(tmp_path: Path, monkeypatch) -> None:
+    """With ROBOTAGENTBENCH_ROOT: `--lines benchmark` is the benchmark's own worker command up to the image, with no
+    mount more (nothing of the harness is in the container), and it ends in the benchmark's own native worker with the
+    arguments its `enter` gives it. The harness is an outside client then, as the benchmark's own Codex agent is. And
+    the launcher states the run in a receipt, because the lines carry neither its identity nor its output directory."""
+    root = os.environ["ROBOTAGENTBENCH_ROOT"]
+    sys.path.append(str(Path(root) / "src"))
+    try:
+        from robotagentbench import namespace
+        from robotagentbench.model_examples import docker_workflow
+        from robotagentbench.simulation import native_deployment as deployment
+    finally:
+        sys.path.remove(str(Path(root) / "src"))
+    launcher = _load("rab_scene_launch_real", ROOT / "scripts" / "rab_scene_launch.py")
+    base, source, launch, selection = _deployment_world(tmp_path)
+    image, host = "sha256:" + "b" * 64, "unix:///var/run/docker.sock"
+    name, gpu = "capx_dinner_e01_20261204T101500_cd34", 0
+    expected_prepare, prepared, prepare = _docker_double(monkeypatch, docker_workflow, deployment, namespace, base, image, host, name)
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    config = tmp_path / "config"
+    config.mkdir()
+    run_json = config / "run.json"
+    cmd = launcher.serve_command(selection, name=name, gpu=gpu, lock_root=locks, image="robotagentbench:native", docker_host=host,
+                                 lines="benchmark", run=prepare)          # prepares the per-run caches on the host, first
+    theirs = docker_workflow.worker_command(run_json, {"worker": {    # what the benchmark starts for its own agents, from the same helpers
+        "agent": "internvla", "runtime": str(base), "image": image, "name": name, "gpu": gpu, "lock_root": str(locks),
+        "docker_host": host, "selection": str(selection)}})
+    mine_head, mine_mounts, mine_tail = _split_command(cmd, image, 0)
+    their_head, their_mounts, their_tail = _split_command(theirs, image, 0)
+    assert mine_head == their_head and head_is_theirs(their_head)
+    assert not (mine_mounts - their_mounts)                    # nothing of the harness: no checkout, no robot model
+    assert their_mounts - mine_mounts == {f"type=bind,src={config},dst={config},readonly",       # its run configuration and
+                                          f"type=bind,src={selection.parent},dst={selection.parent},readonly"}   # its selection: `enter` reads them, the worker does not
+    owner = source / "short_tasks/agent_probe_v1/cap_v1/native_tools/openend_control_adapter_v1/model_runs"
+    python = "/usr/local/bin/python3.11"
+    assert mine_tail == [image, python, "-B", "-u", "-m", "robotagentbench.model_examples.native_worker",
+                         "--runtime", str(base), "--sdk-site", "/opt/robotagentbench/native", "--launch", str(launch),
+                         "--output", str(owner / name / "native"),       # where the benchmark's own `enter` puts its worker's output
+                         "--lock-root", "/locks", "--gpu", "0", "--input-root", str(source), "--execute",
+                         "--public-input-binding", str(launch.parent / "public_input_binding.json")]
+    assert mine_tail[1:5] == their_tail[1:5] and launcher.NATIVE_WORKER == "robotagentbench.model_examples.native_worker"
+    assert len(prepared) == 1 and prepared[0][1:3] == ["--host", host]       # the same per-run caches either way
+    with pytest.raises(ValueError, match="needs --harness and --robot-dir"):
+        launcher.serve_command(selection, name=name, gpu=gpu, lock_root=locks, image="robotagentbench:native", docker_host=host,
+                               lines="harness", run=prepare)
+    with pytest.raises(ValueError, match="lines is one of"):
+        launcher.serve_command(selection, name=name, gpu=gpu, lock_root=locks, image="robotagentbench:native", docker_host=host,
+                               lines="socket", harness=ROOT, robot_dir=locks, run=prepare)
+
+    # the receipt, as main writes it before the container starts (the identity's directory is the output's parent on
+    # these lines): the run's identity and where the benchmark's output goes
+    output = Path(cmd[cmd.index("--output") + 1])
+    receipt = tmp_path / "episode" / "robotagentbench" / "scene_receipt.json"
+    launcher.write_receipt(receipt, cmd, selection=selection, lines="benchmark", output=output, run=output.parent,
+                           image="robotagentbench:native")
+    stated = json.loads(receipt.read_text())
+    assert (stated["schema"], stated["lines"], stated["output"], stated["run"], stated["selection"], stated["image"]) == (
+        "captain-rab-scene-receipt/v1", "benchmark", str(owner / name / "native"), str(owner / name), str(selection),
+        "robotagentbench:native")
+    assert stated["container_name"] == cmd[cmd.index("--name") + 1] and stated["command"] == cmd
+    launcher.write_receipt(None, cmd, selection=selection, lines="benchmark", output=output, run=output.parent, image="i")
+    assert (tmp_path / "episode" / "robotagentbench" / "scene_receipt.json") == receipt     # nothing else was written
+
+
+def test_the_launcher_states_the_run_for_a_harness_scene_server_too(tmp_path: Path) -> None:
+    """`--lines harness` keeps the scene server's command: what the launcher adds for the worker is a branch, not a change."""
+    launcher = _load("rab_scene_launch_receipt", ROOT / "scripts" / "rab_scene_launch.py")
+    cmd = ["docker", "--host", "unix:///var/run/docker.sock", "--name", "rab-example-0123456789abcdef", "--mount", "type=bind,src=/a",
+           "sha256:" + "c" * 64, "/usr/local/bin/python3.11", "-B", "-u", "/h/scene_server.py", "--output", "/owner/run", "--execute"]
+    receipt = tmp_path / "kept" / "scene_receipt.json"
+    launcher.write_receipt(receipt, cmd, selection=Path("/sel/selection.json"), lines="harness", output=Path("/owner/run"),
+                           run=Path("/owner/run"), image="robotagentbench:native")
+    stated = json.loads(receipt.read_text())
+    assert (stated["lines"], stated["output"], stated["run"], stated["container_name"]) == (
+        "harness", "/owner/run", "/owner/run", "rab-example-0123456789abcdef")
+    assert launcher.LINES == ("harness", "benchmark")
 
 
 def head_is_theirs(head: list) -> bool:

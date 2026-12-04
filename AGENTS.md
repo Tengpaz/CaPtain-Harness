@@ -22,7 +22,7 @@ pinned submodule at `harness/`.
 | change robot tools, receipts, the completion gate rules | `src/captain_harness/adapters/capx/`, contracts in `src/captain_harness/ports/` |
 | change a simulator backend | `src/captain_harness/adapters/{libero,robotwin2,robodojo,simplerenv,capgym}/`; LIBERO variants in `server/libero_variants.py`, `server/libero_max_events.py` |
 | the RobotAgentBench input adapter (in progress) | `src/captain_harness/adapters/robotagentbench/` (`source.py` is the only seam to the benchmark, `transport.py` speaks its bridge lines), `scripts/rab_mock_episode.py`, [docs/harness.md](docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress) |
-| RobotAgentBench with the 22 CaP-X capabilities (GPU side not run yet) | same directory: `scene_server.py` runs under the benchmark's Isaac Sim Python, in its container or not, `scene.py` is its client (socket or pipes), `capx_episode.py` the builder; `scripts/rab_scene_smoke.py` (the first GPU run), `scripts/rab_scene_launch.py` (the benchmark's own container: restore, serve), `eval/transfer/robotagentbench/` (task lists, generator), [docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx) |
+| RobotAgentBench with the 22 CaP-X capabilities (GPU side not run yet) | same directory: `scene_server.py` runs under the benchmark's Isaac Sim Python, in its container or not, `scene.py` is its client (socket or pipes), `capx_episode.py` the builder; `worker_scene.py` is the second connection (`scene.lines: benchmark`: the benchmark's own worker, unmodified, driven from outside over its lines, as its Codex agent is); `scripts/rab_scene_smoke.py` (the first GPU run), `scripts/rab_scene_launch.py` (the benchmark's own container: restore, serve; `--lines` picks what it ends in), `eval/transfer/robotagentbench/` (task lists, generator), [docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx) |
 | connect real hardware | driver protocol in `src/captain_harness/adapters/hardware/facade.py`, episode builder `adapters/hardware/episode.py` |
 | configs | `configs/benchmarks/` (templates with `${VAR}` paths), `configs/calibration/` (per-robot profiles), `configs/protocols/` |
 | perception / policy / depth services | `services/start_perception.sh`, `services/serve_policy.sh`, `services/depth_server.py` |
@@ -92,11 +92,11 @@ outcomes are labelled after the episode.
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench <python> -m pytest -q tests/test_robotagentbench_adapter.py \
                                                                           # also against the benchmark's real bridge (opt-in)
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench <python> -m pytest -q tests/test_transfer_wiring.py \
-                                                                          # also its saved-instance routing and container command (opt-in)
+                                                                          # also its saved-instance routing and both container commands (opt-in)
 .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py \
-                                                                          # the 22 CaP-X capabilities over the RobotAgentBench scene double, seconds
+                                                                          # the 22 CaP-X capabilities over the scene double, and over a mock worker on the benchmark's own lines; seconds
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py \
-                                                                          # also the benchmark's real G1 kinematics, OpenEnd session and output rule (opt-in)
+                                                                          # also the benchmark's real G1 kinematics, OpenEnd session, output rule and real session host (opt-in)
 MUJOCO_GL=osmesa .venv-libero/bin/python -m pytest -q                  # full suite, ~20 min CPU (known failures: RELEASE_NOTES.md)
 for f in scripts/*.sh scripts/models/*.sh services/*.sh eval/*.sh eval/transfer/*.sh; do bash -n "$f" || echo "FAIL $f"; done
 scripts/download_models.sh --dry-run all

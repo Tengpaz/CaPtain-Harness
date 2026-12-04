@@ -74,6 +74,7 @@
   "control.max_steps_per_call: the benchmark allows 600 control steps in one tool call (a whole sandbox program there); the suite caps each motion of the harness at it, so a program with several motions can run longer than the benchmark would allow.",
   "cameras: the stack's two names, agentview (the benchmark's head camera) and robot0_eye_in_hand (the primary arm's wrist camera). The stack's model-visible text names exactly these two, so the benchmark's third camera, the other wrist, is not given to the model. Each frame is the central square of the official camera at 512x512.",
   "control.force_calibration_file: a wrist-force calibration measured once offline (scripts/rab_scene_smoke.py --calibrate), loaded by every episode. Without it the stack calibrates by moving both arms before the agent's first call, which spends control steps a benchmark run must not spend.",
-  "TASK.md differs from the frozen LIBERO template; released CaPtain-4B checkpoints are off-distribution on this backend."
+  "TASK.md differs from the frozen LIBERO template; released CaPtain-4B checkpoints are off-distribution on this backend.",
+  "The other way to reach the same episode is robotagentbench_g1_capx_worker.json: the benchmark's own worker, unmodified, driven by the harness from outside over its lines (scene.lines benchmark), as the benchmark's own Codex agent is connected. It gives the agent the official observation only, with monocular depth in place of the rendered depth, a camera calibration file in place of the stage, and no wrist force: the connection to compare with the benchmark's own agents."
  ]
 }

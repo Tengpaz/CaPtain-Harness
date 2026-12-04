@@ -86,23 +86,29 @@ class InProcessChannel:
 
 
 class SubprocessChannel:
-    """A bridge process on stdin/stdout. Its stderr goes to the server log.
+    """A bridge process on stdin/stdout. Its stderr goes to the server log (`stderr`, else this process's).
 
     The environment is filtered like the benchmark's own client filters it: credentials belong to the harness and the
     policy, never to the process that drives the robot.
+
+    `exit_patience_s`: how long `close` lets the bridge end on its own after its stdin closed, and how long after a
+    SIGTERM, before it is killed. The benchmark's own client gives its worker 30 s; a simulator's shutdown takes
+    longer (the full CaP-X stack's scene gives it more: worker_scene.py).
     """
 
     SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
     READ_CHUNK = 65536
 
-    def __init__(self, argv, *, env: Mapping[str, str] | None = None, timeout_s: float = 360.0) -> None:
+    def __init__(self, argv, *, env: Mapping[str, str] | None = None, timeout_s: float = 360.0, stderr=None) -> None:
         self.argv = [str(value) for value in argv]
         self.timeout_s = float(timeout_s)
         source = dict(os.environ if env is None else env)
         self.environment = {key: value for key, value in source.items()
                             if not any(marker in key.upper() for marker in self.SECRET_MARKERS)}
         self.buffer = bytearray()
-        self.process = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.environment)
+        self.exit_patience_s = (30.0, 30.0)
+        self.process = subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                                        env=self.environment)
 
     def greeting(self) -> str | None:
         return self._read_line()
@@ -134,14 +140,23 @@ class SubprocessChannel:
             selector.close()
 
     def close(self) -> int | None:
+        """End the bridge: its stdin closes, it is given `exit_patience_s[0]` to end, SIGTERM, then
+        `exit_patience_s[1]`, then it is killed. Returns the exit code where there is one; never raises for a bridge
+        that is slow or already gone."""
         try:
-            self.process.stdin.close()
-            return self.process.wait(timeout=30)
+            try:
+                self.process.stdin.close()
+                return self.process.wait(timeout=self.exit_patience_s[0])
+            except subprocess.TimeoutExpired:
+                pass
+            self.process.terminate()
+            try:
+                return self.process.wait(timeout=self.exit_patience_s[1])
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                return self.process.wait()
         except (OSError, ValueError):
             return self.process.poll()   # the bridge is already gone
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
-            return self.process.wait(timeout=30)
         finally:
             self.process.stdout.close()
 
@@ -190,8 +205,12 @@ class JsonlRabSource:
         self.final_result = None
         return dict(observation)
 
-    def close(self) -> None:
-        """End the episode. The bridge's private result is kept for the host; a bridge that is already gone is fine."""
+    def close(self, *, end: bool = True) -> None:
+        """End the episode. The bridge's private result is kept for the host; a bridge that is already gone is fine.
+
+        With `end` false the bridge's process is left to end on its own: its `close` is not called, and the caller
+        keeps the channel it made to reap the process later (a scene that reads the result where the episode ends and
+        waits for the simulator's shutdown only afterwards)."""
         channel, self.channel = self.channel, None
         if channel is None:
             return
@@ -204,10 +223,11 @@ class JsonlRabSource:
         except (OSError, ValueError, RabTransportError, RabSourceError, TimeoutError, subprocess.TimeoutExpired):
             self.final_result = None     # the episode result is then unknown; nothing else is at stake
         finally:
-            try:
-                channel.close()
-            except (OSError, ValueError):
-                pass
+            if end:
+                try:
+                    channel.close()
+                except (OSError, ValueError):
+                    pass
 
     # ------------------------------------------------------------------ reads and writes
     def observe(self) -> Mapping[str, Any]:

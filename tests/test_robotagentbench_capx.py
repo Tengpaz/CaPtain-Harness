@@ -930,8 +930,9 @@ class _Calls:
         return result
 
 
-def _capx_world(tmp_path: Path, config: Path, *, calibrate=False):
-    """The built episode over the CPU double: everything a GPU machine runs except Isaac Sim and the services."""
+def _capx_world(tmp_path: Path, config: Path, *, calibrate=False, depth_estimator=None):
+    """The built episode over the CPU double: everything a GPU machine runs except Isaac Sim and the services. Behind
+    the benchmark's own worker the double is `mock_worker`; `depth_estimator` doubles the monocular depth service."""
     from captain_harness.adapters.robotagentbench.capx_episode import build_robotagentbench_capx_episode
     from captain_harness.server import env_server
 
@@ -940,7 +941,7 @@ def _capx_world(tmp_path: Path, config: Path, *, calibrate=False):
             "--rab-config", str(config)] + ([] if calibrate else ["--no-contact-calibration"])
     logs: list[str] = []
     built = build_robotagentbench_capx_episode(env_server.build_parser().parse_args(argv), out, logs.append,
-                                               services=SceneServices())
+                                               services=SceneServices(), depth_estimator=depth_estimator)
     built.logs = logs
     return built
 
@@ -1243,3 +1244,652 @@ def test_the_first_run_smoke_script_runs_over_the_mock_scene(tmp_path: Path) -> 
         assert built.env._driver.sim.state["control_index"] == 0 and "static calibration" in built.logs[0]
     finally:
         built.env.close()
+
+
+# --------------------------------------------------------------------------- the benchmark's own worker (its Codex connection)
+MOCK_WORKER = "captain_harness.adapters.robotagentbench.mock_worker"
+HFOV_DEG = math.degrees(1.2)        # the mock worker's head camera (mock_source.FOV_RAD)
+
+
+def _camera_calibration(path: Path, *cameras: str, size: tuple[int, int] = contract.MOCK_CAMERA_SIZE) -> Path:
+    """A calibration file as scripts/rab_scene_smoke.py writes one, for the mock worker's cameras: the pinhole
+    intrinsics of its field of view, and the optical frame where the robot model puts the link."""
+    width, height = size
+    focal = 0.5 * width / math.tan(math.radians(HFOV_DEG) / 2)
+    intrinsics = [[focal, 0.0, width / 2], [0.0, focal, height / 2], [0.0, 0.0, 1.0]]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": "captain-rab-camera-calibration/v1", "cameras": {
+        name: {"resolution": [width, height], "intrinsics": intrinsics, "optical_in_link": np.eye(4).tolist()}
+        for name in cameras}}), encoding="utf-8")
+    return path
+
+
+def _robot_dir(directory: Path) -> Path:
+    """The synthetic robot model, written into a directory of its own: what an export of robotagentbench.root leaves."""
+    directory.mkdir(parents=True, exist_ok=True)
+    _synthetic_model(directory)
+    return directory
+
+
+def _fake_checkout(directory: Path) -> Path:
+    """The one file of a benchmark checkout the harness reads, as data (kinematics.starter_files): the public robot
+    model's starter data, here the synthetic model."""
+    model = _synthetic_model(_robot_dir(directory / "robot"))
+    data = {"robot/robot_arm_kinematics.xml": model.xml, "robot/robot_contract.json": json.dumps(model.contract),
+            "robot/robot_self_primitives.json": json.dumps({"schema": "synthetic", "geometry": [], "pairs": []})}
+    path = directory / "src/robotagentbench/model_examples/codex/starter_data.py"
+    path.parent.mkdir(parents=True)
+    path.write_text("DATA = " + repr(data) + "\n", encoding="utf-8")
+    return directory
+
+
+def _worker_config(directory: Path, root: Path | None, *, depth: str | bool = "mono", worker: list[str] | None = None,
+                   calibration: Path | None = None, lines: str = "benchmark", said: str | None = None) -> Path:
+    """The full stack's config behind a worker: the benchmark's own lines (`scene.lines benchmark` unless stated), with
+    the stack's measurements of `_capx_config`."""
+    config = json.loads(_capx_config(directory / "stack").read_text())
+    config.pop("scene")
+    if root is not None:
+        config["robotagentbench"] = {"root": str(root)}
+    config["scene"] = {"transport": "stdio", "lines": lines,
+                       "camera_calibration_file": str(calibration if calibration is not None else
+                                                      _camera_calibration(directory / "camera_calibration.json", "head", "right")),
+                       "launch_argv": list(worker or [sys.executable, "-m", MOCK_WORKER, "--seed", "5"])}
+    if said is not None:                 # what the command's --lines says, when it says anything
+        config["scene"]["launch_argv"] += ["--lines", said]
+    config["cameras"] = {"agentview": {"scene_camera": "head", "depth": depth},
+                         "robot0_eye_in_hand": {"scene_camera": "right", "depth": depth}}
+    config["mono_depth"] = {"model": "moge2", "align": "none"}
+    return _written(directory, config)
+
+
+def _written(directory: Path, config: dict) -> Path:
+    path = directory / "worker_config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def _with(config_path: Path, **blocks) -> Path:
+    """The config with these blocks merged into it (a nested key replaces its whole block)."""
+    config = json.loads(config_path.read_text())
+    for key, value in blocks.items():
+        config[key] = value
+    return _written(config_path.parent, config)
+
+
+class PlaneDepth:
+    """A double of the monocular depth service (the real one is adapters/hardware/mono_depth.py over
+    services/depth_server.py): every pixel at one distance along the optical axis, counting the cameras it is asked for."""
+
+    calls: list[str] = []
+
+    def __init__(self, url, *, model=None, align="none", support_plane_z_m=None, metres: float = 1.0) -> None:
+        assert url and model == "moge2" and align == "none" and support_plane_z_m is None
+        self.metres = metres
+
+    def __call__(self, *, camera, rgb, raw_sim_depth, intrinsics_3x3, camera_to_base_4x4):
+        assert raw_sim_depth is None                    # nothing rendered reached the frame: the lines carry no depth
+        PlaneDepth.calls.append(camera)
+        return np.full(rgb.shape[:2], self.metres, np.float32)
+
+
+def _worker_scene(config: dict, directory: Path, robot: Path | None, *, kept: Path | None = None):
+    from captain_harness.adapters.robotagentbench.worker_scene import WorkerScene
+
+    return WorkerScene(config, {}, seed=0, log_path=directory / "worker.log", robot_dir=robot, result_path=kept)
+
+
+def test_the_worker_scene_speaks_the_benchmarks_lines_to_the_mock_worker(tmp_path: Path) -> None:
+    """Behind the benchmark's own worker the scene is a client of its lines. Everything the stack's driver needs
+    comes from what they carry: the state from each reply's observation, the limits from `ready`, the frames from the
+    observation's images, the camera pose from the operator's calibration and the measured joints. Every control
+    interval is a chunk; what the lines do not carry is said, not guessed; the result exists once they close."""
+    from captain_harness.adapters.robotagentbench import worker_scene as w
+    from captain_harness.adapters.robotagentbench.contract import base_profile
+    from captain_harness.adapters.robotagentbench.sim_driver import fit_frame
+
+    calibration = _camera_calibration(tmp_path / "camera_calibration.json", "head", "right")
+    kept = tmp_path / "episode" / "benchmark_result.json"
+    kept.parent.mkdir(parents=True)      # where the launcher states the run before the worker starts
+    (kept.parent / "scene_receipt.json").write_text(json.dumps({"output": "/owner/run/native", "lines": "benchmark"}))
+    config = {"scene": {"transport": "stdio", "lines": "benchmark", "camera_calibration_file": str(calibration),
+                        "launch_argv": [sys.executable, "-m", MOCK_WORKER, "--seed", "5"]},
+              "cameras": {"agentview": {"scene_camera": "head", "depth": "mono"},
+                          "robot0_eye_in_hand": {"scene_camera": "right", "depth": "mono"}},
+              "control": {"control_frequency_hz": 20}, "primary_arm": "right"}
+    scene = _worker_scene(config, tmp_path, _robot_dir(tmp_path / "robot"), kept=kept)
+    try:
+        # `ready` stated the contract and the first observation; nothing else was asked
+        assert scene.source.requests == 0 and scene.episode_id == "mock-5"
+        assert scene.native_output == "/owner/run/native"                   # from the launcher's receipt: not on the lines
+        assert scene.control_frequency == 20 and scene.max_abs == (0.18, 0.25) and scene.max_steps == 600
+        assert scene.limits == {name: tuple(contract.DEFAULT_JOINT_LIMITS[name]) for name in contract.JOINT_ORDER}
+        assert scene.episode["scored_by"] == "unknown" and not scene.episode["benchmark_ends_it"]   # no launch was named
+        assert scene.state["control_index"] == 0 and scene.state["time_s"] == 0.0 and not scene.state["finished"]
+        assert set(scene.state["joints"]) == set(contract.NATIVE_JOINTS)
+        right = scene.state["arms"]["right"]
+        assert right["opening"] == 1.0 and right["wrist_force_base"] is None and not right["dq"].any()
+        assert np.allclose(scene.state["base"]["position_world_m"], [0.5, 0.5, 0.0])
+        assert np.allclose(scene.world_to_base @ np.asarray(scene.state["robot_base_in_world"]), np.eye(4))
+
+        # a hold of three intervals is one chunk of three rows
+        state = scene.step({}, ticks=3)
+        assert state["control_index"] == 3 and state["time_s"] == pytest.approx(0.15) and scene.source.requests == 1
+        assert scene.read() is state                                   # the last control boundary, at no request
+
+        # an arm and its jaw: one chunk per interval; the joints converge to the targets, the velocity is their finite difference
+        q0 = np.asarray(scene.state["arms"]["right"]["q"])
+        state = scene.step({"right": {"q": q0 + 0.3, "open": 0.2}})
+        assert state["arms"]["right"]["dq"] == pytest.approx([0.08 / 0.05] * 7) and state["arms"]["right"]["opening"] < 1.0
+        for _ in range(9):
+            state = scene.step({"right": {"q": q0 + 0.3, "open": 0.2}})
+        assert state["arms"]["right"]["q"] == pytest.approx(q0 + 0.3, abs=1e-9) and np.allclose(state["arms"]["right"]["dq"], 0.0, atol=1e-9)
+        assert state["arms"]["right"]["opening"] == pytest.approx(0.2, abs=1e-9)    # 0 closed .. 1 open, in joint radians
+        assert scene.state["arms"]["left"]["q"] == pytest.approx([0.0, 0.5, 0.0, 1.2, 0.0, 0.0, 0.0])   # the other arm holds
+        assert scene.source.requests == 11                                 # the hold's one chunk, then one per interval
+
+        # the frames are the observation's images, with the operator's intrinsics and the camera pose from the measured joints
+        frames = scene.frames(["head", "right"])
+        assert frames["head"]["depth"] is None and frames["head"]["rgb"].shape == (480, 640, 3)
+        assert np.array_equal(frames["head"]["rgb"], w.png_rgb(scene._observation["images"]["head"]))
+        assert np.array_equal(frames["right"]["rgb"], w.png_rgb(scene._observation["images"]["right"]))
+        links = w.LinkKinematics(scene.robot.xml)
+        assert np.array_equal(frames["head"]["intrinsics"], scene.calibration["head"]["intrinsics"])
+        assert np.allclose(frames["head"]["optical_in_robot_base"], links.pose(scene.state["joints"], "head_link2"))
+        assert np.allclose(frames["right"]["optical_in_robot_base"], links.pose(scene.state["joints"], "gripper_r_base_link"))
+        fitted, depth, intrinsics = fit_frame(frames["head"]["rgb"], None, frames["head"]["intrinsics"])
+        assert fitted.shape == (512, 512, 3) and depth is None
+        assert intrinsics[0, 0] == pytest.approx(512 / 480 * frames["head"]["intrinsics"][0, 0])   # the central 480 x 480
+
+        # the head turns: the head camera turns with it, about the link's axis, where the model puts it
+        before = frames["head"]["optical_in_robot_base"]
+        scene.step({}, ticks=4, trunk={"idx11_head_joint1": 0.5})
+        after = scene.frames(["head"])["head"]["optical_in_robot_base"]
+        turned = after[:3, :3] @ before[:3, :3].T
+        assert np.allclose(turned, [[math.cos(0.32), -math.sin(0.32), 0], [math.sin(0.32), math.cos(0.32), 0], [0, 0, 1]], atol=1e-9)
+        assert np.allclose(after[:3, 3], before[:3, 3]) and scene.state["joints"]["idx11_head_joint1"] == pytest.approx(0.32)
+
+        # the base: forty rows, one request, arms and trunk held
+        rows, _ = base_profile(0.1, 0.0, 40, before=(0.0, 0.0))
+        asked = scene.source.requests
+        assert scene.navigate(rows) == 40 and scene.source.requests == asked + 1
+        assert scene.state["base"]["position_world_m"][0] > 0.6 and scene.state["arms"]["right"]["q"] == pytest.approx(q0 + 0.3, abs=1e-9)
+        assert scene.navigate([]) == 0
+
+        # refused before anything is sent, each with its reason on one line: nothing executed, nothing charged
+        asked = scene.source.requests
+        for refused, reason in ((lambda: scene.step({"right": {"q": q0, "open": 2.0}}), "jaw opening"),
+                                (lambda: scene.step({"right": {"q": [9.0] * 7}}), "outside native limits"),
+                                (lambda: scene.step({}, base=(0.1, 0.1)), "straight or turns in place"),
+                                (lambda: scene.step({}, base=(0.5, 0.0)), "navigation limits"),
+                                (lambda: scene.navigate([(0.1, 0.0)]), "Base acceleration"),     # the base was at rest
+                                (lambda: scene.set_target("left", [9.0] * 7, 1.0), "outside native limits"),
+                                (lambda: scene.step({}, trunk={"idx21_arm_l_joint1": 0.1}), "not a trunk joint")):
+            with pytest.raises(RuntimeError, match=reason) as error:
+                refused()
+            assert error.value.args[0].startswith("robotagentbench worker ") and "\n" not in error.value.args[0]
+        assert scene.source.requests == asked and scene.state["control_index"] == 57
+
+        # the benchmark's private result is nowhere before the close
+        assert scene.result()["status"] == "unread" and scene.result()["success"] is None
+        assert scene.objects() == {} and scene.hand_geometry() is None and not kept.exists()
+    finally:
+        scene.close()
+    assert set(json.loads(kept.read_text())) == {"at_close"} and scene.channel.process.poll() == 0
+
+
+def test_when_the_benchmark_ends_the_episode_the_worker_scene_stops_and_says_so(tmp_path: Path) -> None:
+    """The mock ends its episode where the base hits furniture: the chunk stops under the benchmark's own rule (fewer
+    rows executed than sent), the replies say the episode finished, and no action is taken afterwards."""
+    from captain_harness.adapters.robotagentbench.contract import base_profile
+
+    config = json.loads(_worker_config(tmp_path, None).read_text())
+    scene = _worker_scene(config, tmp_path, _robot_dir(tmp_path / "robot"))
+    try:
+        rows, _ = base_profile(0.15, 0.0, 600, before=(0.0, 0.0))       # from x = 0.5 straight at the kitchen counter
+        executed = scene.navigate(rows)
+        assert 0 < executed < len(rows) and scene.source.finished and scene.state["finished"]
+        assert scene.state["control_index"] == executed and scene.result()["episode_finished"] is True
+        with pytest.raises(RuntimeError, match="no longer accepts actions"):
+            scene.step({}, ticks=1)
+    finally:
+        scene.close()
+    assert scene.source.final_result["status"] == "finished"
+
+
+def test_the_worker_scene_closes_the_lines_where_the_attempt_ends_and_reads_the_result_then(tmp_path: Path) -> None:
+    """The benchmark's result is in the reply to close. The scene closes the lines at the first `record_result`, the
+    builder's `at_finalize`, which runs before the final flag is read: so the flag the harness records is the
+    benchmark's own. Afterwards nothing moves, but what was measured stays readable."""
+    config = json.loads(_worker_config(tmp_path, None).read_text())
+    scene = _worker_scene(config, tmp_path, _robot_dir(tmp_path / "robot"), kept=tmp_path / "kept.json")
+    assert scene.result()["status"] == "unread"
+    scene.step({}, ticks=5)
+    assert scene.record_result("at_finish")["status"] == "running" and scene.source.channel is None
+    assert set(json.loads((tmp_path / "kept.json").read_text())) == {"at_finish"}
+    for refused in (lambda: scene.step({}, ticks=1), lambda: scene.navigate([(0.0, 0.0)])):
+        with pytest.raises(RuntimeError, match="the episode is closed"):
+            refused()
+    assert scene.state["control_index"] == 5 and scene.frames(["head"])["head"]["rgb"].shape == (480, 640, 3)
+    assert scene.record_result("at_close")["status"] == "running"            # what was read then; nothing is asked again
+    scene.close()
+    assert set(json.loads((tmp_path / "kept.json").read_text())) == {"at_finish", "at_close"}
+    assert scene.channel.process.poll() == 0
+
+
+def test_a_room_the_benchmark_ends_and_a_task_are_told_apart_by_the_launch(tmp_path: Path) -> None:
+    """No episode kind is on the lines. It is read from the launch the worker was started with, by its schema, as the
+    benchmark's own owner routes it; the benchmark's restore names the launch in its receipt."""
+    from captain_harness.adapters.robotagentbench import worker_scene as w
+
+    work = tmp_path / "generated_rooms" / "compact_dinner_01_abc"
+    work.mkdir(parents=True)
+    launch = work / "launch.json"
+    selection = tmp_path / "restored" / "dinner_e01" / "selection.json"
+    selection.parent.mkdir(parents=True)
+    selection.write_text(json.dumps({"schema": w.SELECTION_SCHEMA, "launch": str(launch), "task_id": "dinner", "episode": 1}))
+    unknown = w.episode_of_launch(None)
+    assert unknown == {"benchmark_ends_it": False, "scored_by": "unknown", "ended_by": "unknown", "result_fields": [],
+                       "launch": None, "basis": "no launch was named"}
+    assert w.episode_of_launch(str(tmp_path / "nowhere.json")) == unknown    # the worker reads the same file and says so itself
+    assert w.episode_of_launch(str(selection))["launch"] is None            # a receipt whose launch is not there to read
+    for schema, task, kind, ends in ((w.ROOM_LAUNCH, "openend", "points", True),
+                                     (w.ROOM_LAUNCH, "task_discovery", "points and a success flag", True),
+                                     (w.TASK_LAUNCH, "pick_cup", "success", False), ("something.else.v1", "x", "unknown", False)):
+        launch.write_text(json.dumps({"schema": schema, "task_name": task}))
+        episode = w.episode_of_launch(str(selection))
+        assert (episode["scored_by"], episode["benchmark_ends_it"], episode["task_name"], episode["launch"],
+                episode["launch_schema"]) == (kind, ends, task, str(launch), schema)
+        assert episode["ended_by"] == ("the benchmark (its own rules end a room)" if ends else
+                                       "the agent or the benchmark" if kind != "unknown" else "unknown")
+    (selection.parent / "launch.json").write_text(json.dumps({"schema": w.TASK_LAUNCH, "task_name": "pick_cup"}))
+    selection.write_text(json.dumps({"schema": w.SELECTION_SCHEMA, "launch": "launch.json"}))   # relative to the receipt
+    assert w.episode_of_launch(str(selection))["launch"] == str(selection.parent / "launch.json")
+
+
+def test_the_camera_calibration_file_refuses_what_it_does_not_state(tmp_path: Path) -> None:
+    """A wrong calibration is a wrong 3-D point for every pixel: nothing in it is guessed."""
+    from captain_harness.adapters.robotagentbench import worker_scene as w
+
+    robot = _synthetic_model(_robot_dir(tmp_path / "robot"))
+    links = w.LinkKinematics(robot.xml)
+    file = _camera_calibration(tmp_path / "camera_calibration.json", "head", "right")
+    good = json.loads(file.read_text())
+    assert set(w.load_camera_calibration(str(file), ["head"], links)) == {"head"}
+    with pytest.raises(ValueError, match="carries no camera calibration"):
+        w.load_camera_calibration(None, ["head"], links)
+    with pytest.raises(ValueError, match="not readable"):
+        w.load_camera_calibration(str(tmp_path / "missing.json"), ["head"], links)
+    (tmp_path / "empty.json").write_text(json.dumps({"schema": w.CALIBRATION_SCHEMA}))
+    with pytest.raises(ValueError, match="no \"cameras\""):
+        w.load_camera_calibration(str(tmp_path / "empty.json"), ["head"], links)
+    head = good["cameras"]["head"]
+    for broken, reason in (({"cameras": {"right": {}}}, "camera 'head' states no resolution"),
+                           ({"cameras": {"head": {**head, "intrinsics": [[1, 0], [0, 1]]}}}, "3x3 pinhole"),
+                           ({"cameras": {"head": {**head, "link": "no_such_link"}}}, "no link 'no_such_link'"),
+                           ({"cameras": {"head": {**head, "optical_in_link": np.eye(4).tolist()[:3]}}}, "rigid transform"),
+                           ({"cameras": {"head": {**head, "optical_in_link": np.diag([2.0, 1.0, 1.0, 1.0]).tolist()}}}, "rigid transform"),
+                           ({"cameras": {"head": {**head, "resolution": [640.5, 480]}}}, "resolution")):
+        file.write_text(json.dumps(broken))
+        with pytest.raises(ValueError, match=reason):
+            w.load_camera_calibration(str(file), ["head"], links)
+    with pytest.raises(ValueError, match="no link 'arm_l_link9'"):
+        links.pose({}, "arm_l_link9")
+
+    # what the smoke script writes is what the scene reads: the optical frame in the link, from a frame the scene stated
+    measured = {"idx11_head_joint1": 0.4, "idx01_body_joint1": 0.3}
+    stated = links.pose(measured, "head_link2") @ np.diag([1.0, -1.0, -1.0, 1.0])
+    record = w.calibration_record(robot, measured, {"head": {
+        "rgb": np.zeros((480, 640, 3), np.uint8), "intrinsics": head["intrinsics"], "optical_in_robot_base": stated}})
+    assert record["cameras"]["head"]["link"] == "head_link2" and record["cameras"]["head"]["resolution"] == [640, 480]
+    (tmp_path / "written.json").write_text(json.dumps(record))
+    loaded = w.load_camera_calibration(str(tmp_path / "written.json"), ["head"], links)["head"]
+    assert np.allclose(links.pose(measured, "head_link2") @ loaded["optical_in_link"], stated)
+    turned = links.pose({**measured, "idx11_head_joint1": 0.0}, "head_link2") @ loaded["optical_in_link"]
+    assert not np.allclose(turned, stated)                 # the same camera in the link, elsewhere in robot_base
+
+
+def _lines_of(config: Path) -> str:
+    from captain_harness.adapters.robotagentbench import scene
+
+    return scene.lines_of(json.loads(config.read_text())["scene"])
+
+
+def test_the_lines_are_stated_once_and_the_command_has_to_agree(tmp_path: Path) -> None:
+    """`scene.lines` picks the scene class; a command that would start the other process is refused before it starts."""
+    from captain_harness.adapters.robotagentbench.capx_episode import build_robotagentbench_capx_episode
+    from captain_harness.server import env_server
+
+    assert _lines_of(_capx_config(tmp_path / "harness")) == "harness"          # unless stated: the harness's scene server
+    assert _lines_of(_worker_config(tmp_path / "worker", _fake_checkout(tmp_path / "checkout"))) == "benchmark"
+    said = _worker_config(tmp_path / "said", _fake_checkout(tmp_path / "said" / "checkout"), said="harness")
+    with pytest.raises(ValueError, match="names --lines 'harness'"):
+        _lines_of(said)
+    said = _with(said, scene={"lines": "socket"})
+    with pytest.raises(ValueError, match="not one of 'harness', 'benchmark'"):
+        _lines_of(said)
+    for lines in ("harness", "benchmark"):      # the mock worker takes no --lines: it is what the config starts, either way
+        path = _worker_config(tmp_path / lines, _fake_checkout(tmp_path / lines / "checkout"), lines=lines, said=lines)
+        assert _lines_of(path) == lines
+    config = _worker_config(tmp_path / "connect", _fake_checkout(tmp_path / "connect" / "checkout"))
+    config = _with(config, scene={"connect": {"host": "127.0.0.1", "port": 1}, "lines": "benchmark", "launch_argv": []})
+    with pytest.raises(ValueError, match="scene.connect is for a scene server"):
+        build_robotagentbench_capx_episode(env_server.build_parser().parse_args([
+            "--suite", "robotagentbench_capx", "--task-id", "0", "--seed", "1", "--output-dir", str(tmp_path / "episode"),
+            "--rab-config", str(config)]), tmp_path / "episode", lambda line: None, services=object(), depth_estimator=PlaneDepth)
+
+
+def test_the_benchmarks_lines_refuse_what_they_cannot_honour(tmp_path: Path) -> None:
+    """Checked before anything starts: a depth nobody serves, a force sensor that is not there, a robot model that is
+    not given, a calibration that does not state the cameras or does not fit their images."""
+    from captain_harness.adapters.robotagentbench.capx_episode import build_robotagentbench_capx_episode
+    from captain_harness.server import env_server
+
+    checkout = _fake_checkout(tmp_path / "checkout")
+    started: list[str] = []
+
+    def build(config: Path, out: str):
+        return build_robotagentbench_capx_episode(env_server.build_parser().parse_args([
+            "--suite", "robotagentbench_capx", "--task-id", "0", "--seed", "1", "--output-dir", str(tmp_path / out),
+            "--rab-config", str(config)]), tmp_path / out, started.append, services=object(), depth_estimator=PlaneDepth)
+
+    with pytest.raises(ValueError, match="carries no depth"):
+        build(_worker_config(tmp_path / "served", checkout, depth=True), "served")
+    with pytest.raises(ValueError, match="depth is true, false or"):
+        build(_worker_config(tmp_path / "stated", checkout, depth="rendered"), "stated")
+    with pytest.raises(ValueError, match="names a calibration of a sensor that is not there"):
+        build(_with(_worker_config(tmp_path / "file", checkout), control={"force_calibration_file": "/nowhere/force.json"}), "file")
+    with pytest.raises(ValueError, match="needs the benchmark's public robot model"):
+        build(_worker_config(tmp_path / "rootless", None), "rootless")
+    with pytest.raises(ValueError, match="carries no camera calibration"):
+        config = json.loads(_worker_config(tmp_path / "uncalibrated", checkout).read_text())
+        config["scene"].pop("camera_calibration_file")
+        build(_written(tmp_path / "uncalibrated", config), "uncalibrated")
+    with pytest.raises(ValueError, match="camera 'head' states no resolution"):
+        build(_worker_config(tmp_path / "partial", checkout, calibration=_camera_calibration(
+            tmp_path / "partial" / "c.json", "left", "right")), "partial")
+    with pytest.raises(ValueError, match="mono_depth.align \"plane\" needs support_plane_z_m"):
+        build(_with(_worker_config(tmp_path / "plane", checkout), mono_depth={"align": "plane"}), "plane")
+    with pytest.raises(ValueError, match="unknown mono_depth settings"):
+        build(_with(_worker_config(tmp_path / "unknown", checkout), mono_depth={"scale": 2}), "unknown")
+    assert started == [] and not list(tmp_path.glob("*/robotagentbench/scene_server.log"))    # no worker was started
+
+    # a calibration for other images than the worker's is refused once it has said what it serves, and the worker is ended
+    robot = tmp_path / "robot"
+    _robot_dir(robot)
+    config = json.loads(_worker_config(tmp_path / "size", checkout).read_text())
+    config["scene"]["camera_calibration_file"] = str(_camera_calibration(tmp_path / "size" / "c.json", "head", "right", size=(1280, 800)))
+    with pytest.raises(RuntimeError, match="640x480, but its calibration states 1280x800"):
+        _worker_scene(config, tmp_path / "size", robot, kept=tmp_path / "size" / "kept.json")
+    # a worker that ends at once: its exit and the end of its log are the error
+    config["scene"]["launch_argv"] = [sys.executable, "-c", "import sys; sys.stderr.write('the benchmark refused the launch\\n'); sys.exit(3)"]
+    with pytest.raises(RuntimeError, match="(?s)no usable ready state.*the benchmark refused the launch"):
+        _worker_scene(config, tmp_path / "size", robot, kept=tmp_path / "size" / "kept.json")
+    with pytest.raises(ValueError, match="needs the benchmark's public robot model"):
+        _worker_scene(json.loads(_worker_config(tmp_path / "model", None).read_text()), tmp_path / "model", None)
+
+
+TASK_WORKER = '''
+import sys
+from captain_harness.adapters.robotagentbench.bridge import LocalBridge, serve
+from captain_harness.adapters.robotagentbench.mock_source import MockScene, MockSession
+
+
+class Task(MockSession):
+    """A short task as the benchmark admits one: running until its fortieth control interval, then finished, with a
+    success flag that only its result carries."""
+
+    def result(self):
+        done = self.control_index >= 40
+        return {"status": "finished" if done else "running", "success": done, "scores": {"total": 1 if done else 0}}
+
+
+scene = MockScene(seed=7)
+serve(LocalBridge(Task(scene), scene))
+'''
+
+
+def test_the_flag_the_harness_records_is_the_benchmarks_own(tmp_path: Path) -> None:
+    """A task settles a success flag, and on these lines it is in the reply to close and nowhere else: the adapter's
+    finalize closes them first, so the final flag the scorer reads is the benchmark's, not an unread one."""
+    from captain_harness.adapters.robotagentbench.capx_episode import BENCHMARK_LINES_NOTE, MONO_DEPTH_NOTE
+
+    worker = tmp_path / "task_worker.py"
+    worker.write_text(TASK_WORKER.strip() + "\n", encoding="utf-8")
+    checkout = _fake_checkout(tmp_path / "checkout")
+
+    def build(name: str, hold_s: float):
+        built = _capx_world(tmp_path / name, _worker_config(tmp_path / name, checkout, worker=[sys.executable, str(worker)]),
+                            depth_estimator=PlaneDepth)
+        try:
+            held = built.adapter.execute("hold", {"duration_s": hold_s})
+            completion = built.adapter.finalize()
+            assert built.env._driver.sim.source.channel is None                 # the lines were closed by the finalize
+            assert BENCHMARK_LINES_NOTE.format(depth=MONO_DEPTH_NOTE) in built.task
+        finally:
+            built.env.close()                                   # writes the result once more, as at_close
+        return held, completion, json.loads(
+            (tmp_path / name / "episode" / "robotagentbench" / "benchmark_result.json").read_text())
+
+    held, completion, kept = build("early", 0.5)          # ten intervals: the benchmark was still running when it closed
+    assert held.success and completion.final_success is False
+    assert kept["at_finish"]["result"] == {"status": "running", "success": False, "scores": {"total": 0}}
+    assert kept["at_close"]["result"]["success"] is False and kept["at_close"]["episode_id"] == "mock-7"
+    held, completion, kept = build("done", 2.5)           # the benchmark ended the task inside the hold, at interval 40
+    assert completion.final_success is True and kept["at_finish"]["result"] == {
+        "status": "finished", "success": True, "scores": {"total": 1}}
+
+
+def test_the_full_stack_over_the_benchmark_workers_lines(tmp_path: Path) -> None:
+    """The 22 capabilities and navigate over the mock worker, as the benchmark's own Codex agent is connected: its
+    lines carry the official policy observation and nothing else. Depth is the monocular double's estimate of the
+    official RGB, there is no wrist force (release stops with force_unavailable), and what each capability has to
+    hold is what it held over the scene server, minus what the lines do not carry."""
+    from captain_harness.adapters.robotagentbench import worker_scene as w
+    from captain_harness.adapters.robotagentbench.sim_driver import fit_frame
+
+    PlaneDepth.calls = []
+    checkout = _fake_checkout(tmp_path / "checkout")
+    kept = tmp_path / "episode" / "robotagentbench" / "benchmark_result.json"
+    built = _capx_world(tmp_path, _worker_config(tmp_path, checkout), depth_estimator=PlaneDepth)
+    call = _Calls(built.adapter)
+    sim = built.env._driver.sim
+    try:
+        assert set(CA_PX_22) | {"navigate"} <= {spec.name for spec in built.adapter.capabilities().capabilities}
+        assert sim.source.requests == 0 and "control_steps_at_first_call=0" in built.logs[0]   # nothing moves before the first call
+        assert "lines=benchmark" in built.logs[0] and "wrist_force=none (not on the benchmark's own lines)" in built.logs[0]
+
+        # what the cameras see is the benchmark's own image; the depth is estimated from it, the pose follows the joints
+        observation = call("observe", {})
+        assert observation.success and {camera["camera_name"] for camera in observation.value["cameras"]} == {
+            "agentview", "robot0_eye_in_hand"}
+        handle = observation.value["observation_handle"]
+        frame = built.env.frame("agentview")
+        official = w.png_rgb(sim._observation["images"]["head"])
+        assert np.array_equal(frame.rgb, fit_frame(official, None, sim.calibration["head"]["intrinsics"])[0])
+        assert frame.depth_m.shape == (512, 512) and float(frame.depth_m.mean()) == pytest.approx(1.0)   # the double's plane
+        assert set(PlaneDepth.calls) == {"agentview", "robot0_eye_in_hand"}
+        assert np.allclose(frame.optical_in_robot_base, sim.camera_info["head"]["optical_in_robot_base"])
+        state = call("get_robot_state", {})
+        assert state.success and np.allclose(state.value["joint_positions_rad"], sim.state["arms"]["right"]["q"])
+        gripper = call("gripper_state", {})
+        assert gripper.success and gripper.value["measured_open_fraction"] == pytest.approx(1.0)
+        assert sim.state["arms"]["right"]["wrist_force_base"] is None and sim.state["arms"]["left"]["wrist_force_base"] is None
+        geometry = call("robot_geometry", {})
+        assert geometry.success and geometry.value["closing_axis_eef"] == pytest.approx([1.0, 0.0, 0.0])
+        p, q = list(state.value["end_effector_position_m"]), list(state.value["end_effector_quaternion_wxyz"])
+        moved = call("transform_pose", {"position": p, "quaternion": q, "translation": [0.0, 0.0, 0.05]})
+        assert moved.success and moved.value["position"] == pytest.approx(np.asarray(p) + [0.0, 0.0, 0.05])
+
+        # perception: on the official RGB, with the estimated depth
+        found = call("segment", {"prompt": "vase", "observation_handle": handle, "camera_name": "agentview"})
+        assert found.success, found.message
+        vase = found.value["detections"][0]
+        optical = np.asarray(built.env.frame("agentview").optical_in_robot_base, float)
+        in_optical = np.linalg.inv(optical) @ np.r_[vase["centroid_m"], 1.0]
+        assert in_optical[2] == pytest.approx(1.0, abs=1e-6)                 # on the plane the double estimated
+        assert abs(in_optical[0]) < abs(in_optical[2]) * math.tan(math.radians(HFOV_DEG) / 2)   # inside the head camera's view
+        assert call("select_detection", {"detection_id": vase["detection_id"]}).success
+        assert call("point", {"prompt": "vase", "observation_handle": handle, "camera_name": "agentview"}).success
+        assert call("mark_point", {"observation_handle": handle, "camera_name": "agentview", "x_norm": 0.5, "y_norm": 0.5,
+                                   "label": "vase"}).success
+        pixels = call("measure_image_points", {"camera": "agentview", "pixels": [[0.5, 0.5]]})
+        assert pixels.success and len(pixels.value["points"]) == 1
+        point = pixels.value["points"][0]
+        assert point["depth_m"] == pytest.approx(1.0)
+        ray = np.linalg.solve(np.asarray(built.env.frame("agentview").intrinsics, float), [*point["pixel_xy"], 1.0]) * 1.0
+        assert np.linalg.norm(np.asarray(point["robot_base_point_m"]) - (optical[:3, 3] + optical[:3, :3] @ ray)) < 1e-6
+        assert call("check_motion", {"position": p, "quaternion": q, "target_detection_id": vase["detection_id"]}).success
+        assert call("inspect_contact_geometry", {"target_detection_id": vase["detection_id"], "position": p,
+                                                 "quaternion": q}).success
+        shape = call("measure_object_geometry", {"target_detection_id": vase["detection_id"]})
+        assert shape.success, shape.message
+        assert call("preview_motion", {"action": "move_to", "arguments": {"gripper": "close"}}).success
+
+        # motion: a jaw closes while the arm holds; no wrist force, so the guarded release stops; the jaw opens by command
+        before = np.asarray(state.value["joint_positions_rad"])
+        closed = call("move_to", {"gripper": "close"})
+        assert closed.success, closed.message
+        held = call("get_robot_state", {}).value
+        assert held["gripper_open_fraction"] < 0.05 and np.allclose(held["joint_positions_rad"], before, atol=2e-3)
+        # no wrist force: the state reports 0 N (nothing was measured), so release opens the jaw by its bounded amount and
+        # ends with the unload unconfirmed; the jaw opens by command instead
+        released = call("release", {})
+        assert not released.success and released.message == "release_opening_limit" and released.executed
+        assert released.value["unloaded"] is False and released.value["opening_increase"] == pytest.approx(0.25, abs=0.01)
+        assert gripper.value["wrist_force_norm_n"] == 0.0
+        assert call("move_to", {"gripper": "open"}).success
+        assert call("get_robot_state", {}).value["gripper_open_fraction"] > 0.95
+        start = call("get_robot_state", {}).value
+        p, q = list(start["end_effector_position_m"]), list(start["end_effector_quaternion_wxyz"])
+        goal = [p[0] + 0.03, p[1], p[2]]
+        swept = call("move_to", {"position": goal, "quaternion": q})
+        assert swept.success, swept.message
+        assert call("get_robot_state", {}).value["end_effector_position_m"] == pytest.approx(goal, abs=5e-3)
+        assert call("recover", {}).success
+        assert call("get_robot_state", {}).value["end_effector_position_m"] == pytest.approx(p, abs=5e-3)
+        assert call("hold", {"duration_s": 0.1}).success
+        linear = built.adapter._tools.move_linear([1.0, 0.0, 0.0], 0.02)
+        assert linear.success, linear.message
+        page = call("read_motion_trajectory", {"trajectory_handle": linear.value["trajectory_handle"], "offset": 0, "limit": 5})
+        assert page.success and 0 < len(page.value["samples"]) <= 5
+
+        # the base: one chunk for the whole profile, then the world is new
+        driven = call("navigate", {"forward_m_s": 0.1, "yaw_rate_rad_s": 0.0, "steps": 60})
+        assert driven.success, driven.message
+        assert driven.value["executed_steps"] == 60 and driven.value["base_after"]["x"] > driven.value["base_before"]["x"]
+        assert 0.15 < driven.value["moved_m"] < 0.3
+        assert np.allclose(np.asarray(sim.state["robot_base_in_world"])[:2, 3], [driven.value["base_after"]["x"], driven.value["base_after"]["y"]], atol=1e-4)
+        assert sim.source.requests < sim.state["control_index"]       # every control interval was a row; the base's were one chunk
+        handle = call("observe", {}).value["observation_handle"]
+        ids = {}
+        for prompt in ("vase", "coffee machine"):
+            found = call("segment", {"prompt": prompt, "observation_handle": handle, "camera_name": "agentview"})
+            assert found.success, found.message
+            ids[prompt] = found.value["detections"][0]["detection_id"]
+            assert call("select_detection", {"detection_id": ids[prompt]}).success
+        support = call("measure_object_geometry", {"target_detection_id": ids["coffee machine"]}).value["object"]
+        released_on = call("inspect_release_geometry", {
+            "target_detection_id": ids["vase"], "destination_detection_id": ids["coffee machine"], "position": p,
+            "quaternion": q, "surface_height_m": support["top_z_m"]})
+        assert released_on.success, released_on.message
+        turned = call("navigate", {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.2, "steps": 60})
+        assert turned.success and turned.value["cruise_yaw_rate_rad_s"] == pytest.approx(0.2) and turned.value["turned_rad"] > 0.3
+        short = call("navigate", {"forward_m_s": 0.18, "yaw_rate_rad_s": 0.0, "steps": 21})
+        assert short.success and 0 < short.value["cruise_m_s"] < 0.18        # a short call reaches less: the receipt says so
+        for refused in ({"forward_m_s": 0.1, "yaw_rate_rad_s": 0.1, "steps": 20},        # both modes at once
+                        {"forward_m_s": 0.5, "yaw_rate_rad_s": 0.0, "steps": 20}):       # above the benchmark's limit
+            result = call("navigate", refused)
+            assert not result.success and not result.executed, result.message
+        assert (tmp_path / "episode" / "robotagentbench" / "calibration_profile.json").is_file()
+
+        # the attempt ends: the lines close first, then the final flag is read from what the benchmark settled
+        assert not kept.exists() and sim.result()["status"] == "unread"
+        assert built.adapter.finalize().final_success is False        # the mock settles no flag
+        assert kept.exists() and sim.source.channel is None and json.loads(
+            (tmp_path / "episode" / "robotagentbench" / "episode.json").read_text())["lines"] == "benchmark"
+    finally:
+        built.env.close()
+
+
+@pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its real bridge")
+def test_the_worker_scene_over_the_benchmarks_real_session_host(tmp_path: Path) -> None:
+    """With ROBOTAGENTBENCH_ROOT: the benchmark's own bridge (``runtime.coding_action_host.SessionHost``) and its own
+    pipe loop, in a subprocess over the mock's session and driver, with the benchmark's real public robot model. That
+    is what a GPU machine's worker speaks with. Nothing here needs Isaac Sim, a GPU, assets or credentials; the
+    checkout is third-party code, so the test runs only when the variable points at one."""
+    from captain_harness.adapters.robotagentbench import worker_scene as w
+    from captain_harness.adapters.robotagentbench.contract import base_profile
+
+    robot_dir = tmp_path / "robot"
+    export_robot_model(RAB_ROOT, robot_dir)
+    src = Path(__file__).resolve().parents[1] / "src"
+    code = ("import sys; sys.dont_write_bytecode = True; sys.path[:0] = [sys.argv[1] + '/src', sys.argv[2]]\n"
+            "from robotagentbench.runtime import coding_action_host\n"
+            "from captain_harness.adapters.robotagentbench.mock_source import MockScene, MockSession\n"
+            "scene = MockScene(seed=2)\n"
+            "coding_action_host.serve(coding_action_host.SessionHost(MockSession(scene), scene))\n")
+    # -B: nothing is written into the checkout; -E: no PYTHON* variable of this process reaches it
+    config = json.loads(_worker_config(tmp_path, None, worker=[sys.executable, "-B", "-E", "-c", code, str(RAB_ROOT), str(src)]).read_text())
+    kept = tmp_path / "episode" / "benchmark_result.json"
+    scene = _worker_scene(config, tmp_path, robot_dir, kept=kept)
+    try:
+        assert scene.source.requests == 0 and scene.episode_id == "mock-2"
+        assert scene.control_frequency == 20 and scene.limits["idx81_gripper_r_outer_joint1"] == (0.0, contract.GRIPPER_OPEN_RAD)
+        assert set(scene.state["joints"]) == set(contract.NATIVE_JOINTS)
+        links = w.LinkKinematics(scene.robot.xml)       # the benchmark's own model: its real head and wrist links
+        scene.step({"right": {"open": 0.5}}, ticks=12)
+        assert scene.state["control_index"] == 12 and scene.state["arms"]["right"]["opening"] == pytest.approx(0.5, abs=1e-9)
+        scene.step({}, ticks=6, trunk={"idx11_head_joint1": 0.3})
+        frames = scene.frames(["head", "right"])
+        assert np.allclose(frames["head"]["optical_in_robot_base"], links.pose(scene.state["joints"], "head_link2"))
+        assert np.allclose(frames["right"]["optical_in_robot_base"], links.pose(scene.state["joints"], "gripper_r_base_link"))
+        rows, _ = base_profile(0.1, 0.0, 40, before=(0.0, 0.0))
+        assert scene.navigate(rows) == 40 and scene.source.requests == 3     # three chunks: twelve rows, six, forty
+
+        # a stale request is refused by the benchmark's own host as a whole, in its own words, and moves nothing
+        step = scene.source.step
+        scene.source.step = step + 7
+        with pytest.raises(RuntimeError, match="robotagentbench worker step: the bridge rejected the chunk"):
+            scene.step({}, ticks=1)
+        assert scene.source.step == step and scene.state["control_index"] == step
+        assert scene.step({}, ticks=1)["control_index"] == step + 1
+        assert scene.record_result("at_finish")["status"] == "running"       # the mock's own result, through its real host
+    finally:
+        scene.close()
+    assert set(json.loads(kept.read_text())) == {"at_finish", "at_close"} and scene.channel.process.poll() == 0
+
+
+def test_the_smoke_script_writes_the_worker_connections_camera_calibration(tmp_path: Path) -> None:
+    """`--camera-file` joins the two connections: what the scene server reads off the stage becomes the file the
+    benchmark's own lines need (scene.camera_calibration_file). Over the double, whose head camera is a fixed mount
+    and not on the model's link, the reading changes with the head pose and the report says so: on a GPU machine that
+    number is what tells whether the worker connection may follow the joints with the public robot model."""
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "rab_scene_smoke.py"
+    spec = importlib.util.spec_from_file_location("rab_scene_smoke", script)
+    smoke = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(smoke)
+    out = tmp_path / "smoke"
+    camera_file = out / "camera_calibration.json"
+    assert smoke.main(["--config", str(_capx_config(tmp_path)), "--out", str(out), "--seed", "3", "--camera-file",
+                       str(camera_file)]) == 0
+    report = json.loads((out / "report.json").read_text())
+    written = json.loads(camera_file.read_text())
+    assert written["schema"] == "captain-rab-camera-calibration/v1" and set(written["cameras"]) == {"head", "right"}
+    head = written["cameras"]["head"]
+    assert head["resolution"] == [96, 72] and head["link"] == "head_link2"      # the double's camera size, the real mount
+    assert np.allclose(head["intrinsics"], report["frames"]["agentview"]["intrinsics"])
+    check = report["camera_in_link"]
+    assert check["scene_camera"] == "head" and check["link"] == "head_link2"
+    assert check["head_joint_rad"][1] != pytest.approx(check["head_joint_rad"][0])   # the head did turn
+    assert isinstance(check["max_abs_diff"], float) and check["max_abs_diff"] > 0.0   # the double's mount is not the model's link
+    assert report["hold"]["control_steps"] == 29                                    # the camera check's 24, then the hold's 5
+    assert report["base"]["moved_m"] == pytest.approx(0.075, abs=0.01)               # and the rest of the run
+
+    from captain_harness.adapters.robotagentbench import worker_scene as w
+    from captain_harness.adapters.robotagentbench.mock_scene_server import synthetic_robot_model
+
+    loaded = w.load_camera_calibration(str(camera_file), ["head", "right"], w.LinkKinematics(synthetic_robot_model().xml))
+    assert loaded["head"]["resolution"] == (96, 72) and loaded["right"]["link"] == "gripper_r_base_link"

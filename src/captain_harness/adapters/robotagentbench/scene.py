@@ -17,6 +17,10 @@ launcher passes itself).
 The server is launched by the operator's command from the backend config, or it is already running and the config says
 where (`scene.connect`).
 
+The same launch rule carries the second way to connect the stack (`scene.lines: "benchmark"`, worker_scene.py): there
+the command starts the benchmark's own worker, and this client speaks its lines instead; `launch_command` below builds
+that command too.
+
 The episode is the launch the scene server admitted, and that is fixed when the server starts: `scene.launch_argv` names
 it. A task list renders one config for all its episodes, so a task's `rab_launch` replaces `$ROBOTAGENTBENCH_LAUNCH` in
 that command for its episode (one prepared launch per episode: the benchmark's initial state is a saved configuration,
@@ -53,9 +57,12 @@ from .scene_loop import PORT_ENV, ROBOT_DIR_ENV, TOKEN_ENV, Pipe  # noqa: E402  
 STARTUP_TIMEOUT_S = 600.0     # Isaac Sim takes minutes to come up
 ATTEMPT_S = 2.0               # one connection window of `_await`; the process is checked between two
 ARMS = ("left", "right")
+HARNESS_LINES, BENCHMARK_LINES = "harness", "benchmark"
+LINES = (HARNESS_LINES, BENCHMARK_LINES)   # scene.lines: the harness's own scene server, or the benchmark's own worker
 
 
 OUTPUT_ENV = "CAPTAIN_SCENE_OUTPUT"                # a fresh directory for the benchmark's own episode output
+RECEIPT_ENV = "CAPTAIN_SCENE_RECEIPT"              # where the launcher states the run it started (worker_scene.py)
 NATIVE_OUTPUT_PREFIX = "capx-native-"
 LAUNCH_ENV = "ROBOTAGENTBENCH_LAUNCH"              # the episode's prepared launch: a task's rab_launch, else the operator's
 LAUNCH_PLACEHOLDER = re.compile(r"\$\{?" + LAUNCH_ENV + r"\}?(?![A-Za-z0-9_])")   # either spelling, as the command has it
@@ -63,6 +70,7 @@ _VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z
 # resolved when the server is launched, not when the config is rendered; a template writes them without braces
 EPISODE_VARIABLES = {LAUNCH_ENV: "the episode's prepared launch (give the task a rab_launch, or set the variable)",
                      OUTPUT_ENV: "set by the harness from scene.output",
+                     RECEIPT_ENV: "set by the harness, next to where it keeps the benchmark's result",
                      ROBOT_DIR_ENV: "set by the harness from robotagentbench.root",
                      PORT_ENV: "the port the harness listens on", TOKEN_ENV: "the token the harness authenticates with"}
 SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")   # as the benchmark's own client filters a worker's environment
@@ -72,6 +80,45 @@ def _without_credentials(env: Mapping[str, str]) -> dict[str, str]:
     """The harness's environment without its credentials: they belong to the harness and the policy, never to the
     process that drives the robot, which here runs the benchmark's own code."""
     return {key: value for key, value in env.items() if not any(marker in key.upper() for marker in SECRET_MARKERS)}
+
+
+def lines_of(scene: Mapping) -> str:
+    """Which lines the backend config means (`scene.lines`, `harness` unless stated): the harness's own scene server,
+    or the benchmark's own worker (`worker_scene.py`). The command has to agree: `scripts/rab_scene_launch.py serve`
+    takes `--lines`, and a config whose two differ would start one and speak the other."""
+    lines = scene.get("lines", "harness")
+    if lines not in LINES:
+        raise ValueError(f"scene.lines is {lines!r}, not one of {', '.join(map(repr, LINES))}")
+    argv = [str(value) for value in scene.get("launch_argv") or []]
+    if "--lines" in argv:
+        index = argv.index("--lines")
+        stated = argv[index + 1] if index + 1 < len(argv) else None
+        if stated != lines:
+            raise ValueError(f"scene.lines is {lines!r}, but scene.launch_argv names --lines {stated!r}: the process "
+                             "started would not be the one spoken to")
+    return lines
+
+
+def launch_command(scene: Mapping, launch_env: Mapping[str, str], launch: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """The command of the scene's process and the environment it is given: the operator's variables (rendered into
+    the config, or set in this process), the episode's launch where the command names `$ROBOTAGENTBENCH_LAUNCH`, and
+    whatever the caller resolved for it (`launch_env`). The harness's credentials are left out. A variable that is set
+    nowhere is named, so that the operator sees which."""
+    command = [str(value) for value in scene["launch_argv"]]
+    launch_env = dict(launch_env or {})
+    if launch is not None and not any(LAUNCH_PLACEHOLDER.search(value) for value in command):
+        raise ValueError(f"the task names rab_launch {launch!r}, but scene.launch_argv does not use "
+                         f"${LAUNCH_ENV}: every episode would run the launch of the rendered config")
+    if launch is not None:
+        launch_env[LAUNCH_ENV] = launch          # the task's launch, where the operator's variable was
+    env = {**_without_credentials(os.environ), **launch_env}
+    argv = [_expand(value, env) for value in command]
+    unset = sorted({m.group(1) or m.group(3) for value in argv for m in _VARIABLE.finditer(value)})
+    if unset:
+        raise ValueError("scene.launch_argv names variables that are not set: " + "; ".join(
+            f"${name} ({EPISODE_VARIABLES[name]})" if name in EPISODE_VARIABLES
+            else f"${{{name}}} (an operator's variable: render the config, or set it)" for name in unset))
+    return argv, env
 
 
 class RabScene:
@@ -138,21 +185,8 @@ class RabScene:
             stream = _open(host, port, STARTUP_TIMEOUT_S)
             _authenticate(stream, token)
             return stream, None
-        command = [str(value) for value in scene["launch_argv"]]
-        launch_env = dict(launch_env or {})
-        if launch is not None and not any(LAUNCH_PLACEHOLDER.search(value) for value in command):
-            raise ValueError(f"the task names rab_launch {launch!r}, but scene.launch_argv does not use "
-                             f"${LAUNCH_ENV}: every episode would run the launch of the rendered config")
-        if launch is not None:
-            launch_env[LAUNCH_ENV] = launch          # the task's launch, where the operator's variable was
         port, token = int(scene.get("port", 0)) or _free_port(), os.environ.get(TOKEN_ENV) or secrets.token_hex(16)
-        env = {**_without_credentials(os.environ), **launch_env, PORT_ENV: str(port), TOKEN_ENV: token}
-        argv = [_expand(value, env) for value in command]
-        unset = sorted({m.group(1) or m.group(3) for value in argv for m in _VARIABLE.finditer(value)})
-        if unset:
-            raise ValueError("scene.launch_argv names variables that are not set: " + "; ".join(
-                f"${name} ({EPISODE_VARIABLES[name]})" if name in EPISODE_VARIABLES
-                else f"${{{name}}} (an operator's variable: render the config, or set it)" for name in unset))
+        argv, env = launch_command(scene, {**(launch_env or {}), PORT_ENV: str(port), TOKEN_ENV: token}, launch)
         with contextlib.ExitStack() as stack:      # the child keeps its own copy of the descriptor
             log = stack.enter_context(open(log_path, "ab")) if log_path else subprocess.DEVNULL
             if scene.get("transport") == "stdio":
@@ -238,17 +272,7 @@ class RabScene:
         return result
 
     def _keep_result(self, stage: str, result: Mapping[str, Any]) -> None:
-        if self._result_path is None:
-            return
-        kept: dict[str, Any] = {}
-        if self._result_path.exists():
-            try:
-                kept = json.loads(self._result_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                kept = {}
-        kept[stage] = {"episode_id": self.episode_id, "result": dict(result)}
-        self._result_path.parent.mkdir(parents=True, exist_ok=True)
-        self._result_path.write_text(json.dumps(kept, indent=2, default=str) + "\n", encoding="utf-8")
+        keep_result(self._result_path, stage, self.episode_id, result)
 
     def objects(self) -> dict[str, dict]:
         """Object truth in the world frame for the hidden audit, when the scene offers it."""
@@ -269,6 +293,22 @@ class RabScene:
             pass
         if self._process is not None:
             _await_exit(self._process)
+
+
+def keep_result(result_path: Path | None, stage: str, episode_id: str, result: Mapping[str, Any]) -> None:
+    """The benchmark's private result, kept host-side under `stage` ("at_finish", "at_close") next to the episode's
+    other host-only files; the sandbox never sees that directory."""
+    if result_path is None:
+        return
+    kept: dict[str, Any] = {}
+    if result_path.exists():
+        try:
+            kept = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            kept = {}
+    kept[stage] = {"episode_id": episode_id, "result": dict(result)}
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(json.dumps(kept, indent=2, default=str) + "\n", encoding="utf-8")
 
 
 def _await_exit(process: subprocess.Popen, patience_s: tuple[float, float] = (120.0, 30.0)) -> None:

@@ -1,19 +1,26 @@
 """env_server builder of the robotagentbench_capx suite: the 22 CaP-X capabilities over the benchmark's G1.
 
-The episode is the benchmark's own (the scene server admits a prepared launch); the robot is reached through the
+The episode is the benchmark's own (a prepared launch the benchmark admitted); the robot is reached through the
 facade's driver protocol, so the CaP-X stack is the one the other backends run, with the backend-specific additions
 kept as opt-in attributes of its adapter (`navigate`, which maps the benchmark's own base action). What the agent gets
-beyond the benchmark's official policy observation is stated in docs/harness.md: depth, camera calibration, a wrist
-force and perception services.
+beyond the benchmark's official policy observation is stated in docs/harness.md and depends on how the scene is
+reached (`scene.lines` of the backend config):
+
+* `harness`: the harness's own scene server inside the benchmark's process (`scene.py`, `scene_server.py`), which
+  adds depth, camera calibration and a wrist force to the lines;
+* `benchmark`: the benchmark's own worker, unmodified, driven from outside (`worker_scene.py`), the way its Codex
+  agent is connected. Its lines carry the official observation and nothing else: depth is `mono` (estimated from the
+  RGB by a perception service) or absent, the camera calibration is the operator's file, and there is no wrist force.
 
 This backend does not guess what the benchmark does not publish. The gripper geometry and the TCP offset come from the
 backend config as the operator's measurements, and the builder refuses to start without them: before any scene is
 launched. The benchmark counts an episode's control steps from its first action, so a benchmark run also loads the
 wrist-force calibration from a file measured once offline (`control.force_calibration_file`) instead of letting the
-stack calibrate it by moving both arms before the agent's first call.
+stack calibrate it by moving both arms before the agent's first call (on the `benchmark` lines there is no force to
+calibrate: the file is refused and the stack's own calibration stays off).
 
 The benchmark's private result is read from the scene and kept host-side (`robotagentbench/benchmark_result.json`):
-after the episode ended for the harness and once more after the session was closed. A task settles a success flag. A
+when the episode ended for the harness and once more after the session was closed. A task settles a success flag. A
 room that the benchmark ends by its own rules (an OpenEnd scenario, a long task, Task Discovery) says itself whether
 its evaluation is valid, and settles none for an attempt the agent ended first: the model is told so (`BENCHMARK_ENDED_EPISODE`),
 and eval/transfer/summarize.py counts such attempts apart, as the benchmark's own deployment does.
@@ -28,9 +35,10 @@ from typing import Any, Mapping
 
 from .contract import MAX_STEPS_PER_CALL
 from .kinematics import RobotModel, export_robot_model
-from .scene import RabScene
+from .scene import BENCHMARK_LINES, HARNESS_LINES, RabScene, lines_of
 from .sim_driver import ArmDriver
 from .twin import HandGeometry, build_arm_twin
+from .worker_scene import WorkerScene
 
 SUITE = "robotagentbench_capx"
 ARMS = ("right", "left")
@@ -58,11 +66,21 @@ BENCHMARK_ENDED_EPISODE = (
     "benchmark settles no score for it. When nothing useful is left to do, do not call finish(): hold the pose for as "
     "long as it takes and let the environment end the episode. Once it has (control steps are then refused), call "
     "finish().")
+# Appended to the task of an episode behind the benchmark's own worker: what its lines do not carry, so that the
+# model does not spend calls finding it out
+BENCHMARK_LINES_NOTE = (
+    "This connection gives you less than the robot's full sensing. There is no wrist-force sensor: a reported force of "
+    "0 N means nothing was measured, not that the hand is free, and contact is not detected. release() therefore opens "
+    "the jaw a little and reports that the unload is unconfirmed: open the jaw with move_to(gripper='open') and judge "
+    "from the images what happened.{depth}")
+MONO_DEPTH_NOTE = (" Depth comes from a monocular estimate of each image, not from a depth sensor: it is less exact "
+                   "than a depth image, and a measurement far from a surface is less to be trusted.")
+NO_DEPTH_NOTE = " No depth is available, so tools that need it (3-D points, object geometry) are unavailable."
 
 
 @dataclass
 class RabWorld:
-    sim: RabScene
+    sim: RabScene | WorkerScene
     drivers: Mapping[str, ArmDriver]
     twin_paths: Mapping[str, Path]
 
@@ -145,11 +163,40 @@ def measured_calibration(config: Mapping[str, Any]) -> MeasuredCalibration:
                                 finger_height_m=float(height) if _number(height) and height > 0 else None)
 
 
-def force_calibration(config: Mapping[str, Any], calibrate_in_episode: bool) -> tuple[dict[str, Any] | None, bool]:
+def scene_inputs(config: Mapping[str, Any]) -> tuple[str, list[str], list[str]]:
+    """(the lines the scene is reached on, the cameras the scene serves depth for, the cameras whose depth is estimated
+    from the RGB). A camera's `depth` is true, false or "mono"; refused where the lines cannot honour it: the
+    benchmark's own carry no depth, so true is a misstatement there (a wrong calibration would be a wrong 3-D point
+    for every pixel, and so would a depth nobody serves). Checked before anything starts."""
+    lines = lines_of(config.get("scene") or {})
+    cameras = dict(config.get("cameras") or {})
+    served = [name for name, cam in cameras.items() if cam.get("depth") is True]
+    estimated = [name for name, cam in cameras.items() if cam.get("depth") == "mono"]
+    problems = []
+    for name, cam in cameras.items():
+        if name not in served and name not in estimated and cam.get("depth") is not False:
+            problems.append(f"camera {name!r}: depth is true, false or \"mono\", not {cam.get('depth')!r}")
+    if lines == BENCHMARK_LINES and served:
+        problems.append(f"scene.lines {BENCHMARK_LINES!r}: the benchmark's own worker carries no depth, so depth true "
+                        f"is not honoured for {', '.join(served)}: depth \"mono\" (estimated from the RGB) or false")
+    if problems:
+        raise ValueError("the backend config's cameras: " + "; ".join(problems))
+    return lines, served, estimated
+
+
+def force_calibration(config: Mapping[str, Any], calibrate_in_episode: bool,
+                      lines: str = HARNESS_LINES) -> tuple[dict[str, Any] | None, bool]:
     """(a calibration measured once offline, or None; whether the stack may calibrate by moving the arms at reset).
     The second spends control steps before the agent's first call, which a benchmark run must not do: give
-    `control.force_calibration_file` (scripts/rab_scene_smoke.py --calibrate writes it)."""
+    `control.force_calibration_file` (scripts/rab_scene_smoke.py --calibrate writes it). On the `benchmark` lines there
+    is no wrist force at all: the stack's own calibration stays off whatever the flag says (there is nothing for it to
+    measure), and a calibration file is refused, since it names a sensor that is not there."""
     path = _mapping(config.get("control")).get("force_calibration_file")
+    if lines == BENCHMARK_LINES:
+        if path:
+            raise ValueError(f"scene.lines {BENCHMARK_LINES!r}: the benchmark's own worker carries no wrist force, so "
+                             f"control.force_calibration_file ({path}) names a calibration of a sensor that is not there")
+        return None, False
     if not path:
         return None, bool(calibrate_in_episode)
     record = json.loads(Path(os.path.expandvars(str(path))).read_text(encoding="utf-8"))
@@ -159,29 +206,51 @@ def force_calibration(config: Mapping[str, Any], calibrate_in_episode: bool) -> 
     return record, False
 
 
+def mono_depth_estimators(config: Mapping[str, Any], cameras: Mapping[str, Any], url: str | None, make=None) -> dict[str, Any]:
+    """One monocular depth source per camera with `depth: "mono"` (`mono_depth` of the backend config: the service's
+    model, and whether each frame is rescaled onto a support plane). `make` builds the source; the default is the
+    hardware path's (adapters/hardware/mono_depth.py, reached at `url`), a test can pass a double."""
+    from captain_harness.adapters.hardware.mono_depth import MonoDepthSource
+
+    make = make or MonoDepthSource
+    stated = _mapping(config.get("mono_depth"))
+    unknown = sorted(set(stated) - {"model", "align", "support_plane_z_m"})
+    align = stated.get("align", "none")
+    if unknown:
+        raise ValueError(f"unknown mono_depth settings in the backend config: {', '.join(unknown)}")
+    if align not in ("none", "plane"):
+        raise ValueError(f"mono_depth.align is \"none\" or \"plane\", not {align!r}")
+    if align == "plane" and not _number(stated.get("support_plane_z_m")):
+        raise ValueError("mono_depth.align \"plane\" needs support_plane_z_m: the support plane's height in robot_base")
+    return {name: make(url, model=stated.get("model", "moge2"), align=align, support_plane_z_m=stated.get("support_plane_z_m"))
+            for name, cam in cameras.items() if cam.get("depth") == "mono"}
+
+
 def build_world(config: Mapping[str, Any], task: Mapping[str, Any], *, seed: int, output_dir: Path,
                 robot_dir: Path | None, hand: HandGeometry | None = None,
                 result_path: Path | None = None) -> RabWorld:
-    """The scene server of one episode, a twin and a driver per arm. With `result_path`, the benchmark's private result
-    is kept there host-side (`RabScene.record_result`)."""
+    """The scene of one episode (`RabScene` or `WorkerScene`, by `scene.lines`), a twin and a driver per arm. With
+    `result_path`, the benchmark's private result is kept there host-side (`record_result`)."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    sim = RabScene(config, task, seed=seed, log_path=output_dir / "scene_server.log", robot_dir=robot_dir,
-                   result_path=result_path)
+    lines, served, _ = scene_inputs(config)
+    scene_class = RabScene if lines == HARNESS_LINES else WorkerScene
+    sim = scene_class(config, task, seed=seed, log_path=output_dir / "scene_server.log", robot_dir=robot_dir,
+                      result_path=result_path)
     camera_map = {name: cam["scene_camera"] for name, cam in config["cameras"].items()}
-    depth = [name for name, cam in config["cameras"].items() if cam.get("depth")]
     drivers, paths = {}, {}
     for arm in ARMS:
         xml = build_arm_twin(sim.robot, arm, hand=hand, limits={name: sim.limits[name] for name in sim.robot.arm_joints(arm)})
         path = output_dir / f"twin_{arm}.xml"
         path.write_text(xml, encoding="utf-8")
-        drivers[arm] = ArmDriver(sim, arm, xml, camera_map=camera_map, depth_cameras=depth)
+        drivers[arm] = ArmDriver(sim, arm, xml, camera_map=camera_map, depth_cameras=served)
         paths[arm] = path
     return RabWorld(sim=sim, drivers=drivers, twin_paths=paths)
 
 
-def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=None):
-    """The env_server builder of the suite. `services` is the perception interface; a test can pass a double."""
+def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=None, depth_estimator=None):
+    """The env_server builder of the suite. `services` is the perception interface and `depth_estimator` builds a
+    monocular depth source for cameras with `depth: "mono"`; tests can pass doubles for either."""
     from captain_harness.adapters.capx import CapXHttpToolServices, CapXServiceEndpoints, ToolApiLevel
     from captain_harness.adapters.hardware.facade import XR1FacadeEnv
     from captain_harness.adapters.robotwin2.episode import RELATION_LIBERO
@@ -195,13 +264,18 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
     config = json.loads(Path(args.rab_config).read_text(encoding="utf-8"))
     task = json.loads(Path(args.rab_task).read_text(encoding="utf-8")) if getattr(args, "rab_task", None) else {}
     calibration = measured_calibration(config)          # before anything starts: nothing missing is guessed
-    force, per_episode = force_calibration(config, getattr(args, "contact_calibration", False))
+    lines, _, estimated = scene_inputs(config)
+    force, per_episode = force_calibration(config, getattr(args, "contact_calibration", False), lines)
     robot_dir = None
-    if config.get("robotagentbench", {}).get("root"):   # a checkout: export its robot model for the GPU scene server
+    if config.get("robotagentbench", {}).get("root"):   # a checkout: export its robot model as data
         robot_dir = output_dir / "robotagentbench" / "robot"
         export_robot_model(os.path.expandvars(str(config["robotagentbench"]["root"])), robot_dir)
+    elif lines == BENCHMARK_LINES:   # the scene server states its robot model at init; the benchmark's worker does not
+        raise ValueError(f"scene.lines {BENCHMARK_LINES!r} needs the benchmark's public robot model: give "
+                         "robotagentbench.root (a checkout: the twins and the camera mounts' kinematics are built from it)")
     control = config["control"]
     cameras = stack_cameras(config, config.get("primary_arm", "right"))
+    estimators = mono_depth_estimators(config, cameras, getattr(args, "hardware_depth_url", None), make=depth_estimator)
     world = build_world(config, task, seed=args.seed, output_dir=output_dir / "robotagentbench", robot_dir=robot_dir,
                         hand=calibration.hand, result_path=output_dir / "robotagentbench" / "benchmark_result.json")
     # a room (an OpenEnd scenario, a long task, Task Discovery): the benchmark ends it by its own rules, and an attempt
@@ -211,17 +285,19 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
     def success_flag() -> bool:
         # the benchmark's private result, read from the scene: after a physical action (the hidden audit latches `ever`)
         # and once more as the episode ends. A task settles a success flag; an OpenEnd room none, so this is False there
-        # and the scorer reads the points (eval/transfer/summarize.py)
+        # and the scorer reads the points (eval/transfer/summarize.py). Behind the benchmark's own worker there is no
+        # result before the lines close: this reads False until `at_finalize` closed them, and the benchmark's flag then
         return bool(world.sim.result().get("success"))
     envs = {
         arm: XR1FacadeEnv(
             driver, robot_xml_path=world.twin_paths[arm], camera_names=list(cameras),
             camera_links={name: "head_link2" for name in cameras},   # unused: every frame carries its extrinsics
-            depth_cameras=[name for name, cam in cameras.items() if cam.get("depth")],
+            depth_cameras=[name for name, cam in cameras.items() if cam.get("depth")],   # served or estimated
             osc_output_max=control["osc_output_max"],
             max_goal_step_m=float(control.get("max_goal_step_m", 0.01)),
             max_goal_step_rad=float(control.get("max_goal_step_rad", 0.08)),
-            workspace_box=config.get("workspace_box_robot_base_m"))
+            workspace_box=config.get("workspace_box_robot_base_m"),
+            depth_estimators={name: estimators[name] for name in estimated})
         for arm, driver in world.drivers.items()
     }
     primary = config.get("primary_arm", "right")
@@ -255,14 +331,16 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
         task_markdown_overrides={"intro": INTRO, "standards_replace": {RELATION_LIBERO: RELATION},
                                  "physical_action_tools": PHYSICAL_ACTION_TOOLS})
     adapter.enable_navigate()
-    adapter.at_finalize = lambda: world.sim.record_result("at_finish")   # the benchmark's result, kept host-side
+    # the benchmark's result, kept host-side where the attempt ends and before the final flag is read: behind the
+    # benchmark's own worker that read is the close (worker_scene.py), on the harness's lines the session stays open
+    adapter.at_finalize = lambda: world.sim.record_result("at_finish")
     # what the scene read off the robot's own hands (host-only): the operator's basis for the gripper measurements
     (output_dir / "robotagentbench" / "hand_geometry.json").write_text(
         json.dumps({"at_init": world.sim.hand}, indent=2) + "\n", encoding="utf-8")
     # what kind of benchmark episode this is, and where the benchmark's own output of the run goes (host-only)
     (output_dir / "robotagentbench" / "episode.json").write_text(
         json.dumps({"episode_id": world.sim.episode_id, "episode": world.sim.episode, "context": world.sim.context,
-                    "native_output": world.sim.native_output}, indent=2) + "\n", encoding="utf-8")
+                    "lines": lines, "native_output": world.sim.native_output}, indent=2) + "\n", encoding="utf-8")
     if force is not None:
         adapter.set_static_force_calibration(force, str(control["force_calibration_file"]))
     initial = adapter.reset(args.seed)
@@ -270,10 +348,12 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
         force_note = f"static calibration {control['force_calibration_file']}"
     elif per_episode:
         force_note = "per-episode free-space calibration (it moves both arms before the agent's first call)"
+    elif lines == BENCHMARK_LINES:
+        force_note = "none (not on the benchmark's own lines)"
     else:
         force_note = "no calibration, the fixed guard"
     log(f"robotagentbench_capx episode ready episode_id={world.sim.episode_id} instruction={world.sim.instruction!r} "
-        f"cameras={list(cameras)} step_cap={step_cap} control_steps_at_first_call="
+        f"lines={lines} cameras={list(cameras)} step_cap={step_cap} control_steps_at_first_call="
         f"{world.sim.state['control_index']} wrist_force={force_note} scored_by="
         f"{world.sim.episode.get('scored_by', 'unknown')} benchmark_ends_it={room} "
         f"native_output={world.sim.native_output}")
@@ -284,4 +364,7 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
         timeout = world.sim.episode.get("no_progress_timeout_s")
         rule = f"a timeout of {timeout:g} seconds" if timeout else "a no-progress timeout"
         instruction = f"{instruction}\n\n{BENCHMARK_ENDED_EPISODE.format(timeout=rule)}"
+    if lines == BENCHMARK_LINES:   # what these lines do not carry, said once, rather than found out call by call
+        depth = MONO_DEPTH_NOTE if estimated else NO_DEPTH_NOTE
+        instruction = f"{instruction}\n\n{BENCHMARK_LINES_NOTE.format(depth=depth)}"
     return BuiltEpisode(env=envs[primary], adapter=adapter, task=instruction, initial=initial)
