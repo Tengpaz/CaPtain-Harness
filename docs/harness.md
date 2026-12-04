@@ -384,6 +384,29 @@ The benchmark's own deployment counts such attempts neither as zeros nor as fail
 - the harness's `host_final_success` is `False` for every OpenEnd episode, because there is no flag: the scorer reads the
   kept result instead ([`eval/transfer/README.md`](../eval/transfer/README.md)).
 
+**The dedicated owners: not served, and why.** The eleven standalone tasks the scene server refuses (five
+failure-recovery, four atomic-coffee, two cloth tasks; the cloth owner also owns `long_task_18`) run on the benchmark's
+original task-specific interpreters, behind `robotagentbench specialized` and `robotagentbench cloth`. Read from its
+code and docs, none of them can take the scene server as the generic worker does:
+
+- each needs an operator JSON of its own schema binding *external audited source assemblies* (identity anchors only
+  are in the checkout), a profile runtime of its own (`robotagentbench backends --profile atomic_coffee|failure_recovery|cloth`),
+  read-only mounts it verifies through `/proc/self/mountinfo`, and "a dedicated external supervisor" for the GPU lease,
+  the dispatch identity, the watchdog and the cleanup. The public package ships none of that: its own model deployment
+  (`docker_workflow.restore`) refuses these instances by name, and `simulation/dedicated_delivery.py` writes a namespace
+  plan and leaves the supervisor to the operator. The release restores them only with `--owner-config`.
+- their line loop is the same robot22 JSONL on the process's stdin and stdout (`serve(host, output_stream=completion)`
+  from each owner's own `host` module), but it runs in a grandchild the operators start with `os.execve(..., -I, -S, -B,
+  -c <fixed bootstrap>)` and a PYTHONPATH of their own (atomic coffee's is three fixed roots), and `serve` is imported
+  inside that interpreter. There is no seam where the harness's loop could replace it without a derived container image.
+
+Two ways remain once an owner runs on the GPU machine under its supervisor. As a *client* of its own protocol, which is
+what the benchmark's agents are and what `transport.py` of the input adapter already speaks: the official observation
+only (RGB at the owner's sizes, robot state, context, the explored map), so no depth, no camera calibration and no wrist
+force, and the stack's frame path would need the camera calibration from the operator's measurements. Or inside, through
+a derived image and a per-owner `SceneServer.attach()`. Neither is started here: the first needs the owners to run at all,
+the second a change to the benchmark's deployment.
+
 **The bounds of the benchmark's coding-agent trial, and where each lives here.**
 
 | The benchmark's bound | On this backend |
@@ -515,7 +538,8 @@ ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytes
   inside it, that the lines survive `docker run --interactive`, and that the container ends with the harness's close.
 - No model has run on it: neither a GPT trial nor a CaPtain checkpoint. The Linux sandbox (bwrap) was not exercised on
   this backend.
-- The eleven tasks on owners of their own are not served.
+- The eleven tasks on the dedicated owners are not served (above: their owners need what the public package does not
+  ship, and offer no seam for the scene server).
 - The real release's content was not available here: which task ids its four OpenEnd scenarios have, and whether a
   CaPtain model can end an OpenEnd attempt the way its rule asks (hold until the benchmark ends the room), are open
   until the first runs on a GPU machine.

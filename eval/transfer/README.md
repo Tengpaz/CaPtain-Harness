@@ -213,8 +213,10 @@ episode; a line's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` in t
 
 - `gen_tasks.py $ROBOTAGENTBENCH_ROOT` → `standalone_23.jsonl`: the 34 standalone tasks less the 11 the benchmark routes
   to owners of their own (five failure-recovery, four atomic-coffee, two cloth tasks), which the scene server refuses
-  before Isaac Sim starts. One launch per task under `$ROBOTAGENTBENCH_LAUNCH_DIR`, prepared by the benchmark's own
-  tooling; to run more configurations of a task, add lines with a distinct `name` and the same `rab_task_name`.
+  before Isaac Sim starts and which need the benchmark's dedicated operators, not its room worker
+  ([docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx)). One launch per task
+  under `$ROBOTAGENTBENCH_LAUNCH_DIR`, prepared by the benchmark's own tooling; to run more configurations of a task,
+  add lines with a distinct `name` and the same `rab_task_name`.
 - `gen_tasks.py --release <SavedConfigurations/release.json>`: every instance of the release that the same generic
   native execution serves, one line per task and episode (`dinner_e01`, …): those short tasks, the four OpenEnd
   household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and Task Discovery. A line's `rab_launch`
