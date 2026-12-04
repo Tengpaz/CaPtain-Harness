@@ -5,6 +5,7 @@
     python3 eval/transfer/summarize.py simplerenv runs/captain-4b/simplerenv [--json out.json]
     python3 eval/transfer/summarize.py robodojo   runs/captain-4b/robodojo   [--json out.json]
     python3 eval/transfer/summarize.py capbench   runs/captain-4b/capbench   [--json out.json]
+    python3 eval/transfer/summarize.py robotagentbench runs/captain-4b/robotagentbench [--json out.json]
     python3 eval/transfer/summarize.py robotwin2  --rows rows.json            # re-aggregate saved per-episode rows
 
 Metrics (all host-side; the model never sees them):
@@ -20,6 +21,11 @@ Metrics (all host-side; the model never sees them):
   the 32 tasks that need no simultaneous two-arm action, handover or navigation.
 - capbench: host = the robosuite env's _check_success() on the final state; capped = the predicate at CaP-Gym's step
   horizon (what CaP-Gym scores); strict = host and finish().
+- robotagentbench: host = the benchmark's own success flag, read when the episode ended; strict = host and the agent's
+  own finish(); ever = the flag after some action, latched. One episode is one prepared launch (one of the benchmark's
+  saved initial configurations). Per task (the task list's rab_task_name) and the mean over tasks; an episode whose
+  flag was never read is counted under _counts, not as a failure. This backend's input set goes beyond the benchmark's
+  official observation (docs/harness.md): the report places no one against the benchmark's published agents.
 """
 from __future__ import annotations
 
@@ -236,9 +242,37 @@ def capbench_report(run: Path) -> dict:
     return out
 
 
+# -------------------------------------------------------------------------------------------------------- RobotAgentBench
+def robotagentbench_report(run: Path) -> dict:
+    rows = defaultdict(list)
+    unreadable = 0
+    for d, r, task in episodes(run):
+        if r.get("finalize_error") or r.get("host_final_success") is None:
+            unreadable += 1                  # the flag was never read: neither a policy failure nor a success
+            continue
+        host = bool(r["host_final_success"])
+        finished = bool(r.get("agent_finished"))
+        rows[str(task.get("rab_task_name") or d.name)].append(
+            {"host": host, "ever": bool(r.get("host_success_ever")), "strict": host and finished and not r.get("false_finish"),
+             "finished": finished, "false_finish": bool(r.get("false_finish")), "term": r.get("termination_reason")})
+    tasks = {}
+    for name, rs in sorted(rows.items()):
+        n, h, s = len(rs), sum(x["host"] for x in rs), sum(x["strict"] for x in rs)
+        tasks[name] = {"n": n, "host": round(100 * h / n, 1), "host_ci95": wilson(h, n), "strict": round(100 * s / n, 1),
+                       "ever": pct(rs, "ever"), "finish_called": sum(x["finished"] for x in rs),
+                       "false_finish": sum(x["false_finish"] for x in rs),
+                       "terminated": sorted({str(x["term"]) for x in rs if x["term"]})}
+    out = dict(tasks)
+    if tasks:
+        out["task_mean_host"] = round(sum(v["host"] for v in tasks.values()) / len(tasks), 1)
+    out["_counts"] = {"tasks": len(tasks), "episodes": sum(v["n"] for v in tasks.values()),
+                      "success_flag_unreadable": unreadable}
+    return out
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("benchmark", choices=("robotwin2", "simplerenv", "robodojo", "capbench"))
+    p.add_argument("benchmark", choices=("robotwin2", "simplerenv", "robodojo", "capbench", "robotagentbench"))
     p.add_argument("run", type=Path, nargs="?")
     p.add_argument("--rows", type=Path, default=None, help="robotwin2: aggregate a saved per-episode rows JSON instead of a run dir")
     p.add_argument("--json", type=Path, default=None, help="also write the report (and per-episode rows) here")
@@ -250,7 +284,8 @@ def main() -> int:
     else:
         if args.run is None:
             p.error("run directory required")
-        report = {"simplerenv": simplerenv_report, "robodojo": robodojo_report, "capbench": capbench_report}[args.benchmark](args.run)
+        report = {"simplerenv": simplerenv_report, "robodojo": robodojo_report, "capbench": capbench_report,
+                  "robotagentbench": robotagentbench_report}[args.benchmark](args.run)
         print(json.dumps(report, indent=1))
     if args.json:
         args.json.write_text(json.dumps(report, indent=1), encoding="utf-8")

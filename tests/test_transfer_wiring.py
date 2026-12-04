@@ -12,6 +12,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 TRANSFER = ROOT / "eval" / "transfer"
+sys.dont_write_bytecode = True     # the benchmark's checkout is read-only: importing its modules writes nothing into it
 
 
 def _load(name: str, path: Path):
@@ -91,6 +92,95 @@ def test_task_lists() -> None:
     assert len(dojo) == 2100 and len({d["leaderboard_task"] for d in dojo}) == 42
     cap = [json.loads(line) for line in (TRANSFER / "capbench" / "capbench_5x20.jsonl").read_text().splitlines()]
     assert len(cap) == 100
+    rab = [json.loads(line) for line in (TRANSFER / "robotagentbench" / "standalone_23.jsonl").read_text().splitlines()]
+    assert len(rab) == 23 and len({r["name"] for r in rab}) == 23        # 34 standalone tasks less 11 on owners of their own
+    for row in rab:
+        assert sorted(row) == ["name", "rab_launch", "rab_task_name"] and row["name"] == row["rab_task_name"]
+        assert row["rab_launch"] == f"${{ROBOTAGENTBENCH_LAUNCH_DIR}}/{row['name']}.json"   # one line, one prepared launch
+    script = (TRANSFER / "run_episode.sh").read_text()
+    assert "SUITE=robotagentbench_capx" in script and "CAP=200; WALL=${RAB_WALL_TIME:-3600}" in script  # its one official bound
+
+
+def test_robotagentbench_config_template_needs_only_the_operators_variables(monkeypatch) -> None:
+    """The backend config is rendered once per run directory with the operator's variables. What the template leaves
+    to the launch ($NAME, without braces) has to be exactly what the harness resolves then: a name on one side only
+    would stop every episode before the simulator starts."""
+    from captain_harness.adapters.robotagentbench import scene
+
+    render = _load("render_config", TRANSFER / "render_config.py")
+    for name in ("CAPTAIN_HARNESS", "ROBOTAGENTBENCH_ROOT", "ROBOTAGENTBENCH_PYTHON", "ROBOTAGENTBENCH_RUNTIME",
+                 "ROBOTAGENTBENCH_SDK_SITE", "ROBOTAGENTBENCH_LOCK_ROOT", "ROBOTAGENTBENCH_NATIVE_OUT"):
+        monkeypatch.setenv(name, "/opt/" + name.lower())
+    monkeypatch.delenv("ROBOTAGENTBENCH_LAUNCH", raising=False)
+    template = (ROOT / "configs" / "benchmarks" / "robotagentbench_g1_capx.json").read_text()
+    config = json.loads(render.render(template))
+    argv = config["scene"]["launch_argv"]
+    assert argv[argv.index("--launch") + 1] == "$ROBOTAGENTBENCH_LAUNCH" and argv[-2:] == ["--robot-dir", "$CAPTAIN_SCENE_ROBOT_DIR"]
+    left = {m.group(1) or m.group(3) for value in argv for m in scene._VARIABLE.finditer(value)}
+    assert left == {"ROBOTAGENTBENCH_LAUNCH", "CAPTAIN_SCENE_OUTPUT", "CAPTAIN_SCENE_ROBOT_DIR"} <= set(scene.EPISODE_VARIABLES)
+    assert (scene.LAUNCH_ENV, scene.OUTPUT_ENV, scene.ROBOT_DIR_ENV, scene.PORT_ENV, scene.TOKEN_ENV) == tuple(scene.EPISODE_VARIABLES)
+    assert scene.LAUNCH_PLACEHOLDER.search("--launch=$ROBOTAGENTBENCH_LAUNCH") and scene.LAUNCH_PLACEHOLDER.search("${ROBOTAGENTBENCH_LAUNCH}")
+    assert not scene.LAUNCH_PLACEHOLDER.search("$ROBOTAGENTBENCH_LAUNCH_DIR/x.json")      # another variable
+
+
+def test_robotagentbench_list_follows_the_benchmarks_routing(tmp_path: Path) -> None:
+    """With ROBOTAGENTBENCH_ROOT set: the shipped list is what gen_tasks.py reads off that checkout, and what it reads as
+    text is what the benchmark's own routing holds. Run the generator under -I with the checkout as an argument."""
+    root = os.environ.get("ROBOTAGENTBENCH_ROOT")
+    if not root:
+        pytest.skip("set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout")
+    gen = TRANSFER / "robotagentbench" / "gen_tasks.py"
+    out = subprocess.run([sys.executable, "-I", str(gen), root], capture_output=True, text=True, check=True)
+    assert out.stdout == (TRANSFER / "robotagentbench" / "standalone_23.jsonl").read_text()
+    assert "34 standalone tasks: 23" in out.stderr
+    sys.path.append(str(Path(root) / "src"))
+    try:
+        from robotagentbench.simulation.cloth_binding import TASK_NAMES as CLOTH_TASKS
+        from robotagentbench.simulation.original_backend import ATOMIC_COFFEE_TASKS, RECOVERY_TASKS
+    finally:
+        sys.path.remove(str(Path(root) / "src"))
+    module = _load("rab_gen_tasks", gen)
+    source = Path(root) / "src" / "robotagentbench"
+    backend, cloth = source / "simulation" / "original_backend.py", source / "simulation" / "cloth_binding.py"
+    assert set(module.assigned_strings(backend, "RECOVERY_TASKS")) == set(RECOVERY_TASKS)
+    assert set(module.assigned_strings(backend, "ATOMIC_COFFEE_TASKS")) == set(ATOMIC_COFFEE_TASKS)
+    assert set(module.assigned_strings(cloth, "TASK_NAMES")) == set(CLOTH_TASKS)
+    served, own = module.split(source / "tasks" / "catalogs.json", backend, cloth)
+    assert len(own) == 11 and not set(served) & (RECOVERY_TASKS | ATOMIC_COFFEE_TASKS | CLOTH_TASKS)
+    catalog = json.loads((source / "tasks" / "catalogs.json").read_text())["catalogs"]["standalone"]
+    assert sorted(served + own) == sorted(catalog)
+
+
+def test_robotagentbench_jobs_and_summary(tmp_path: Path) -> None:
+    jobs = _load("run_jobs", TRANSFER / "run_jobs.py")
+    listed = jobs.load_tasks("robotagentbench", TRANSFER / "robotagentbench" / "standalone_23.jsonl")
+    assert [name for name, _ in listed] == sorted(name for name, _ in listed) and len(listed) == 23   # by task
+    assert jobs.task_name("robotagentbench", {"rab_task_name": "prepare_coffee"}) == "prepare_coffee"
+    run = tmp_path / "run"
+    (run / "_tasks").mkdir(parents=True)
+    # episode: task, the benchmark's flag, how the episode ended, whether the flag was read at all
+    episodes = {"prepare_coffee_e01": ("prepare_coffee", True, "agent", True),
+                "prepare_coffee_e02": ("prepare_coffee", True, "request_cap", True),      # done, never declared
+                "bake_bread_e01": ("bake_bread", False, "agent", True),                   # declared, not done
+                "bake_bread_e02": ("bake_bread", None, "request_cap", False),             # the flag was never read
+                "bake_bread_e03": ("bake_bread", False, "infrastructure_error", True)}
+    for name, (task, host, source, read) in episodes.items():
+        (run / name).mkdir()
+        (run / "_tasks" / f"{name}.json").write_text(json.dumps({"name": name, "rab_task_name": task}))
+        finished = source == "agent"                   # as scripts/react_episode.py writes the row
+        (run / name / "episode_result.json").write_text(json.dumps({
+            "termination_reason": source, "host_final_success": host, "host_success_ever": host,
+            "agent_finished": finished, "false_finish": bool(finished and host is False),
+            "finalize_error": None if read else "RuntimeError: x"}))
+    scorer = _load("summarize", TRANSFER / "summarize.py")
+    summary = scorer.robotagentbench_report(run)
+    assert summary["prepare_coffee"] == {"n": 2, "host": 100.0, "host_ci95": scorer.wilson(2, 2), "strict": 50.0,
+                                         "ever": 100.0, "finish_called": 1, "false_finish": 0,
+                                         "terminated": ["agent", "request_cap"]}
+    assert summary["bake_bread"] == {"n": 1, "host": 0.0, "host_ci95": scorer.wilson(0, 1), "strict": 0.0, "ever": 0.0,
+                                     "finish_called": 1, "false_finish": 1, "terminated": ["agent"]}
+    assert summary["task_mean_host"] == 50.0
+    assert summary["_counts"] == {"tasks": 2, "episodes": 3, "success_flag_unreadable": 1}
 
 
 def test_round_robin_order(tmp_path: Path) -> None:

@@ -318,6 +318,22 @@ class MockSceneServer:
         return {"status": "finished" if self.scene.ended else "running", "success": bool(task["completed"]),
                 "progress": task["progress"], "termination": self.scene.termination()}
 
+    def hand_geometry(self) -> dict[str, Any]:
+        """The GPU server's reading, as the double's default hand would give it: pads on the TCP's x, 2 mm inside the
+        fingers' inner faces, the pad centre 1.2 cm behind the tip."""
+        out = {}
+        for side, arm, jaw in (("l", "left", GRIPPER_JOINTS[0]), ("r", "right", GRIPPER_JOINTS[1])):
+            fraction = self.scene.joints[jaw] / GRIPPER_OPEN_RAD
+            reach = 0.04 * fraction + 0.002                 # the pad centre's distance from the TCP's centre line
+            pads = {}
+            for part, sign in (("inner", -1.0), ("outer", 1.0)):    # a 4 mm pad, 4 cm wide, 2.4 cm tall
+                near, far = sorted((sign * (reach - 0.002), sign * (reach + 0.002)))
+                pads[part] = {"centre_tcp_m": [sign * reach, 0.0, 0.038],
+                              "min_tcp_m": [near, -0.02, 0.026], "max_tcp_m": [far, 0.02, 0.05]}
+            out[arm] = {"jaw_open_fraction": fraction, "closing_axis_tcp": [1.0, 0.0, 0.0],
+                        "pad_separation_m": 2.0 * reach, "pads": pads, "basis": "the double's default hand"}
+        return out
+
     def objects(self) -> dict[str, dict[str, Any]]:
         out = {}
         for name, item in self.scene.objects.items():
@@ -332,7 +348,8 @@ class MockSceneServer:
         cameras = {name: {"depth": c["depth"], "intrinsics": self.intrinsics(),
                           "optical_in_robot_base": self.camera_pose(name)} for name, c in self.cameras.items()}
         return {"control_hz": 20, "episode_id": self.episode_id, "instruction": self.scene.instruction,
-                "context": self.scene.context, "robot": robot, "limits": {n: list(self.limits[n]) for n in JOINT_ORDER},
+                "context": self.scene.context, "robot": robot, "hand": self.hand_geometry(),
+                "limits": {n: list(self.limits[n]) for n in JOINT_ORDER},
                 "base_limits": {"max_abs": [0.18, 0.25], "max_acceleration": [0.12, 0.30]}, "cameras": cameras,
                 "state": self.state()}
 
@@ -357,6 +374,8 @@ class MockSceneServer:
             return self.result()
         if command == "objects":
             return self.objects()
+        if command == "hand":
+            return self.hand_geometry()
         if command == "close":
             self.session.close()
             return self.result()

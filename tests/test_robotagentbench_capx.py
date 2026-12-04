@@ -157,6 +157,7 @@ import math  # noqa: E402
 import socket  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
+sys.dont_write_bytecode = True     # the benchmark's checkout is read-only: importing its modules writes nothing into it
 
 from captain_harness.adapters.hardware.facade import XR1FacadeEnv  # noqa: E402
 from captain_harness.adapters.robotagentbench.scene import PORT_ENV, TOKEN_ENV, RabScene  # noqa: E402
@@ -254,6 +255,107 @@ def test_scene_client_and_arm_driver_over_the_mock_scene_server(tmp_path: Path) 
     finally:
         drivers["right"].close()                                 # the primary facade owns the scene server
     assert sim._process.poll() is not None
+
+
+# a command that notes the launch it was given (its argument, and the operator's variable), whether the harness's
+# credentials reached it, and then runs the double
+_RECORDER = ("import os, runpy, sys; open(sys.argv[1], 'w').write(sys.argv[2] + ' ' + os.environ['ROBOTAGENTBENCH_LAUNCH'] +"
+             " (' credential' if os.environ.get('CAPTAIN_API_KEY') or os.environ.get('HF_TOKEN') else ' clean'));"
+             " del sys.argv[1:3]; runpy.run_module(" + repr(SERVER) + ", run_name='__main__')")
+
+
+def test_a_tasks_launch_takes_the_place_of_the_configs_for_its_episode(tmp_path: Path, monkeypatch) -> None:
+    """One rendered config serves a whole task list. The task's rab_launch takes the place of the launch variable in the
+    launch command for that episode, whatever the operator's variable says (the template writes it without braces, so
+    the renderer leaves it to the launch). The server runs the benchmark's code and gets no credential of the harness's.
+    A task that names a launch the command never uses, or a command with a variable nobody set, is refused before
+    anything starts."""
+    monkeypatch.setenv("ROBOTAGENTBENCH_LAUNCH", "/the/operator's/own/launch.json")
+    monkeypatch.setenv("ROBOTAGENTBENCH_LAUNCH_DIR", "/launches")
+    monkeypatch.setenv("CAPTAIN_API_KEY", "the policy's key")
+    monkeypatch.setenv("HF_TOKEN", "the hub's token")
+    record = tmp_path / "launch.txt"
+    config = {"control": {"control_frequency_hz": 20}, "primary_arm": "right",
+              "scene": {"launch_argv": [sys.executable, "-c", _RECORDER, str(record), "$ROBOTAGENTBENCH_LAUNCH"],
+                        "options": {"camera_size": [48, 36]}},
+              "cameras": CAMERAS}
+    sim = RabScene(config, {"rab_launch": "${ROBOTAGENTBENCH_LAUNCH_DIR}/prepare_coffee.json"}, seed=0,
+                   log_path=tmp_path / "scene.log")
+    try:
+        assert record.read_text().split() == ["/launches/prepare_coffee.json"] * 2 + ["clean"]
+    finally:
+        sim.close()
+    without = {**config, "scene": {**config["scene"], "launch_argv": [sys.executable, "-m", SERVER]}}
+    with pytest.raises(ValueError, match="does not use \\$ROBOTAGENTBENCH_LAUNCH"):
+        RabScene(without, {"rab_launch": "/launches/prepare_coffee.json"}, seed=0)
+    sim = RabScene(config, {}, seed=0, log_path=tmp_path / "operator.log")   # no task launch: the operator's own
+    try:
+        assert record.read_text().split() == ["/the/operator's/own/launch.json"] * 2 + ["clean"]
+    finally:
+        sim.close()
+    from captain_harness.adapters.robotagentbench import scene as scene_module
+
+    assert scene_module._without_credentials({"CAPTAIN_API_KEY": "k", "HF_TOKEN": "t", "SECRET": "s", "xPassword": "p",
+                                              "PATH": "/bin", "ROBOTAGENTBENCH_ROOT": "/rab"}) == {"PATH": "/bin", "ROBOTAGENTBENCH_ROOT": "/rab"}
+    monkeypatch.delenv("ROBOTAGENTBENCH_LAUNCH")
+    with pytest.raises(ValueError, match="not set: \\$ROBOTAGENTBENCH_LAUNCH \\(the episode's prepared launch"):
+        RabScene(config, {}, seed=0)
+    harness_set = {**config, "scene": {**config["scene"], "launch_argv": [sys.executable, "-m", SERVER, "--out",
+                                                                           "$CAPTAIN_SCENE_OUTPUT"]}}
+    with pytest.raises(ValueError, match="not set: \\$CAPTAIN_SCENE_OUTPUT \\(set by the harness from scene.output\\)"):
+        RabScene(harness_set, {}, seed=0)                         # the config gives no scene.output
+    early = tmp_path / "early.log"
+    config["scene"]["launch_argv"] = [sys.executable, "-c", 'import sys; sys.stderr.write("a task-specific owner\\n"); sys.exit(2)']
+    with pytest.raises(RuntimeError, match="exited with code 2 before it listened:\\na task-specific owner"):
+        RabScene(config, {}, seed=0, log_path=early)             # a refusal says why, in the error the operator reads
+
+
+def test_the_scene_server_refuses_an_init_for_another_launch() -> None:
+    """The launch is fixed when the server starts. An init that names another one (an operator-started server, a config
+    without the placeholder) is refused with both names, instead of running an episode of the wrong initial state."""
+    from captain_harness.adapters.robotagentbench import scene_server
+
+    server = object.__new__(scene_server.SceneServer)
+    server.cameras, server.depth_enabled = {"head": "/World/Cameras/head"}, {"head": True}
+    saved = scene_server._OPTIONS.get("launch")
+    try:
+        scene_server._OPTIONS["launch"] = "/inputs/prepare_coffee.json"
+        server.configure({"launch": "/inputs/./prepare_coffee.json", "cameras": {}})
+        with pytest.raises(ValueError, match="admitted /inputs/prepare_coffee.json, but the harness asked for /inputs/b"):
+            server.configure({"launch": "/inputs/bake_bread.json", "cameras": {}})
+        server.configure({"launch": None, "cameras": {}})        # a scene that names none: nothing to compare
+    finally:
+        if saved is None:
+            scene_server._OPTIONS.pop("launch", None)
+        else:
+            scene_server._OPTIONS["launch"] = saved
+    assert scene_server._OPTIONS.get("launch") == saved
+
+
+@pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its routing")
+def test_the_scene_server_refuses_task_specific_tasks_before_the_handoff(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Eleven standalone tasks go to owners of their own. Said from the benchmark's routing, in the interpreter the
+    harness started, before the SDK is even looked for (a wrong --sdk-site would raise there instead of returning 2)."""
+    sys.path.append(str(Path(RAB_ROOT) / "src"))
+    try:
+        from captain_harness.adapters.robotagentbench import scene_server
+
+        launch = tmp_path / "launch.json"
+        common = ["--runtime", "r.json", "--sdk-site", str(tmp_path / "no-sdk-here"), "--launch", str(launch), "--output",
+                  str(tmp_path / "out"), "--lock-root", str(tmp_path / "lock"), "--gpu", "0", "--execute"]
+        monkeypatch.delenv(scene_server.HANDOFF_MARKER, raising=False)
+        for name in ("failure_recovery_sofa", "coffee_bag_interference", "spread_tablecloth"):
+            launch.write_text(json.dumps({"task_name": name}))
+            assert scene_server._specialized(launch) == 2
+        for name in ("prepare_coffee", "meal_tray_transfer"):
+            launch.write_text(json.dumps({"task_name": name}))
+            assert scene_server._specialized(launch) is None
+        launch.unlink()
+        assert scene_server._specialized(launch) == 2               # not a readable launch: said, not traced back
+        launch.write_text(json.dumps({"task_name": "failure_recovery_sofa"}))
+        assert scene_server.main(common) == 2 and "failure_recovery_sofa" in capsys.readouterr().err
+    finally:
+        sys.path.remove(str(Path(RAB_ROOT) / "src"))
 
 
 def test_facade_follows_the_trunk_through_the_opt_in_hook(tmp_path: Path) -> None:
@@ -817,3 +919,39 @@ def test_full_stack_builder_refuses_to_guess_the_gripper(tmp_path: Path) -> None
         build_robotagentbench_capx_episode(args, tmp_path / "episode", lambda line: None, services=object())
     assert "tcp_offset_local_m" in str(refused.value) and "gripper.max_width_m" in str(refused.value)
     assert not (tmp_path / "episode").exists()        # refused before any scene server was launched
+
+
+def test_the_first_run_smoke_script_runs_over_the_mock_scene(tmp_path: Path) -> None:
+    """scripts/rab_scene_smoke.py is the first GPU run's checklist as a program: what the scene states, a frame per
+    camera on disk, a hold, one arm motion, the hand read with the jaw open and shut, a base move, the result. Here it
+    runs against the double, and its calibration mode writes the file a benchmark run then loads."""
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "rab_scene_smoke.py"
+    spec = importlib.util.spec_from_file_location("rab_scene_smoke", script)
+    smoke = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(smoke)
+    out = tmp_path / "smoke"
+    assert smoke.main(["--config", str(_capx_config(tmp_path)), "--out", str(out), "--seed", "3"]) == 0
+    report = json.loads((out / "report.json").read_text())
+    assert report["init"]["control_steps_at_init"] == 0 and report["init"]["episode_id"] == "mock-scene-3"
+    assert report["hold"]["control_steps"] == 5 and report["hold"]["max_abs_joint_change_rad"] == 0.0
+    assert report["arm"]["error_m"] < 0.003 and report["base"]["moved_m"] == pytest.approx(0.075, abs=0.01)
+    assert report["hand"]["suggested"]["right"]["gripper.max_width_m"] == pytest.approx(0.08)
+    assert report["hand"]["suggested"]["right"]["gripper.fingertip_depth_m"] == pytest.approx(0.05)
+    assert report["hand"]["suggested"]["right"]["tcp_offset_local_m"] == pytest.approx([0.0, 0.0, 0.038])   # the gap's centre
+    assert report["hand"]["suggested"]["right"]["closing_axis_tcp"] == pytest.approx([1.0, 0.0, 0.0])
+    assert set(report["frames"]) == {"agentview", "robot0_eye_in_hand"}
+    assert all(Path(path).is_file() for frame in report["frames"].values() for path in frame["files"])
+    assert report["result"]["status"] == "running"
+
+    force = tmp_path / "force_calibration.json"
+    argv = ["--config", str(_capx_config(tmp_path)), "--out", str(tmp_path / "calibration"), "--seed", "3"]
+    assert smoke.main([*argv, "--calibrate", "--force-file", str(force)]) == 0
+    record = json.loads(force.read_text())
+    assert set(record["arms"]) == {"left", "right"} and record["arms"]["right"]["method"]
+    built = _capx_world(tmp_path, _capx_config(tmp_path, force_file=force))    # what a benchmark run then does with it
+    try:
+        assert built.env._driver.sim.state["control_index"] == 0 and "static calibration" in built.logs[0]
+    finally:
+        built.env.close()

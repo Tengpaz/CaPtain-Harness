@@ -11,6 +11,9 @@ task lists, protocol tools and scorers for these runs. The backends are part of 
 | SimplerEnv | `simplerenv_sim` | `adapters/simplerenv` | SimplerEnv @ eddb569 + ManiSkill2_real2sim @ ef7a4d4, SAPIEN 2.2.2 | WidowX 250s (Bridge); Google Robot also supported |
 | CaP-Bench | `capgym_{lift,stack,restack,nut,wipe}` | `adapters/capgym` | robosuite 1.4 in the LIBERO venv | Franka Panda |
 | RobotAgentBench (input adapter, in progress) | `robotagentbench` / `robotagentbench_mock` | `adapters/robotagentbench` | the benchmark's own bridge over JSONL (its worker needs Linux + Isaac Sim); `_mock`: a synthetic episode on a CPU | AgiBot G1 (mobile dual-arm) |
+| RobotAgentBench (the 22 CaP-X capabilities) | `robotagentbench_capx` | `adapters/robotagentbench` (scene server under the benchmark's Isaac Sim Python) | the benchmark's own Isaac Sim episode behind the harness's scene server | AgiBot G1 (mobile dual-arm) |
+
+RobotAgentBench is not one of the paper's four benchmarks; its two backends are later additions.
 
 The policy-facing side is identical to the LIBERO evaluation: the same `python` tool, the same 22 capabilities plus
 `finish()`, the same receipts, the same TASK.md (only the one-paragraph robot introduction, the relation line that depends
@@ -22,7 +25,7 @@ talks to the harness over a pipe; a MuJoCo kinematic twin built from the robot's
 ## Common setup
 
 1. Install the harness, the student Python and the perception services as in [`INSTALL.md`](../../INSTALL.md) (`<harness>` below is this repository's checkout).
-2. Harness interpreter for RoboTwin / RoboDojo / SimplerEnv (the twins need MuJoCo 3; CaP-Bench uses `.venv-libero`):
+2. Harness interpreter for RoboTwin / RoboDojo / SimplerEnv / RobotAgentBench (the twins need MuJoCo 3; CaP-Bench uses `.venv-libero`):
    ```bash
    python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requirements-transfer.txt
    ```
@@ -35,9 +38,12 @@ talks to the harness over a pipe; a MuJoCo kinematic twin built from the robot's
    ```
    `run_jobs.py` orders the jobs round-robin over tasks, skips finished episodes and retries infrastructure errors (they are
    never scored). `--limit N` runs a balanced prefix. A single episode is `eval/transfer/run_episode.sh <benchmark> <task.json> <out_root>`.
+   RobotAgentBench runs one episode at a time unless `--parallel` says otherwise: each holds a GPU.
 
 Budgets per episode: 60 model requests and 1,080 s of wall time (RoboTwin 2.0, SimplerEnv, CaP-Bench); 120 requests and
-3,600 s (RoboDojo, whose Isaac Sim ticks are slower). Every benchmark allows 150 physical actions and 600 tool calls.
+3,600 s (RoboDojo, whose Isaac Sim ticks are slower). Every benchmark allows 150 physical actions and 600 tool calls, except
+RobotAgentBench: there 200 model responses is the benchmark's own bound, and the wall time and the two budgets are the
+harness's own (`RAB_WALL_TIME`, `RAB_MAX_ACTIONS`, `RAB_MAX_TOOL_CALLS`; see the header of `run_episode.sh`).
 
 Benchmark config templates are in `configs/benchmarks/`; `run_episode.sh` renders them with this machine's paths
 (`eval/transfer/render_config.py`, environment variables listed below). Calibration profiles are in `configs/calibration/`.
@@ -46,8 +52,10 @@ Benchmark config templates are in `configs/benchmarks/`; `run_episode.sh` render
 
 CaPtain-Harness gives the agent the same kinds of measurements on every backend. Compared with the official observation
 of each benchmark, the agent additionally uses the following. It never receives object poses, the success predicate,
-task progress or any other simulator ground truth; these are read only host-side, for scoring. The RobotAgentBench rows describe an input adapter under construction: it
-has no task list or scorer in this directory yet; see [docs/harness.md](../../docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress).
+task progress or any other simulator ground truth; these are read only host-side, for scoring. The first RobotAgentBench
+row is an input adapter under construction with no task list here
+([docs/harness.md](../../docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress)); the second is the
+full stack, [below](#robotagentbench-the-22-cap-x-capabilities).
 
 | Benchmark | Official policy observation | Additionally used by CaPtain-Harness |
 |---|---|---|
@@ -55,7 +63,8 @@ has no task list or scorer in this directory yet; see [docs/harness.md](../../do
 | RoboDojo | 3 RGB cameras, joint and end-effector state, commanded gripper value | simulated depth images, camera intrinsics/extrinsics, a simulated wrist force/torque reading (PhysX joint-6 wrench; the X5 has no wrist sensor), measured gripper aperture, SAM3 + Molmo2-8B |
 | SimplerEnv | one RGB camera (with the real-image overlay in visual matching) | rendered depth and the intrinsics/extrinsics of the same camera, an added simulated wrist camera on the gripper (512x512, fovy 75 deg, RGB-D; not part of the official protocol), a wrist contact-force signal (contact impulses on the gripper links), SAM3 + Molmo2-8B |
 | CaP-Bench | one RGB-D camera (`robot0_robotview`) and, depending on the tier, privileged poses or perception APIs | the LIBERO harness inputs: head RGB-D at CaP-Gym's camera pose, the robosuite wrist camera, calibrated wrist force; no privileged poses |
-| RobotAgentBench | RGB from one head and two wrist cameras, the explored navigation map, measured robot state, instruction and public context | nothing beyond it: no depth, no camera calibration, no contact or force signal, no perception services. Contacts and force peaks go to a host-side safety probe only |
+| RobotAgentBench (`robotagentbench`) | RGB from one head and two wrist cameras, the explored navigation map, measured robot state, instruction and public context | nothing beyond it: no depth, no camera calibration, no contact or force signal, no perception services. Contacts and force peaks go to a host-side safety probe only |
+| RobotAgentBench (`robotagentbench_capx`) | the same | rendered depth (head and the primary arm's wrist), camera intrinsics/extrinsics, a wrist force read through the joint that carries each gripper, SAM3 + Molmo2-8B. Not given: the navigation map and the second wrist camera; the two frames are each camera's central square at 512x512 |
 
 ## RoboTwin 2.0
 
@@ -188,3 +197,42 @@ sentence; CaP-Gym's wrist flip (`qpos[6] -= pi` at reset) is disabled (`CAPGYM_W
 which is what CaP-Gym itself scores; strict = host and `finish()`. Paper (CaPtain-4B): Cube Lift 20/20 and Cube Stack 19/20
 on the final state; at the horizon Lift 100 and Stack 50, mean 75.0. Re-stack 7/20 (host), Nut 0/20, Wipe 0/20: Wipe needs
 a sustained press into the table, which the guarded motion primitives do not provide.
+
+## RobotAgentBench (the 22 CaP-X capabilities)
+
+The backend, its inputs beyond the official observation and the first run on a GPU machine are in
+[docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx). **Nothing on the GPU side
+has been run yet**: the task list and the scorer are wired and tested against the benchmark's own catalog and routing,
+and the whole stack is tested over a CPU double of the scene, but no episode has run in Isaac Sim.
+
+**Protocol.** The benchmark's unit of evaluation is one saved initial configuration (30 per task in its bank, 0.2.17),
+and it is not resampled: an episode is one *prepared launch*, which the benchmark's own tooling writes. The task list has
+one line per launch; a line's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` in the backend config for that
+episode. `robotagentbench/gen_tasks.py` writes the list from the checkout's catalog (read as text, nothing imported):
+the 34 standalone tasks less the 11 the benchmark routes to owners of their own (five failure-recovery, four
+atomic-coffee, two cloth tasks), which the scene server refuses before Isaac Sim starts. `standalone_23.jsonl` is its
+output, one launch per task under `$ROBOTAGENTBENCH_LAUNCH_DIR`; to run more configurations of a task, add lines with a
+distinct `name` and the same `rab_task_name`. The 23 OpenEnd scenarios are not listed.
+
+```bash
+python3 -I eval/transfer/robotagentbench/gen_tasks.py $ROBOTAGENTBENCH_ROOT > eval/transfer/robotagentbench/standalone_23.jsonl
+export ROBOTAGENTBENCH_LAUNCH_DIR=<the prepared launches> RAB_CONFIG=<the completed backend config>   # and the variables in the header of eval/transfer/run_episode.sh
+python3 eval/transfer/run_jobs.py robotagentbench eval/transfer/robotagentbench/standalone_23.jsonl --out runs/captain-4b/robotagentbench --limit 2
+python3 eval/transfer/run_jobs.py robotagentbench eval/transfer/robotagentbench/standalone_23.jsonl --out runs/captain-4b/robotagentbench
+python3 eval/transfer/summarize.py robotagentbench runs/captain-4b/robotagentbench
+```
+
+**Bounds.** 200 model responses (`--max-requests`), the benchmark's own bound for a coding-agent trial, and 600 control
+steps per motion (the benchmark's bound per tool call; a program with several motions can run longer here). The wall time
+(`RAB_WALL_TIME`, 3600 s) and the action and perception budgets (`RAB_MAX_ACTIONS`, `RAB_MAX_TOOL_CALLS`, 2000 each) are
+the harness's own; the benchmark sets none of the three.
+
+**Config.** `run_episode.sh` renders the backend config template once per run directory unless `RAB_CONFIG` names one
+the operator rendered and completed: the template carries no calibration number, and the builder refuses an episode on a
+config without them. The numbers and the static wrist-force calibration come from the first GPU run
+(`scripts/rab_scene_smoke.py`, [docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx)).
+
+**Scoring.** host = the benchmark's own success flag, read when the episode ended; strict = host and the agent's own
+`finish()`; ever = the flag after some action, latched. Per task (`rab_task_name`) and the mean over tasks; an episode
+whose flag was never read is counted under `_counts`, not as a failure. This backend's input set goes beyond the
+benchmark's official observation (the table above), so the report places no one against the benchmark's published agents.

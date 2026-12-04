@@ -1,30 +1,46 @@
 #!/usr/bin/env bash
 # One zero-shot transfer episode of a CaPtain model with the paper protocol.
 #
-#   eval/transfer/run_episode.sh <robotwin2|simplerenv|robodojo|capbench> <task.json> <out_root> [extra react_episode.py args ...]
+#   eval/transfer/run_episode.sh <robotwin2|simplerenv|robodojo|capbench|robotagentbench> <task.json> <out_root> [extra react_episode.py args ...]
 #
 # The model-side protocol is the LIBERO one (eval/run_episode.sh): T=1, top_p 1, thinking on, 64k-token window with
 # compaction at 60k, python-runtime/v1 tool contract, 150 physical actions, 600 tool calls. Budgets per benchmark:
 #   robotwin2, simplerenv, capbench: 60 model requests, 1080 s wall;   robodojo: 120 model requests, 3600 s wall.
+#   robotagentbench: the benchmark's own bounds for a coding-agent trial are 200 model responses (its Codex client's
+#   max_model_responses) and 600 control steps in one tool call (the suite caps each motion there). It sets no wall
+#   time and no budget of actions or perception calls, so RAB_WALL_TIME [3600], RAB_MAX_ACTIONS [2000] and
+#   RAB_MAX_TOOL_CALLS [2000] are the harness's own, sized not to bind before the 200 responses.
 #
 # Environment (defaults in brackets):
-#   CAPTAIN_TRANSFER_PYTHON harness interpreter for robotwin2/simplerenv/robodojo (Python 3.11, requirements-transfer.txt) [.venv-transfer]
+#   CAPTAIN_TRANSFER_PYTHON harness interpreter for robotwin2/simplerenv/robodojo/robotagentbench (Python 3.11, requirements-transfer.txt) [.venv-transfer]
 #   CAPTAIN_HARNESS / CAPTAIN_PYTHON (capbench) / STUDENT_PYTHON / POLICY_URL / POLICY_MODEL / SAM3_URL / MOLMO_URL / TEMP: as eval/run_episode.sh
 #   SIM_GPU          GPU index for the simulator process (SAPIEN / Isaac Sim / MuJoCo EGL)            [0]
 #   robotwin2:  ROBOTWIN_ROOT (RoboTwin checkout, patched), ROBOTWIN_PYTHON (its interpreter)
 #   simplerenv: SIMPLERENV_ROOT (SimplerEnv checkout), SIMPLERENV_PYTHON, [SIMPLERENV_EGL_VENDOR_FILE]
 #   robodojo:   ROBODOJO_ROOT (RoboDojo checkout), ROBODOJO_ENV_SH (script that activates RoboDojo's Isaac Sim env)
+#   robotagentbench: the suite's backend config (rendered once per out_root) names its own environment variables:
+#               ROBOTAGENTBENCH_PYTHON (the benchmark's Isaac Sim Python), ROBOTAGENTBENCH_RUNTIME, ROBOTAGENTBENCH_SDK_SITE,
+#               ROBOTAGENTBENCH_LOCK_ROOT, ROBOTAGENTBENCH_NATIVE_OUT, [ROBOTAGENTBENCH_GPU]. One episode is one prepared
+#               launch (one of the benchmark's saved initial configurations): the task JSON's rab_launch, e.g.
+#               "${ROBOTAGENTBENCH_LAUNCH_DIR}/prepare_coffee_e01.json", takes the place of the config's
+#               $ROBOTAGENTBENCH_LAUNCH for that episode, and --seed selects nothing on this backend. The benchmark's own
+#               directories (its checkout, its runtime, lock, output and launch directories) are hidden from the sandbox
+#               like the run directory: a launch holds the saved initial state, the output the benchmark's private result.
+#               [RAB_CONFIG]: the backend config, rendered and completed by hand (the calibration numbers and the force
+#               calibration file that scripts/rab_scene_smoke.py helps measure); without it the template is rendered once
+#               per out_root, and the builder refuses an episode on a config without the measurements.
 # The episode is written to <out_root>/<task name>/ (episode_result.json, driver/ transcript, server logs, host-only files).
 set -uo pipefail
-BENCH=${1:?benchmark: robotwin2|simplerenv|robodojo|capbench}; TASK=$(readlink -f "${2:?task.json}"); ROOT=${3:?out_root}; shift 3
+BENCH=${1:?benchmark: robotwin2|simplerenv|robodojo|capbench|robotagentbench}; TASK=$(readlink -f "${2:?task.json}"); ROOT=${3:?out_root}; shift 3
 H=${CAPTAIN_HARNESS:-$(cd "$(dirname "$0")/../.." && pwd)}
-# harness interpreter: CaP-Bench runs in the LIBERO venv (robosuite 1.4); the other three need MuJoCo 3 for the kinematic twins
+# harness interpreter: CaP-Bench runs in the LIBERO venv (robosuite 1.4); the other transfer benchmarks need MuJoCo 3 for the kinematic twins
 if [ "$BENCH" = capbench ]; then PY=${CAPTAIN_PYTHON:-$H/.venv-libero/bin/python}; else PY=${CAPTAIN_TRANSFER_PYTHON:-$H/.venv-transfer/bin/python}; fi
 : "${STUDENT_PYTHON:?set STUDENT_PYTHON to the sandboxed Python 3.11 interpreter (see INSTALL.md)}"
 NAME=$(basename "$TASK" .json)
 mkdir -p "$ROOT"
 GPU=${SIM_GPU:-0}
-CAP=60; WALL=1080; SUITE=; TASK_ID=0; SEED=0; EGL=(--egl-device 0); SERVER=()
+CAP=60; WALL=1080; SUITE=; TASK_ID=0; SEED=0; EGL=(--egl-device 0); SERVER=(); ACTIONS=150; CALLS=600
+HIDE=(--sandbox-hide "$ROOT")
 render() {  # render() <template> <name>: benchmark config with this machine's paths, once per out_root
   local dst="$ROOT/_config/$2.json"
   [ -s "$dst" ] || python3 "$H/eval/transfer/render_config.py" "$H/configs/benchmarks/$1" "$dst" >/dev/null || exit 2
@@ -49,6 +65,20 @@ case "$BENCH" in
     SEED=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["seed"])' "$TASK")
     EGL=(--egl-device "$GPU")
     export LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH:-$H/.libero-config} ;;
+  robotagentbench)
+    SUITE=robotagentbench_capx
+    # RAB_CONFIG: the config the operator rendered and completed (calibration numbers, force calibration file); else the
+    # template, rendered once per out_root, which has no measurements in it
+    if [ -n "${RAB_CONFIG:-}" ]; then CFG=$(readlink -f "${RAB_CONFIG:?}") || exit 2
+    else CFG=$(render robotagentbench_g1_capx.json robotagentbench_capx) || exit 2; fi
+    CAP=200; WALL=${RAB_WALL_TIME:-3600}; ACTIONS=${RAB_MAX_ACTIONS:-2000}; CALLS=${RAB_MAX_TOOL_CALLS:-2000}; EGL=()
+    export ROBOTAGENTBENCH_GPU=$GPU      # CAP is the benchmark's bound; WALL, ACTIONS and CALLS are the harness's own
+    export CAPTAIN_HARNESS=$H            # the template launches the harness's scene_server.py from this checkout
+    for name in ROBOTAGENTBENCH_ROOT ROBOTAGENTBENCH_RUNTIME ROBOTAGENTBENCH_LOCK_ROOT ROBOTAGENTBENCH_NATIVE_OUT \
+                ROBOTAGENTBENCH_LAUNCH_DIR; do
+      [ -d "${!name:-}" ] && HIDE+=(--sandbox-hide "${!name}")    # the benchmark's tree, as the run directory
+    done
+    SERVER=(--server-arg=--rab-config "--server-arg=$CFG" --server-arg=--rab-task "--server-arg=$TASK") ;;
   *) echo "unknown benchmark $BENCH" >&2; exit 2 ;;
 esac
 OUT=$ROOT/$NAME
@@ -57,9 +87,9 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-
 exec "$PY" "$H/scripts/react_episode.py" --suite "$SUITE" --task-id "$TASK_ID" --seed "$SEED" \
   --model "${POLICY_MODEL:-captain-4b}" --api chat --auth none --endpoint "${POLICY_URL:-http://127.0.0.1:8600/v1}" --profile captain \
   --output-dir "$OUT" --root "$H" --mujoco-gl egl "${EGL[@]}" \
-  --small-context-window 65536 --max-output-tokens 4096 --max-images 12 --wall-time "$WALL" --grace-s 60 --max-actions 150 \
-  --max-tool-calls 600 --max-requests "$CAP" --sam3-url "${SAM3_URL:-http://127.0.0.1:8114}" --molmo-url "${MOLMO_URL:-http://127.0.0.1:8122/v1}" \
+  --small-context-window 65536 --max-output-tokens 4096 --max-images 12 --wall-time "$WALL" --grace-s 60 --max-actions "$ACTIONS" \
+  --max-tool-calls "$CALLS" --max-requests "$CAP" --sam3-url "${SAM3_URL:-http://127.0.0.1:8114}" --molmo-url "${MOLMO_URL:-http://127.0.0.1:8122/v1}" \
   --runtime-tool-contract python-runtime/v1 --inline-task --enable-thinking on --context-strategy window --context-limit 60000 \
   --keep-recent-tokens 16000 --tool-output-tokens 4000 --spill-tool-output --context-hard-limit 65536 \
-  --student-python "$STUDENT_PYTHON" --sandbox-hide "$ROOT" --temperature "${TEMP:-1.0}" --top-p 1.0 \
+  --student-python "$STUDENT_PYTHON" "${HIDE[@]}" --temperature "${TEMP:-1.0}" --top-p 1.0 \
   "${SERVER[@]}" --server-arg=--contact-detector --server-arg=residual --server-arg=--contact-calibration "$@"

@@ -5,6 +5,7 @@
     python3 eval/transfer/run_jobs.py simplerenv eval/transfer/simplerenv/bridge_vm_96.jsonl --out runs/captain-4b/simplerenv
     python3 eval/transfer/run_jobs.py robodojo   eval/transfer/robodojo/official_2100.jsonl  --out runs/captain-4b/robodojo
     python3 eval/transfer/run_jobs.py capbench   eval/transfer/capbench/capbench_5x20.jsonl  --out runs/captain-4b/capbench
+    python3 eval/transfer/run_jobs.py robotagentbench eval/transfer/robotagentbench/standalone_23.jsonl --out runs/captain-4b/robotagentbench
 
 TASKS is either a .jsonl file (one task object per line; `name` is the episode directory name) or a directory of task
 .json files (the RoboTwin task files written by eval/transfer/robotwin2/build_official_tasks.py). Each task becomes one
@@ -12,6 +13,8 @@ call of eval/transfer/run_episode.sh. Jobs are ordered round-robin over tasks (e
 interrupted run is balanced. Episodes that already have episode_result.json are skipped; episodes that end with
 termination_reason "infrastructure_error" are moved aside and retried up to --retry-infra times and never count as
 policy failures. The environment of run_episode.sh (POLICY_URL, STUDENT_PYTHON, SIM_GPU, benchmark paths) is passed through.
+robotagentbench: one episode is one prepared launch (the task's rab_launch), and each holds a GPU from minutes of
+Isaac Sim start-up to the end of the episode, so episodes run one at a time unless --parallel says otherwise.
 """
 from __future__ import annotations
 
@@ -28,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BENCHMARKS = ("robotwin2", "simplerenv", "robodojo", "capbench")
+BENCHMARKS = ("robotwin2", "simplerenv", "robodojo", "capbench", "robotagentbench")
 
 
 def task_name(bench: str, task: dict) -> str:
@@ -40,6 +43,8 @@ def task_name(bench: str, task: dict) -> str:
         return str(task["episode_key"])
     if bench == "robodojo":
         return f"{task['robodojo_task']}_L{task['layout_id']}"
+    if bench == "robotagentbench":      # no suffix to strip: the harness's seed selects nothing on this backend
+        return str(task["rab_task_name"])
     return f"{task['suite']}_0_seed-{task['seed']}"
 
 
@@ -50,6 +55,8 @@ def group_of(bench: str, task: dict) -> str:
         return f"{task['setting']}/{task['group']}"
     if bench == "robodojo":
         return str(task["robodojo_task"])
+    if bench == "robotagentbench":
+        return str(task["rab_task_name"])
     return str(task["suite"])
 
 
@@ -83,12 +90,15 @@ def main() -> int:
     p.add_argument("benchmark", choices=BENCHMARKS)
     p.add_argument("tasks", type=Path)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--parallel", type=int, default=8, help="episodes in flight (each needs a simulator process and ~1 CPU core)")
+    p.add_argument("--parallel", type=int, default=None,
+                   help="episodes in flight (each needs a simulator process and ~1 CPU core) [8; robotagentbench: 1, a GPU each]")
     p.add_argument("--launch-interval", type=float, default=20.0, help="seconds between launches (simulator start-up bursts)")
     p.add_argument("--retry-infra", type=int, default=2)
     p.add_argument("--limit", type=int, default=None, help="only the first N jobs of the round-robin order (smoke test / milestone)")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
+    if args.parallel is None:
+        args.parallel = 1 if args.benchmark == "robotagentbench" else 8
 
     jobs = load_tasks(args.benchmark, args.tasks)[: args.limit]
     args.out.mkdir(parents=True, exist_ok=True)

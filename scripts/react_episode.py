@@ -437,6 +437,7 @@ def main() -> int:
         "termination_reason": termination,
         "host_final_success": success,
         "host_success_ever": server_result.get("host_success_ever"),
+        "finalize_error": server_result.get("finalize_error"),      # set: the flag above was never read
         "first_success_step": server_result.get("first_success_step"),
         "agent_finished": agent_finished,
         "false_finish": bool(agent_finished and success is False),

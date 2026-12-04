@@ -638,6 +638,7 @@ def test_private_result_of_a_closed_bridge_stays_on_the_host() -> None:
 
 
 RAB_ROOT = os.environ.get("ROBOTAGENTBENCH_ROOT")
+sys.dont_write_bytecode = True     # the benchmark's checkout is read-only: importing its modules writes nothing into it
 
 
 @pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to run its real bridge")

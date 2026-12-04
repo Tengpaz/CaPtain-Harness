@@ -45,6 +45,9 @@ HERE = Path(__file__).resolve().parent
 HANDOFF_MARKER = "ROBOTAGENTBENCH_MODEL_EXAMPLE_NATIVE_HANDOFF"
 ROBOT_DIR_ENV = "CAPTAIN_SCENE_ROBOT_DIR"
 BASE_LINK = "/World/Robot/base_link"
+# the benchmark's own finger-pad meshes (its grasp evidence and its pad-contact reader use the same links)
+PAD_MESH = "/World/Robot/gripper_{side}_{part}_link4/collisions/{part}_link4/mesh"
+TCP_LINK = "/World/Robot/gripper_{side}_center_link"
 WRIST_LINK = {"left": "gripper_l_base_link", "right": "gripper_r_base_link"}
 TRUNK = ("idx01_body_joint1", "idx02_body_joint2", "idx11_head_joint1", "idx12_head_joint2")
 _OPTIONS: dict[str, Any] = {}
@@ -124,6 +127,11 @@ class SceneServer:
             self.depth[name] = annotator
 
     def configure(self, init: Mapping[str, Any]) -> None:
+        asked, admitted = init.get("launch"), _OPTIONS.get("launch")
+        if asked and admitted and os.path.normpath(str(asked)) != os.path.normpath(admitted):
+            raise ValueError(f"this scene server admitted {admitted}, but the harness asked for {asked}: a server "
+                             "runs the one launch it was started with (scene.launch_argv names $ROBOTAGENTBENCH_LAUNCH; "
+                             "a task's rab_launch takes its place for its episode)")
         for name, camera in (init.get("cameras") or {}).items():
             if name not in self.cameras:
                 raise ValueError(f"the scene has {', '.join(self.cameras)}, not {name!r}")
@@ -152,6 +160,7 @@ class SceneServer:
                           "self_primitives": dict(model.self_primitives) if model.self_primitives else None},
                 "limits": {name: list(self.driver.limits[name]) for name in self.order},
                 "base_limits": {"max_abs": list(spec["max_abs"]), "max_acceleration": list(spec["max_acceleration"])},
+                "hand": self.hand_geometry(),
                 "cameras": {name: {"depth": self.depth_enabled[name], **self._calibration(path, self.resolutions[name])}
                             for name, path in self.cameras.items()},
                 "state": self.state()}
@@ -344,6 +353,55 @@ class SceneServer:
         optical_world = camera_world @ np.diag([1.0, -1.0, -1.0, 1.0])   # a USD camera looks down -z with +y up
         return {"intrinsics": intrinsics, "optical_in_robot_base": np.linalg.inv(base_world) @ optical_world}
 
+    def hand_geometry(self) -> dict[str, Any] | None:
+        """Both hands' finger pads read off the stage, in each hand's TCP frame: where the pads are, how far apart at the
+        jaw's present opening, and which TCP axis they close along. Host-only. Nothing here is verified before the first
+        GPU run; the operator takes the calibration's tcp_offset_local_m, gripper.max_width_m and gripper.fingertip_depth_m
+        from it (scripts/rab_scene_smoke.py reads the hand with the jaw open and shut and suggests the three), and checks
+        the closing axis against the twin's (the TCP's x)."""
+        if self.stage is None:
+            return None
+        np = self.np
+        from pxr import Usd, UsdGeom
+
+        try:
+            boxes = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render,
+                                                               UsdGeom.Tokens.guide])
+            measured = self.driver.read_joints()
+            hands = {}
+            for side, arm in (("l", "left"), ("r", "right")):
+                tcp = self.stage.GetPrimAtPath(TCP_LINK.format(side=side))
+                if not tcp:
+                    continue
+                tcp_from_world = np.linalg.inv(self._world(UsdGeom.XformCache(), tcp))
+                pads = {}
+                for part in ("inner", "outer"):
+                    prim = self.stage.GetPrimAtPath(PAD_MESH.format(side=side, part=part))
+                    if not prim:
+                        continue
+                    bound = boxes.ComputeWorldBound(prim).ComputeAlignedRange()
+                    corners = np.array([[x, y, z, 1.0] for x in (bound.GetMin()[0], bound.GetMax()[0])
+                                        for y in (bound.GetMin()[1], bound.GetMax()[1])
+                                        for z in (bound.GetMin()[2], bound.GetMax()[2])])
+                    local = (corners @ tcp_from_world.T)[:, :3]        # the world box's corners, in the TCP frame
+                    pads[part] = {"centre_tcp_m": local.mean(axis=0).tolist(), "min_tcp_m": local.min(axis=0).tolist(),
+                                  "max_tcp_m": local.max(axis=0).tolist()}
+                if set(pads) != {"inner", "outer"}:
+                    continue
+                axis = np.asarray(pads["outer"]["centre_tcp_m"]) - np.asarray(pads["inner"]["centre_tcp_m"])
+                separation = float(np.linalg.norm(axis))
+                jaw = self.jaws[arm]
+                low, high = self.driver.limits[jaw]
+                hands[arm] = {
+                    "jaw_open_fraction": float((measured[jaw] - low) / (high - low)), "pads": pads,
+                    "closing_axis_tcp": (axis / separation).tolist() if separation > 1e-6 else None,
+                    "pad_separation_m": separation,
+                    "basis": "world-aligned bounds of the benchmark's pad meshes, corners in the TCP frame (conservative)"}
+            return hands or None
+        except Exception as exc:  # noqa: BLE001 - a reading the operator can do without; say so, do not fail the episode
+            sys.stderr.write(f"scene_server: hand geometry unavailable ({type(exc).__name__}: {exc})\n")
+            return None
+
     @staticmethod
     def _world(cache, prim) -> Any:
         import numpy as np
@@ -377,6 +435,8 @@ class SceneServer:
             return self.result()
         if command == "objects":
             return self.objects()
+        if command == "hand":
+            return self.hand_geometry()
         if command == "close":
             self.host.close()
             return self.result()
@@ -425,6 +485,26 @@ def _handoff(args, site: Path, usd: Path, physx: Path, package_root: Path) -> in
     raise RuntimeError("the dedicated native handoff unexpectedly returned")
 
 
+def _specialized(launch: Path) -> int | None:
+    """The benchmark routes eleven tasks of its standalone catalog to owners of their own, which keep their own line
+    loop (five failure-recovery tasks, four atomic-coffee tasks, the two cloth tasks): this server's replacement never
+    runs for them. Say so before minutes of simulator start-up, from the benchmark's own routing, not a list here."""
+    from robotagentbench.simulation.cloth_binding import TASK_NAMES as CLOTH_TASKS
+    from robotagentbench.simulation.original_backend import ATOMIC_COFFEE_TASKS, RECOVERY_TASKS
+
+    try:
+        name = json.loads(launch.read_text(encoding="utf-8")).get("task_name")
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"scene_server: {launch} is not a readable prepared launch ({type(exc).__name__}: {exc})\n")
+        return 2
+    if name in set(RECOVERY_TASKS) | set(ATOMIC_COFFEE_TASKS) | set(CLOTH_TASKS):
+        sys.stderr.write(f"{launch}: task {name!r} runs on one of the benchmark's task-specific owners, which keep "
+                         "their own line loop; this scene server serves the tasks that go through the benchmark's "
+                         "generic native execution\n")
+        return 2
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RobotAgentBench scene server for CaPtain-Harness",
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -447,11 +527,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                          indent=2))
         return 0
     _OPTIONS["wrist_force"] = args.wrist_force
+    _OPTIONS["launch"] = str(args.launch)     # what `init` is checked against: one server, one admitted launch
     if args.robot_dir is not None:
         os.environ[ROBOT_DIR_ENV] = str(Path(args.robot_dir).resolve())
     import robotagentbench
     from robotagentbench.example import sdk_paths
 
+    if os.environ.get(HANDOFF_MARKER) is None:     # the first interpreter only: refuse a task this server cannot serve
+        refused = _specialized(args.launch)
+        if refused is not None:
+            return refused
     site, usd, physx = sdk_paths(args.sdk_site)
     if os.environ.get(HANDOFF_MARKER) != str(site):
         return _handoff(args, site, usd, physx, Path(robotagentbench.__file__).resolve().parents[1])

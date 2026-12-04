@@ -140,6 +140,7 @@ These hooks are used by the RL trainer of [CaPtain](https://github.com/waltsteph
 
 ```bash
 .venv-libero/bin/python -m pytest -q tests/test_react_*.py tests/test_server_env_server.py tests/test_import_boundaries.py tests/test_transfer_wiring.py tests/test_robotagentbench_adapter.py   # driver + server + transfer wiring + RobotAgentBench adapter, seconds
+.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py        # the 22 capabilities over the RobotAgentBench scene double, seconds
 MUJOCO_GL=osmesa .venv-libero/bin/python -m pytest -q                                                                          # everything, ~20 min CPU
 ```
 
@@ -170,6 +171,7 @@ Some adapter tests in the full suite have long-standing failures that already ex
 | `capgym_{lift,stack,restack,nut,wipe}` | `adapters/capgym` | CaP-Bench tasks rebuilt in robosuite 1.4 |
 | `hardware_real` | `adapters/hardware` | a real robot arm through a user-supplied driver |
 | `robotagentbench` / `robotagentbench_mock` | `adapters/robotagentbench` | RobotAgentBench input adapter: a real source's suite, and the synthetic CPU episode (below) |
+| `robotagentbench_capx` | `adapters/robotagentbench` (scene server under the benchmark's Isaac Sim Python) | RobotAgentBench with the 22 CaP-X capabilities ([below](#robotagentbench-the-full-stack-robotagentbench_capx)) |
 
 The transfer benchmarks, their install steps, official protocol settings and the extra inputs the harness uses on each
 of them are described in [`eval/transfer/README.md`](../eval/transfer/README.md).
@@ -278,7 +280,8 @@ ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench python -m pytest -q tests/test_rob
   images that react to actions, the physics, the tasks and their scores. On the harness side only `worker.argv` changes.
 - Not offered by the benchmark's agent-facing interface at all, with or without a simulator: depth, camera intrinsics and
   extrinsics, a wrist contact or force signal, and perception services (SAM3, Molmo). The 22-capability CaP-X stack
-  uses all four; the seven capabilities here use none.
+  uses all four; the seven capabilities here use none. The full stack below gets them from inside the benchmark's own
+  process, as declared extra inputs.
 
 **Not done, or not verified.**
 - The benchmark's bridge has not been launched from the harness (no GPU machine here): `worker.argv` is a placeholder in
@@ -286,8 +289,8 @@ ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench python -m pytest -q tests/test_rob
   bridge in-process only.
 - `move_to` needs a pose solver on the source side (`solve_eef`); the mock has a toy one. The benchmark's own solver
   (starter IK on its embedded G1 kinematics; `mujoco` + `mink`) is not wired in.
-- The 22-capability CaP-X stack (`CapXXR1EnvironmentAdapter`, with its RGB-D, wrist-force and perception inputs) is not
-  bound to this backend.
+- The 22-capability CaP-X stack is a second backend of its own, [`robotagentbench_capx`](#robotagentbench-the-full-stack-robotagentbench_capx),
+  with its own scene server; it does not go through this bridge.
 - The host-only safety channels (contacts, force peaks, toppled or dropped objects, disturbances) have no source on the
   real bridge: the benchmark's public observation carries none, and its bridge reports the task result once, at `close`.
   The mock exercises them.
@@ -295,6 +298,164 @@ ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench python -m pytest -q tests/test_rob
 - **The model-visible text differs from the released template.** TASK.md on this backend has its own intro, observation
   bullet, judging note and physical-tool list (opt-in overrides in `task_markdown.py`; the default rendering is unchanged
   and a hash in the tests pins it). CaPtain-4B / CaPtain-4B-SFT are off-distribution here.
+
+## RobotAgentBench, the full stack (`robotagentbench_capx`)
+
+The second RobotAgentBench backend. CaPtain takes the place the benchmark gives to a coding agent (the niche of its
+Codex worker: Planner, Executor and Verifier in one loop) and acts with the **22 CaP-X capabilities plus `navigate`** and
+`finish()`. The episode stays the benchmark's: a launch its own tooling prepared (one of its saved initial
+configurations), its session, scoring, no-progress timeouts, report and shutdown. The harness replaces one thing inside
+the benchmark's own worker, the agent-facing line loop that `execute_native` runs at the end. The replacement drives the
+same admitted session one 20 Hz control interval at a time and serves the scene over a loopback socket to the harness,
+where each arm is an `XR1FacadeEnv` over a MuJoCo twin, as on RoboTwin 2.0 and RoboDojo. **The GPU side has never been
+run** (no GPU machine here); the CPU double runs the whole stack.
+
+| Module | Role |
+|---|---|
+| `scene_server.py` | GPU side, under the benchmark's Isaac Sim Python: admits the launch as the benchmark's `native_worker.execute` does, replaces `serve`, renders RGB-D with the calibration at a control boundary, reads a wrist force and the hands' pads |
+| `scene_loop.py`, `scene.py` | the line loop (token, `init`, one reply per command) and its client `RabScene`: launches the server, resolves the episode's variables, refuses an unset one and a server that ends before it listens |
+| `mock_scene_server.py` | the CPU double: the same lines over a synthetic scene with a ray-cast RGB-D renderer |
+| `sim_driver.py` | `ArmDriver`, the facade's driver protocol over the scene, and `fit_frame` (the stack's 512×512 square with exact intrinsics) |
+| `kinematics.py`, `twin.py`, `scripts/rab_export_robot_model.py` | the benchmark's public robot model, read at run time from `ROBOTAGENTBENCH_ROOT` (never vendored: its GenieSim resources are CC BY-NC-SA 4.0), and one arm's MuJoCo twin with the stack's finger convention |
+| `capx_environment.py` | `CapXRobotAgentBenchEnvironmentAdapter`: the RoboTwin CaP-X adapter plus `navigate`, the trunk held where it was measured, a static wrist-force calibration |
+| `capx_episode.py` | the env-server builder: refuses an unmeasured calibration and misnamed cameras before any scene starts |
+| `scripts/rab_scene_smoke.py` | the first run on a GPU machine as a program (below) |
+| `configs/benchmarks/robotagentbench_g1_capx.json` | the backend config template |
+| `eval/transfer/robotagentbench/` | the task list, its generator, and the scorer ([`eval/transfer/README.md`](../eval/transfer/README.md)) |
+
+**What the agent gets beyond the benchmark's official policy observation.** A run on this backend is a run *with these
+inputs* and is not comparable with the benchmark's RGB-only agents:
+
+| Input | Where it comes from | The official observation |
+|---|---|---|
+| depth, both cameras | a second render pass with `distance_to_image_plane` on the benchmark's own camera prims | RGB only |
+| camera intrinsics, and each camera's pose in `robot_base` | focal length and apertures of the camera prims, the camera and `base_link` world poses read from the stage | no calibration |
+| a wrist force per arm | the force through the joint that carries each gripper base (`get_link_incoming_joint_force`), in `robot_base` | no contact or force signal |
+| SAM3 and Molmo2-8B | the harness's perception services (`segment`, `point`, …) | none |
+
+`navigate` is not on that list: it maps the base forward velocity and yaw rate of the benchmark's own action interface.
+What the official observation has and this backend does **not** give: the explored navigation map, the second wrist
+camera, and the full camera frames. The cameras are the stack's two, `agentview` (the head camera) and
+`robot0_eye_in_hand` (the primary arm's wrist camera), each the central square of the official frame at 512×512 with
+intrinsics that match the crop and the resize exactly, because the stack's model-visible text names exactly these two
+cameras and its LIBERO backend fixes that size. The robot's kinematics come from the benchmark's public robot model and
+the hand's geometry from the operator's measurements (below): robot properties, not task state. Hidden state is where it
+is on every backend: the benchmark's private result and the hand readings are written host-side only, and the episode
+directory is hidden from the sandbox. `eval/transfer/run_episode.sh` hides the benchmark's own directories from the
+sandbox as well (its checkout, runtime, lock, output and launch directories: a launch holds the saved initial state,
+the output the benchmark's private result), and the scene server, which runs the benchmark's code, gets the harness's
+environment without its credentials. **The model-visible text differs from the released template** (TASK.md's intro,
+frame and physical-tool list), so the released CaPtain-4B checkpoints are off-distribution here.
+
+**One episode is one prepared launch.** The benchmark's initial state is a saved configuration (30 per task in its bank)
+inside a launch that its own tooling prepares; nothing is resampled, and the harness's `--seed` is recorded and selects
+nothing. `scene.launch_argv` names the launch; a task's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` for that
+episode, so one rendered config serves a task list. The scene server refuses an `init` that names another launch, and it
+refuses, before Isaac Sim starts, the eleven standalone tasks the benchmark routes to owners of their own (five
+failure-recovery, four atomic-coffee and two cloth tasks), which keep their own line loop.
+`eval/transfer/robotagentbench/standalone_23.jsonl` holds the other 23. The 23 OpenEnd scenarios go through the generic
+path too; nothing has run one.
+
+**The bounds of the benchmark's coding-agent trial, and where each lives here.**
+
+| The benchmark's bound | On this backend |
+|---|---|
+| 200 model responses (`max_model_responses` of its Codex client) | `--max-requests 200` (`eval/transfer/run_episode.sh`) |
+| 600 control steps in one tool call | `control.max_steps_per_call` caps each motion; a program with several motions can run longer than the benchmark allows |
+| no wall time | `RAB_WALL_TIME` (3600 s): the harness's own |
+| no budget of actions or perception calls | `RAB_MAX_ACTIONS`, `RAB_MAX_TOOL_CALLS` (2000 each): the harness's own, sized not to bind |
+| session no-progress timeouts | the benchmark's own session, driven as its bridge drives it |
+
+The broker's other limits (60 s, 16 rejections and 1 MB of output per tool call) belong to the harness sandbox here and
+are not mapped one to one.
+
+**The twin's assumptions.** EEF = the benchmark's TCP (`gripper_{side}_center_link`, from its public robot contract): z
+towards the finger tips, x closing. Two fingers slide apart from the centre line, each by half of `gripper.max_width_m`,
+so that the facade reads the jaw's opening as the stack's open fraction; the pair is excluded from self-collision, as on
+the other twins. The trunk (torso lift, waist, head) is never commanded: the twin follows its measured joints, and the
+stack's detached planning model holds them where the adapter measured them. The public robot model has no hand, so the
+benchmark's own task code is the reference for its axes ("native jaw closing axis (hand X)", "extend toward the finger
+tips (+hand Z)").
+
+**What the operator measures on the GPU machine.** The benchmark publishes the jaw in joint radians only. The builder
+refuses to start without three numbers under `calibration` in the backend config, and guesses nothing:
+
+| Number | Meaning | From the smoke run's `hand` step |
+|---|---|---|
+| `tcp_offset_local_m` | the grasp centre in the TCP frame, where a held object sits | midway between the two pads, at the middle of the length they share |
+| `gripper.max_width_m` | the clear opening between the pads with the jaw fully open | pad separation minus pad thickness |
+| `gripper.fingertip_depth_m` | how far the pads reach beyond the TCP along the approach axis | the pads' farthest point |
+
+and one check that is no number: the closing axis read off the pads has to be the TCP's x. If it is not, the twin's
+convention does not fit the hand and the code has to change; no config value repairs it.
+
+**The first run on a GPU machine.** In this order; every step stops at the first refusal and says whose it is. One
+config file, rendered by hand once and then completed, serves the smoke run, the calibration and every episode
+(`RAB_CONFIG`); `run_episode.sh` would otherwise render the template, which has no measurements in it.
+
+```bash
+export ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench ROBOTAGENTBENCH_PYTHON=<its Isaac Sim Python> \
+       ROBOTAGENTBENCH_RUNTIME=<its runtime workspace, the directory holding runtime.json> \
+       ROBOTAGENTBENCH_SDK_SITE=<its Isaac Sim site-packages> \
+       ROBOTAGENTBENCH_LOCK_ROOT=<its GPU lock directory> ROBOTAGENTBENCH_NATIVE_OUT=<fresh, inside its workspace> \
+       ROBOTAGENTBENCH_LAUNCH_DIR=<where its prepared launches are> ROBOTAGENTBENCH_GPU=0 CAPTAIN_HARNESS=$PWD
+export RAB_CONFIG=$PWD/runs/rab/config.json
+mkdir -p runs/rab
+python3 eval/transfer/render_config.py configs/benchmarks/robotagentbench_g1_capx.json "$RAB_CONFIG"
+.venv-transfer/bin/python scripts/rab_scene_smoke.py --config "$RAB_CONFIG" --out runs/rab/smoke --task <task.json>
+.venv-transfer/bin/python scripts/rab_scene_smoke.py --config "$RAB_CONFIG" --out runs/rab/calibrate --task <task.json> \
+       --calibrate --force-file runs/rab/force_calibration.json                   # step 3
+```
+
+1. **Smoke run.** Needs no calibration number; `<task.json>` names the episode's launch (`rab_launch`). What each step
+   has to establish:
+   - `init`: `hand_at_init` is a reading, not `null` (`scene/scene_server.log` under `--out` says why otherwise).
+     `control_steps_at_init` is what the benchmark's own start-up spent (0 on the double); the stack adds none, and the
+     log line of every episode repeats `control_steps_at_first_call`.
+   - `frames`: PNG and depth on disk for both cameras, 512×512, depth valid where the room is; **the intrinsics against a
+     point you know**: a marker at a measured position has to land on the pixel that `intrinsics` and
+     `optical_in_robot_base` say. If the log warns that a camera's aperture aspect differs from its image aspect, the
+     renderer may keep one field of view and fit the other; this check says which, and `_calibration` has to follow.
+   - `hold`: nothing commanded, five intervals; the joints stay; **the wrist force reads near zero without contact**.
+     The stack's release and contact guards are built on that: `release` succeeds only on a measured drop of the force,
+     so with `--wrist-force none` every `release` reports `controller_rejected` (the jaw still opens).
+   - `arm`: one arm 2 cm along base +x; the error between the asked and the measured TCP. The guarded motion tools stop
+     on a tracking error, so a drive that lags limits the step they may take.
+   - `hand`: the closing axis, and the three suggested numbers.
+   - `base`: about 7.5 cm, at rest when the move ends.
+   - `result`: the benchmark's private result.
+2. **The three numbers** into `calibration` in `$RAB_CONFIG`.
+3. **Calibrate**, on a throwaway episode: the stack's own per-episode wrist-force calibration, kept as the static file.
+   Put its path into `control.force_calibration_file` of `$RAB_CONFIG`. Without it every episode would calibrate by
+   moving both arms before the agent's first call, which a benchmark run must not do.
+4. **One episode**: `eval/transfer/run_episode.sh robotagentbench <task.json> runs/rab-first` (the environment of
+   `eval/run_episode.sh`: `STUDENT_PYTHON`, `POLICY_URL`, `POLICY_MODEL`, `SAM3_URL`, `MOLMO_URL`), then read
+   `episode_result.json`, `driver/transcript.jsonl` and `robotagentbench/scene_server.log` of the episode directory.
+5. **The task list**: `python3 eval/transfer/run_jobs.py robotagentbench eval/transfer/robotagentbench/standalone_23.jsonl --out runs/captain-4b/robotagentbench --limit 2`,
+   then without `--limit`. One episode at a time: each holds a GPU from minutes of Isaac Sim start-up to its end.
+
+`ROBOTAGENTBENCH_PYTHON` is the command that starts the scene server: the benchmark's Isaac Sim Python on that machine,
+or a wrapper that runs it in the benchmark's container. The server's paths (`--launch`, `--output`, `--lock-root`) are
+then the container's, and the harness's socket has to reach it (the port is a published loopback one, the token travels
+in the environment). Not tried.
+
+**Checked on a CPU.**
+
+```bash
+.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py                                       # the stack over the double: every capability once, seconds
+ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py    # and over the benchmark's real G1 kinematics
+```
+
+**Not verified, or not done.**
+- Everything Isaac-bound in `scene_server.py` has never been run: the depth annotator's array shape, the intrinsics
+  against Kit's aperture policy, the frame and the free-motion baseline of the wrist-force read-back, the hand reading
+  (its bounding-box purposes), and that a second render pass leaves the benchmark's own capture unchanged.
+- The scene server inside the benchmark's Docker image, the harness's directory mounted: not tried.
+- No model has run on it: neither a GPT trial nor a CaPtain checkpoint. The Linux sandbox (bwrap) was not exercised on
+  this backend.
+- The eleven tasks on owners of their own and the 23 OpenEnd scenarios are not served.
+- `track_target` and `compare_object_observations` need OpenCV (`requirements-transfer.txt` declares it); they were not
+  run here.
 
 ## Hardware backend (real robots)
 

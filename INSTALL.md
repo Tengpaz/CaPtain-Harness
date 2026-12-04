@@ -212,6 +212,32 @@ python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requireme
   explored navigation map, measured joints and base state, the instruction and the public context. No depth, no
   camera calibration, no contact or force signal, no perception services.
 
+### RobotAgentBench (the 22 CaP-X capabilities)
+
+- **Environment.** `.venv-transfer` (MuJoCo 3 for the twins; OpenCV, which it declares, for `track_target` and
+  `compare_object_observations`) and the perception services, as for the other transfer benchmarks. The benchmark's own
+  native environment as its README installs it (Linux x86_64, Docker, the NVIDIA Container Toolkit, an Isaac
+  Sim-compatible GPU, its asset release and configuration bank): its Isaac Sim episode runs there unchanged. The scene
+  server (`adapters/robotagentbench/scene_server.py`) runs inside that environment, under the benchmark's Isaac Sim
+  Python, and needs nothing beyond the benchmark's pinned native profile (numpy 1.26, Pillow 11.3; the rest is Isaac
+  Sim's own). A checkout of the benchmark is read at run time for its public robot model (`ROBOTAGENTBENCH_ROOT`);
+  nothing of it is vendored (its GenieSim robot resources are CC BY-NC-SA 4.0).
+- **Checked without a simulator.** `.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py` runs the
+  whole stack (facade, CaP-X adapter, scene lines) over a CPU double of the scene, every capability once. With
+  `ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench` the same file also runs it over the benchmark's real G1 kinematics and
+  checks the scene server's commands against its real interface modules (opt-in: that executes third-party code).
+- **Measure once on the GPU machine.** The benchmark publishes no hand geometry: three calibration numbers and one
+  static wrist-force calibration come from `scripts/rab_scene_smoke.py`. The order of the first run, and what each step
+  has to establish, is in [docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx).
+  **Nothing on the GPU side has been run yet.**
+- **Run.** `eval/transfer/run_episode.sh robotagentbench <task.json> <out_root>`, then `eval/transfer/run_jobs.py` and
+  `eval/transfer/summarize.py` as in [`eval/transfer/README.md`](eval/transfer/README.md#robotagentbench-the-22-cap-x-capabilities).
+  One episode is one launch the benchmark prepared.
+- **Inputs the agent uses.** Beyond the benchmark's official observation: rendered depth (head and the primary arm's
+  wrist), camera intrinsics/extrinsics, a wrist force read through the joint that carries each gripper, and SAM3 +
+  Molmo2-8B. Not given: the navigation map and the second wrist camera; the frames are each camera's central square at
+  512x512. A run on this backend is not comparable with the benchmark's RGB-only agents.
+
 ### Hardware (real robots)
 
 - **Environment.** `.venv-transfer` (MuJoCo 3 for the kinematic twin) plus your robot's own SDK.

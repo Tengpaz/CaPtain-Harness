@@ -2,9 +2,9 @@
 
 The episode is the benchmark's own (the scene server admits a prepared launch); the robot is reached through the
 facade's driver protocol, so the CaP-X stack is the one the other backends run, with the backend-specific additions
-kept as opt-in attributes of its adapter (`navigate`). What the agent gets beyond the benchmark's official policy
-observation is stated in docs/harness.md: depth, camera calibration, a wrist force, perception services, and the
-`navigate` capability.
+kept as opt-in attributes of its adapter (`navigate`, which maps the benchmark's own base action). What the agent gets
+beyond the benchmark's official policy observation is stated in docs/harness.md: depth, camera calibration, a wrist
+force and perception services.
 
 This backend does not guess what the benchmark does not publish. The gripper geometry and the TCP offset come from the
 backend config as the operator's measurements, and the builder refuses to start without them: before any scene is
@@ -225,6 +225,9 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
         task_markdown_overrides={"intro": INTRO, "standards_replace": {RELATION_LIBERO: RELATION},
                                  "physical_action_tools": PHYSICAL_ACTION_TOOLS})
     adapter.enable_navigate()
+    # what the scene read off the robot's own hands (host-only): the operator's basis for the gripper measurements
+    (output_dir / "robotagentbench" / "hand_geometry.json").write_text(
+        json.dumps({"at_init": world.sim.hand}, indent=2) + "\n", encoding="utf-8")
     if force is not None:
         adapter.set_static_force_calibration(force, str(control["force_calibration_file"]))
     initial = adapter.reset(args.seed)

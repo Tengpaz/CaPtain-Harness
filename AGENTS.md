@@ -22,6 +22,7 @@ pinned submodule at `harness/`.
 | change robot tools, receipts, the completion gate rules | `src/captain_harness/adapters/capx/`, contracts in `src/captain_harness/ports/` |
 | change a simulator backend | `src/captain_harness/adapters/{libero,robotwin2,robodojo,simplerenv,capgym}/`; LIBERO variants in `server/libero_variants.py`, `server/libero_max_events.py` |
 | the RobotAgentBench input adapter (in progress) | `src/captain_harness/adapters/robotagentbench/` (`source.py` is the only seam to the benchmark, `transport.py` speaks its bridge lines), `scripts/rab_mock_episode.py`, [docs/harness.md](docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress) |
+| RobotAgentBench with the 22 CaP-X capabilities (GPU side not run yet) | same directory: `scene_server.py` runs under the benchmark's Isaac Sim Python, `scene.py` is its client, `capx_episode.py` the builder; `scripts/rab_scene_smoke.py` (the first GPU run), `eval/transfer/robotagentbench/` (task list, generator), [docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx) |
 | connect real hardware | driver protocol in `src/captain_harness/adapters/hardware/facade.py`, episode builder `adapters/hardware/episode.py` |
 | configs | `configs/benchmarks/` (templates with `${VAR}` paths), `configs/calibration/` (per-robot profiles), `configs/protocols/` |
 | perception / policy / depth services | `services/start_perception.sh`, `services/serve_policy.sh`, `services/depth_server.py` |
@@ -48,8 +49,11 @@ pinned submodule at `harness/`.
    text. If you change it for a new model, say so; the released checkpoints are then off-distribution.
 5. **No hard-coded machines.** Paths, hosts and keys come from environment variables (`POLICY_URL`, `POLICY_MODEL`,
    `STUDENT_PYTHON`, `EGL_DEVICE`, `SIM_GPU`, `CAPTAIN_MODELS_DIR`, `CAPTAIN_BENCHMARKS_HOME`, `ROBOTWIN_ROOT`,
-   `SIMPLERENV_ROOT`, `ROBODOJO_ROOT`, `CAPTAIN_DEPTH_URL`, `CAPTAIN_API_KEY`, `HF_TOKEN`, …). Benchmark configs use
-   `${VAR}` placeholders rendered by `eval/transfer/render_config.py`. Never commit keys, tokens or weights.
+   `SIMPLERENV_ROOT`, `ROBODOJO_ROOT`, `ROBOTAGENTBENCH_ROOT`, `ROBOTAGENTBENCH_LAUNCH_DIR`, `CAPTAIN_DEPTH_URL`,
+   `CAPTAIN_API_KEY`, `HF_TOKEN`, …). Benchmark configs use `${VAR}` placeholders rendered by `eval/transfer/render_config.py`;
+   the few that the harness resolves when it launches a scene server are written `$VAR` without braces
+   (`RabScene.EPISODE_VARIABLES`). Never commit keys, tokens or weights. Nothing of a third-party benchmark is vendored:
+   read it at run time from its checkout.
 6. **RL hooks are default-off.** `--mark-requests`, live marks (`.live_request_marks`), `CAPTAIN_FAST_LOOP` and
    `CAPTAIN_LAZY_RENDER` must not change behaviour when off.
 7. **Backend options are opt-in.** Shared LIBERO / CaP-X modules carry backend-specific behaviour (for example the RoboDojo
@@ -59,8 +63,9 @@ pinned submodule at `harness/`.
 ## Adding a backend (simulator or benchmark)
 
 1. Put the scene side in its own environment if its dependencies clash with the harness. RoboTwin, RoboDojo and SimplerEnv
-   run a scene server under the simulator's own Python and talk to the harness over a pipe. Implement the **driver
-   protocol** of `adapters/hardware/facade.py`: `reset`, `read`, `command` (one control tick), `hold`, `frames` (RGB,
+   run a scene server under the simulator's own Python and talk to the harness over a pipe; RobotAgentBench, whose worker
+   runs in a container, over a published loopback socket. Implement the **driver protocol** of
+   `adapters/hardware/facade.py`: `reset`, `read`, `command` (one control tick), `hold`, `frames` (RGB,
    metric depth or None, intrinsics, optional extrinsics). Reuse `XR1FacadeEnv` with a MuJoCo kinematic twin of the robot.
 2. Write `adapters/<backend>/episode.py`, which builds the adapter and wires `check_success` once. Then register the suite in
    the env server's `episode_builder(suite)` dispatch and add `--<backend>-*` arguments.
@@ -86,6 +91,10 @@ outcomes are labelled after the episode.
   tests/test_robotagentbench_adapter.py                                # synthetic episode over real HTTP, seconds
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench <python> -m pytest -q tests/test_robotagentbench_adapter.py \
                                                                           # also against the benchmark's real bridge (opt-in)
+.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py \
+                                                                          # the 22 CaP-X capabilities over the RobotAgentBench scene double, seconds
+ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py \
+                                                                          # also over the benchmark's real G1 kinematics (opt-in)
 MUJOCO_GL=osmesa .venv-libero/bin/python -m pytest -q                  # full suite, ~20 min CPU (known failures: RELEASE_NOTES.md)
 for f in scripts/*.sh scripts/models/*.sh services/*.sh eval/*.sh eval/transfer/*.sh; do bash -n "$f" || echo "FAIL $f"; done
 scripts/download_models.sh --dry-run all

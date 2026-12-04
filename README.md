@@ -125,6 +125,7 @@ python3 eval/transfer/summarize.py robotwin2 runs/my-model/robotwin2
 | [LIBERO-family evaluation](docs/harness.md#reproduce-the-papers-evaluations) | run the LIBERO, LIBERO-PRO, LIBERO-Plus and LIBERO-MAX task lists with the paper protocol |
 | [Transfer benchmarks](eval/transfer/README.md) | run RoboTwin 2.0, RoboDojo, SimplerEnv or CaP-Bench with their official protocols and scorers |
 | [RobotAgentBench input adapter](docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress) | run its synthetic episode on a CPU; what the model sees and what stays on the host |
+| [RobotAgentBench with the 22 capabilities](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx) | run CaPtain as the benchmark's coding agent with the CaP-X inputs; the first run on a GPU machine |
 | [Hardware backend](docs/harness.md#hardware-backend-real-robots) | connect a real robot: driver protocol, kinematic twin, cameras, monocular depth |
 | [AGENTS.md](AGENTS.md) | hand the repository to a coding agent: map, rules and checks |
 | [CaPtain](https://github.com/waltstephen/CaPtain) | train your own model in this harness (SFT on agent trajectories, RL with a physics critic) |
@@ -143,6 +144,7 @@ python3 eval/transfer/summarize.py robotwin2 runs/my-model/robotwin2
 | CaP-Bench | `capgym_{lift,stack,restack,nut,wipe}` | `capgym` | CaP-Gym tasks rebuilt on robosuite 1.4 | Franka Panda |
 | Real robots | `hardware_real` | `hardware` | your driver + a MuJoCo kinematic twin | your arm (MJCF twin + calibration profile) |
 | RobotAgentBench (input adapter, in progress) | `robotagentbench` (the benchmark's bridge over JSONL; needs Linux + Isaac Sim), `robotagentbench_mock` (synthetic, CPU) | `robotagentbench` | Isaac Sim through the benchmark's own worker | AgiBot G1 (mobile dual-arm) |
+| RobotAgentBench (the 22 CaP-X capabilities) | `robotagentbench_capx` (GPU side not run yet; a CPU double runs the stack) | `robotagentbench` | the benchmark's own Isaac Sim episode behind the harness's scene server | AgiBot G1 (mobile dual-arm) |
 
 Every backend gives the agent the same kinds of measurements: RGB-D with intrinsics, measured joint and gripper state, and
 a wrist force or contact signal. Where these go beyond a benchmark's official observation, it is stated per benchmark in
@@ -169,6 +171,18 @@ POLICY_URL=... POLICY_MODEL=... CAPTAIN_API_KEY=... \
 
 The public/private split, the capability mapping, what stays on the host, and what is not done yet:
 [harness reference](docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress).
+
+### RobotAgentBench with the 22 capabilities
+
+A second backend puts the whole CaP-X stack on the benchmark's G1: the 22 capabilities plus `navigate`, in the place the
+benchmark gives to a coding agent. The episode stays the benchmark's own (its prepared launch, session, scoring and
+timeouts); the harness replaces only the agent-facing line loop inside the benchmark's worker and serves the scene to a
+MuJoCo twin per arm, as on RoboTwin 2.0 and RoboDojo. It gives the agent depth, camera calibration, a wrist force and the
+perception services, which the benchmark's official observation does not have: a run on it is not comparable with the
+benchmark's RGB-only agents. **The GPU side has not been run.** The stack is tested over a CPU double of the scene and,
+with a checkout, over the benchmark's real G1 kinematics; the task list, runner and scorer are wired for 23 of the 34
+standalone tasks. What to measure and in which order to run on a GPU machine:
+[harness reference](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx).
 
 ## Results with CaPtain-4B
 
@@ -208,7 +222,7 @@ CaPtain-4B was trained only on LIBERO, in this harness. Success rates in % (host
 - **Adding a backend or robot.** Add a backend under `adapters/` that exposes the same capability manifest, register its
   suite, add a task list, and run `pytest tests/test_transfer_wiring.py`. For a real arm, implement the driver protocol in
   `adapters/hardware/facade.py`.
-- **Checks.** `.venv-libero/bin/python -m pytest -q tests/test_react_*.py tests/test_server_env_server.py tests/test_import_boundaries.py tests/test_transfer_wiring.py tests/test_robotagentbench_adapter.py` (CPU, seconds).
+- **Checks.** `.venv-libero/bin/python -m pytest -q tests/test_react_*.py tests/test_server_env_server.py tests/test_import_boundaries.py tests/test_transfer_wiring.py tests/test_robotagentbench_adapter.py` (CPU, seconds); `.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py` (the 22 capabilities over the RobotAgentBench scene double, CPU).
 
 ## License
 
