@@ -276,7 +276,146 @@ def test_the_scene_server_refuses_a_wrong_token() -> None:
         with connection, connection.makefile("rwb") as stream:
             wire.send(stream, {"token": "wrong"})
             assert wire.recv(stream) == {"ok": False, "error": "refused"}
-        assert process.wait(timeout=10) == 0
+        assert process.wait(timeout=10) == 3                 # a refused token ends the server
     finally:
         if process.poll() is None:
             process.kill()
+
+
+# --------------------------------------------------------------------------- the GPU scene server's Isaac-free half
+def test_scene_server_describes_without_starting_anything(capsys) -> None:
+    """As the benchmark's own worker: without --execute nothing starts and no benchmark import is needed."""
+    from captain_harness.adapters.robotagentbench import scene_server
+
+    assert scene_server.main(["--runtime", "r.json", "--sdk-site", "/sdk", "--launch", "l.json", "--output", "/out",
+                              "--lock-root", "/lock", "--gpu", "0"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"mode": "describe", "native_started": False,
+                                                  "launch": "l.json", "output": "/out"}
+    quarter_turn = scene_server._rotation_from_quaternion(0.0, 0.0, 0.7071067811865476, 0.7071067811865476)
+    assert np.allclose(quarter_turn @ [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) and np.allclose(quarter_turn.T, quarter_turn.T)
+
+
+@pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its interfaces")
+def test_scene_server_commands_over_the_benchmarks_real_interfaces(tmp_path: Path, monkeypatch) -> None:
+    """What the GPU scene server composes and refuses, over the benchmark's own adapter and base rules, against a
+    session of the benchmark's shape. Isaac-bound parts (frames, the wrist read-back) are not exercised here."""
+    sys.path.append(str(Path(RAB_ROOT) / "src"))
+    try:
+        from robotagentbench.interfaces import mobile_base, robot_profiles as rp
+    finally:
+        sys.path.remove(str(Path(RAB_ROOT) / "src"))
+    from captain_harness.adapters.robotagentbench import scene_server
+    from captain_harness.adapters.robotagentbench.kinematics import export_robot_model
+
+    robot_dir = tmp_path / "robot"
+    export_robot_model(RAB_ROOT, robot_dir)
+    monkeypatch.setenv(scene_server.ROBOT_DIR_ENV, str(robot_dir))
+
+    order = list(rp.get(rp.MOBILE22).order)
+    limits = {n: tuple(contract.G1_ROBOT_LIMITS[n]) for n in (*order, *rp.INNER)}
+    names = list(rp.NATIVE_JOINTS)
+    driven = [n for n in names if n in limits]
+    adapter = rp.NativeAdapter(rp.MOBILE22, names, dict(rp.NATIVE_UNITS), driven, {n: 0.0 for n in driven}, limits)
+
+    class Driver:
+        def __init__(self) -> None:
+            self.adapter, self.limits, self.applied = adapter, {n: list(limits[n]) for n in order}, []
+            self.joints = {n: 0.0 for n in names}
+            for jaw in order[-2:]:                                     # the two commanded jaws
+                self.joints[jaw] = contract.GRIPPER_OPEN_RAD
+
+        def read_joints(self):
+            return dict(self.joints)
+
+        def base_state(self):
+            return dict(position_world_m=[0.0, 0.0, 0.0], orientation_world_xyzw=[0.0, 0.0, 0.0, 1.0],
+                        yaw_world_unwrapped_rad=0.0, linear_velocity_world_m_s=[0.0, 0.0, 0.0],
+                        angular_velocity_world_rad_s=[0.0, 0.0, 0.0])
+
+        def validate_targets(self, targets):
+            self.adapter.expand(targets)             # the benchmark's own limits check, paired fingers included
+
+        def apply_action(self, targets, velocity):
+            self.applied.append((dict(targets), dict(velocity)))
+            self.joints.update({n: targets[n] for n in order})
+
+        def advance(self, dt):
+            return {"events": [], "docked_object_count": 0, "tray_dock_enabled": False}
+
+    class Session:
+        """The benchmark's session contract, as its own CPU doubles fill it."""
+
+        def __init__(self) -> None:
+            self.clock, self.pending, self.control_index = type("Clock", (), {"hz": 60, "current_time": 0.0})(), None, 0
+            self.started, self.closed, self.faulted, self.paused = True, False, False, False
+            self.episode_id, self.plan = "fake-episode", {"instruction": "Test instruction"}
+
+        def result(self):
+            return {"status": "closed" if self.closed else "error" if self.faulted else "running"}
+
+        def begin_control(self, robot, *, command_vw, base_velocity):
+            assert self.pending is None and robot["yaw"] == 0.0
+            self.pending = {"substeps": self.clock.hz // 20, "physics_hz": self.clock.hz}
+            return dict(self.pending)
+
+        def after_physics(self, report):
+            assert self.pending is not None and isinstance(report, dict)
+            self.clock.current_time += 1 / self.clock.hz
+
+        def finish_control(self, completed_substeps):
+            assert completed_substeps == self.pending["substeps"]
+            self.pending, self.control_index = None, self.control_index + 1
+            return self.result()
+
+        def _fault(self, error):
+            self.faulted = True
+
+        def close(self):
+            self.closed = True
+
+    driver, session = Driver(), Session()
+    host = type("Host", (), {})()
+    host.session, host.driver, host.closed, host.faulted = session, driver, False, False
+    host.close = session.close                                       # the benchmark's SessionHost closes its session
+    server = scene_server.SceneServer(host, rp=rp, mobile_base=mobile_base)
+
+    init = server.init_reply()
+    assert init["limits"] == {n: list(limits[n]) for n in order}
+    assert init["base_limits"] == {"max_abs": [0.18, 0.25], "max_acceleration": [0.12, 0.3]}
+    assert init["robot"]["contract"]["arms"]["left"] == list(contract.LEFT_ARM) and init["instruction"] == "Test instruction"
+    assert init["state"]["control_index"] == 0 and len(init["state"]["joints"]) == 34
+
+    state = server.step({"right": {"q": [0.1] * 7, "open": 0.5}}, None, 3, {"idx01_body_joint1": 0.3})
+    assert state["control_index"] == 3 and state["time_s"] == pytest.approx(0.15)
+    applied, velocity = driver.applied[0]
+    assert len(applied) == 20                                       # every commanded joint, the rest at its held target
+    assert applied["idx81_gripper_r_outer_joint1"] == pytest.approx(0.5 * contract.GRIPPER_OPEN_RAD)
+    assert applied["idx01_body_joint1"] == 0.3 and applied["idx21_arm_l_joint1"] == 0.0
+    assert velocity == {"base_forward_m_s": 0.0, "base_yaw_rate_rad_s": 0.0}
+    assert state["arms"]["right"]["opening"] == pytest.approx(0.5) and state["arms"]["right"]["wrist_force_base"] is None
+    with pytest.raises(ValueError, match="outside USD limit"):       # the benchmark's own adapter refuses
+        server.step({"left": {"q": [9.0] * 7}}, None, 1)
+    with pytest.raises(ValueError, match="not a trunk joint"):
+        server.step({}, None, 1, {"idx21_arm_l_joint1": 0.1})
+    with pytest.raises(ValueError, match="acceleration"):            # the benchmark's own base rules refuse
+        server.navigate([(0.0, 0.25)])
+    with pytest.raises(ValueError, match="not both"):
+        server.navigate([(0.1, 0.1)])
+    assert session.control_index == 3 and len(driver.applied) == 3   # refused as a whole: nothing reached the session
+
+    ramp = [0.015 * i for i in range(1, 17)]
+    rows = [(0.0, v) for v in ramp] + [(0.0, 0.24)] * 4 + [(0.0, v) for v in reversed(ramp)] + [(0.0, 0.0)]
+    assert server.navigate(rows) == len(rows)
+    assert server.handle({"cmd": "read"})["control_index"] == 3 + len(rows)
+    assert server.handle({"cmd": "result"})["status"] == "running" and server.handle({"cmd": "objects"}) == {}
+
+    def broken(dt):
+        raise RuntimeError("native write failed")
+
+    driver.advance = broken
+    with pytest.raises(RuntimeError, match="native write failed"):
+        server.step({}, None, 1)
+    assert host.faulted and session.faulted                            # an uncertain write is never retried
+    with pytest.raises(RuntimeError, match="uncertain"):
+        server.step({}, None, 1)
+    assert server.handle({"cmd": "close"})["status"] == "closed"      # the host's own close, then its result

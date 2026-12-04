@@ -7,20 +7,17 @@ real server makes (begin_control, apply, advance, after_physics, finish_control)
 frames are flat regions, not renders.
 
 `RabScene` launches it (port and token come from its environment), or by hand:
-``python -m captain_harness.adapters.robotagentbench.mock_scene_server``.
+``python -m captain_harness.adapters.robotagentbench.mock_scene_server``. The line loop itself (`scene_loop.py`) is
+the one the GPU server runs.
 """
 from __future__ import annotations
 
 import math
 import os
-import socket
 import sys
-import traceback
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-
-from captain_harness.adapters.robotwin2 import wire
 
 from .bridge import validate_base
 from .contract import (
@@ -35,7 +32,7 @@ from .contract import (
 )
 from .kinematics import RobotModel, load_robot_model
 from .mock_source import MockScene, MockSession
-from .scene import PORT_ENV, TOKEN_ENV
+from .scene_loop import listen
 from .twin import TRUNK_JOINTS
 
 HFOV_RAD = math.radians(80.0)
@@ -102,7 +99,12 @@ def _rotation_y(pitch: float) -> np.ndarray:
 class MockSceneServer:
     """One synthetic episode behind the scene lines."""
 
-    def __init__(self, init: Mapping[str, Any]) -> None:
+    def __init__(self) -> None:
+        self.session: MockSession | None = None
+
+    def configure(self, init: Mapping[str, Any]) -> None:
+        if self.session is not None:
+            raise ValueError("the episode of this server is already set")
         options = dict(init.get("options") or {})
         robot_dir = options.get("robot_dir")
         self.robot = load_robot_model(os.path.expandvars(str(robot_dir))) if robot_dir else synthetic_robot_model()
@@ -333,55 +335,9 @@ class MockSceneServer:
         raise ValueError(f"unknown command {command!r}")
 
 
-def _refused(exc: BaseException) -> dict[str, Any]:
-    """A refused command, with its reason: the host reads it, a model never does."""
-    return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
-
-
-def serve(stream) -> bool:
-    """Token, `init`, then one reply per command. Returns after `close` was answered."""
-    if wire.recv(stream).get("token") != os.environ.get(TOKEN_ENV, ""):
-        wire.send(stream, {"ok": False, "error": "refused"})
-        return False
-    wire.send(stream, {"ok": True})
-    try:
-        init = wire.recv(stream)
-        if init.get("cmd") != "init":
-            raise ValueError("the first command must be init")
-        server = MockSceneServer(init)
-        reply = {"ok": True, "result": server.init_reply()}
-    except Exception as exc:  # noqa: BLE001
-        reply = _refused(exc)
-    wire.send(stream, reply)
-    if not reply["ok"]:
-        return False
-    while True:
-        try:
-            message = wire.recv(stream)
-        except EOFError:
-            return False
-        try:
-            reply = {"ok": True, "result": server.handle(message)}
-        except Exception as exc:  # noqa: BLE001
-            reply = _refused(exc)
-        wire.send(stream, reply)
-        if message.get("cmd") == "close":
-            return True
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """Listen on the loopback port the environment names, serve one episode, exit (one episode per process)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", int(os.environ.get(PORT_ENV, "0"))))
-        listener.listen(1)
-        listener.settimeout(600.0)
-        sys.stderr.write(f"mock_scene_server listening on 127.0.0.1:{listener.getsockname()[1]}\n")
-        sys.stderr.flush()
-        connection, _ = listener.accept()
-        with connection, connection.makefile("rwb") as stream:
-            serve(stream)
-    return 0
+    return 0 if listen(MockSceneServer) else 3
 
 
 if __name__ == "__main__":

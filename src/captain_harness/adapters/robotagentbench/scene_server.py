@@ -1,0 +1,454 @@
+"""The RobotAgentBench scene server: the benchmark's own episode, served to the harness over the scene lines.
+
+This is the GPU-side half of the full stack. It runs under the benchmark's Isaac Sim Python (CPython 3.11 and the
+benchmark's native profile), in the benchmark's container or not, and it does not re-implement the benchmark's
+bootstrap. It admits a prepared launch exactly as the benchmark's native worker does
+(``robotagentbench.model_examples.native_worker.execute``, which ends in the benchmark's ``execute_native``) and changes
+one thing: the agent-facing line loop (``serve``) that ``execute_native`` runs at the end. The replacement receives the
+benchmark's own ``SessionHost`` and drives the SAME admitted session one 20 Hz control interval at a time
+(begin_control, apply_action, advance, after_physics, finish_control), so scoring, the no-progress timeouts, the report
+and the shutdown stay the benchmark's. When the harness closes the episode the loop returns and ``execute_native``
+finishes as it does for the benchmark's own agents.
+
+Inputs beyond the benchmark's official policy observation, all read at the same control boundary and handed to the
+harness only:
+
+* depth: a second render pass with ``distance_to_image_plane`` on the benchmark's own three camera prims;
+* camera calibration: focal length and apertures of the camera prims, the camera and base_link world poses;
+* a wrist force: the force through the joint that carries each gripper base
+  (``get_link_incoming_joint_force``), a read-back that changes nothing in the scene, expressed in base_link.
+
+**This file has not been run.** It needs the benchmark's Isaac Sim environment. It was written against the
+benchmark's ``simulation/native_execution.py`` and the Isaac calls that file and the benchmark's backends make. The
+first run on a GPU machine has to establish what no CPU can: the depth annotator's array shape, the calibration of
+the camera prims, the frame and the free-motion baseline of the joint-force read-back (the harness's force guards
+expect a signal that is near zero without contact), and that a second render pass leaves the benchmark's own capture
+unchanged. Until then treat every number it hands out as unverified.
+
+Launched by ``RabScene`` (port and token come from its environment), or by hand with the arguments of the benchmark's
+native worker plus ``--robot-dir`` (where ``scripts/rab_export_robot_model.py`` put the benchmark's robot model).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import importlib.util
+import io
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+HERE = Path(__file__).resolve().parent
+HANDOFF_MARKER = "ROBOTAGENTBENCH_MODEL_EXAMPLE_NATIVE_HANDOFF"
+ROBOT_DIR_ENV = "CAPTAIN_SCENE_ROBOT_DIR"
+BASE_LINK = "/World/Robot/base_link"
+WRIST_LINK = {"left": "gripper_l_base_link", "right": "gripper_r_base_link"}
+TRUNK = ("idx01_body_joint1", "idx02_body_joint2", "idx11_head_joint1", "idx12_head_joint2")
+_OPTIONS: dict[str, Any] = {}
+
+
+def _by_path(name: str, path: Path):
+    """Import one harness file by path: the harness is not installed in the benchmark's Python."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _rotation_from_quaternion(x: float, y: float, z: float, w: float) -> Any:
+    import numpy as np
+
+    norm = math.sqrt(x * x + y * y + z * z + w * w)
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+class SceneServer:
+    """The benchmark's admitted episode behind the scene lines."""
+
+    def __init__(self, host, *, rp, mobile_base) -> None:
+        """The lines over the benchmark's host, with the benchmark's own interface modules. Nothing Isaac-bound is
+        touched here, so the command logic runs against a fake host on a CPU; the sensors come with `attach()`."""
+        import numpy as np
+
+        self.np, self.rp, self.mobile_base = np, rp, mobile_base
+        self.host, self.session, self.driver = host, host.session, host.driver
+        self.order = list(rp.get(rp.MOBILE22).order)
+        self.arms = {"left": self.order[:7], "right": self.order[7:14]}    # the command order: left arm, right arm, ...
+        self.jaws = {"left": self.order[-2], "right": self.order[-1]}      # ... body, head, then the two outer jaws
+        measured = self.driver.read_joints()
+        self.held = {name: float(measured[name]) for name in self.order}   # uncommanded joints keep these targets
+        self.previous_base = dict(mobile_base.ZERO)
+        self._force_failed = False
+        self.settings = self.stage = self.rep = self.robot = None
+        self.dof_names, self.wrist = [], None
+        self.cameras, self.resolutions, self.depth_enabled = {}, {}, {}
+        self.products, self.depth = [], {}
+
+    def attach(self) -> None:
+        """Bind what only the running simulation has: the stage, a robot view, a depth annotator per camera."""
+        import carb
+        import omni.physics.tensors
+        import omni.replicator.core as rep
+        import omni.usd
+        from pxr import UsdUtils
+        from robotagentbench.simulation.bootstrap import CAMERAS, CAMERA_RESOLUTIONS
+
+        self.rep = rep
+        self.settings = carb.settings.get_settings()
+        self.stage = omni.usd.get_context().get_stage()
+        self.cameras, self.resolutions = dict(CAMERAS), dict(CAMERA_RESOLUTIONS)
+        self.depth_enabled = {name: True for name in self.cameras}
+        stage_id = UsdUtils.StageCache.Get().Insert(self.stage).ToLongInt()
+        view = omni.physics.tensors.create_simulation_view("numpy", stage_id)
+        view.set_subspace_roots("/")
+        self.robot = view.create_articulation_view("/World/Robot")
+        self.dof_names = list(self.robot.shared_metatype.dof_names)
+        try:                                    # the benchmark's mobile controller opens its own view of the robot too
+            links = list(self.robot.shared_metatype.link_names)
+            self.wrist = {arm: links.index(link) for arm, link in WRIST_LINK.items()}
+        except (AttributeError, ValueError):
+            self.wrist = None                   # this simulator build does not name its links: no force read-back
+        self.products, self.depth = [], {}
+        for name, path in self.cameras.items():  # the benchmark's own camera prims, a depth annotator on each
+            product = rep.create.render_product(path, self.resolutions[name])
+            self.products.append(product)
+            annotator = rep.AnnotatorRegistry.get_annotator("distance_to_image_plane")
+            annotator.attach([product])
+            self.depth[name] = annotator
+
+    def configure(self, init: Mapping[str, Any]) -> None:
+        for name, camera in (init.get("cameras") or {}).items():
+            if name not in self.cameras:
+                raise ValueError(f"the scene has {', '.join(self.cameras)}, not {name!r}")
+            self.depth_enabled[name] = bool(camera.get("depth", True))
+
+    def cleanup(self) -> None:
+        """Ours only: the benchmark's own shutdown (``NativeResources``) follows when the line loop returns."""
+        if not self.depth:
+            return
+        for annotator in self.depth.values():
+            annotator.detach()
+        for product in self.products:
+            product.destroy()
+
+    # ------------------------------------------------------------------ what the harness is told at init
+    def init_reply(self) -> dict[str, Any]:
+        directory = os.environ.get(ROBOT_DIR_ENV)
+        if not directory:
+            raise ValueError(f"{ROBOT_DIR_ENV} is not set: export the benchmark's robot model first "
+                             "(scripts/rab_export_robot_model.py) and pass --robot-dir")
+        model = _by_path("rab_kinematics", HERE / "kinematics.py").load_robot_model(directory)
+        spec = self.mobile_base.specification()
+        return {"control_hz": 20, "episode_id": self.session.episode_id,
+                "instruction": self.session.plan["instruction"], "context": "",
+                "robot": {"kinematics_xml": model.xml, "contract": dict(model.contract),
+                          "self_primitives": dict(model.self_primitives) if model.self_primitives else None},
+                "limits": {name: list(self.driver.limits[name]) for name in self.order},
+                "base_limits": {"max_abs": list(spec["max_abs"]), "max_acceleration": list(spec["max_acceleration"])},
+                "cameras": {name: {"depth": self.depth_enabled[name], **self._calibration(path, self.resolutions[name])}
+                            for name, path in self.cameras.items()},
+                "state": self.state()}
+
+    # ------------------------------------------------------------------ measured state
+    def state(self) -> dict[str, Any]:
+        np = self.np
+        joints, base = self.driver.read_joints(), self.driver.base_state()
+        velocities = np.asarray(self.robot.get_dof_velocities())[0] if self.robot is not None else None
+        forces = self._wrist_forces(base)
+
+        def arm(side: str, jaw: str) -> dict[str, Any]:
+            names = self.arms["left" if side == "l" else "right"]
+            low, high = self.driver.limits[jaw]
+            return {"q": np.array([joints[name] for name in names], float),
+                    "dq": (np.array([velocities[self.dof_names.index(name)] for name in names], float)
+                           if velocities is not None else np.zeros(len(names))),
+                    "opening": (joints[jaw] - low) / (high - low),        # 0 closed .. 1 open, in joint radians
+                    "wrist_force_base": forces["left" if side == "l" else "right"]}
+
+        x, y, z, w = base["orientation_world_xyzw"]
+        base_in_world = np.eye(4)
+        base_in_world[:3, :3] = _rotation_from_quaternion(x, y, z, w)
+        base_in_world[:3, 3] = base["position_world_m"]
+        return {"time_s": float(self.session.clock.current_time), "control_index": int(self.session.control_index),
+                "joints": dict(joints), "base": dict(base), "robot_base_in_world": base_in_world,
+                "arms": {"left": arm("l", self.jaws["left"]), "right": arm("r", self.jaws["right"])},
+                "finished": self.session.result()["status"] != "running"}
+
+    def _wrist_forces(self, base: Mapping[str, Any]) -> dict[str, Any]:
+        """The force through each wrist joint, in base_link. Unverified on a real run: see the module docstring."""
+        none = {"left": None, "right": None}
+        if self.wrist is None or self._force_failed or _OPTIONS.get("wrist_force", "joint_force") != "joint_force":
+            return none
+        np = self.np
+        try:
+            wrench = np.asarray(self.robot.get_link_incoming_joint_force())[0]
+            x, y, z, w = base["orientation_world_xyzw"]
+            base_from_world = _rotation_from_quaternion(x, y, z, w).T     # the read-back is taken to be in the world
+            return {arm: base_from_world @ np.asarray(wrench[i, :3], float) for arm, i in self.wrist.items()}
+        except Exception as exc:  # noqa: BLE001 - the read-back is optional: say so once, then stop offering it
+            self._force_failed = True
+            sys.stderr.write(f"scene_server: wrist force read-back unavailable ({type(exc).__name__}: {exc})\n")
+            return none
+
+    # ------------------------------------------------------------------ commands
+    def _command(self, targets: Mapping[str, Any], trunk: Mapping[str, Any] | None) -> dict[str, float]:
+        """The 20 commanded joints: arms and jaws from the request, everything else at its held target."""
+        command = dict(self.held)
+        for arm, value in (targets or {}).items():
+            if arm not in WRIST_LINK:
+                raise ValueError(f"unknown arm {arm!r}")
+            names = self.arms[arm]
+            jaw = self.jaws[arm]
+            q = self.np.asarray(value.get("q", [command[name] for name in names]), float).reshape(-1)
+            if len(q) != len(names):
+                raise ValueError(f"{arm}: expected {len(names)} joint targets")
+            low, high = self.driver.limits[jaw]
+            opening = float(value.get("open", (command[jaw] - low) / (high - low)))
+            if not 0.0 <= opening <= 1.0:
+                raise ValueError(f"{arm}: the jaw opening is a fraction in [0, 1]")
+            command.update(zip(names, map(float, q)))
+            command[jaw] = low + opening * (high - low)
+        for name, value in (trunk or {}).items():
+            if name not in TRUNK:
+                raise ValueError(f"{name!r} is not a trunk joint (torso lift, waist, head)")
+            command[name] = float(value)
+        self.driver.validate_targets(command)       # the benchmark's own limits check, the paired fingers included
+        return command
+
+    def _base(self, base: Sequence[float] | None) -> dict[str, float]:
+        command = dict(self.mobile_base.ZERO if base is None else zip(self.mobile_base.NAMES, map(float, base)))
+        self.mobile_base.validate(command, self.previous_base)     # the benchmark's own base rules
+        return command
+
+    def _tick(self, command: Mapping[str, float], base: Mapping[str, float]) -> bool:
+        """One control interval through the benchmark's session, the way its bridge runs it."""
+        if self.host.faulted:
+            raise RuntimeError("the outcome of the last write is uncertain; the scene cannot resume")
+        if self.host.closed or self.session.result()["status"] != "running":
+            raise ValueError("the episode no longer accepts actions")
+        actual = self.driver.base_state()
+        try:
+            interval = self.session.begin_control(
+                {"xy": actual["position_world_m"][:2], "yaw": math.degrees(actual["yaw_world_unwrapped_rad"])},
+                command_vw=tuple(base[name] for name in self.mobile_base.NAMES),
+                base_velocity=actual["linear_velocity_world_m_s"] + actual["angular_velocity_world_rad_s"])
+            self.driver.apply_action(dict(command), dict(base))
+            for _ in range(interval["substeps"]):
+                self.session.after_physics(self.driver.advance(1 / interval["physics_hz"]))
+            self.previous_base = dict(base)
+            return self.session.finish_control(completed_substeps=interval["substeps"])["status"] == "running"
+        except BaseException as exc:
+            # as the benchmark's bridge does: an uncertain native write is never retried
+            self.host.faulted = True
+            self.session._fault(exc)
+            raise
+
+    def step(self, targets: Mapping[str, Any], base: Sequence[float] | None, ticks: int,
+             trunk: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        command, base_command = self._command(targets, trunk), self._base(base)
+        self.held = dict(command)
+        for _ in range(max(0, int(ticks))):
+            if not self._tick(command, base_command):
+                break
+        return self.state()
+
+    def navigate(self, rows: Sequence[Sequence[float]]) -> int:
+        executed = 0
+        for forward, yaw_rate in rows:
+            base_command = self._base((forward, yaw_rate))
+            executed += 1
+            if not self._tick(self.held, base_command):
+                break
+        return executed
+
+    def frames(self, names: Sequence[str]) -> dict[str, dict[str, Any]]:
+        np = self.np
+        from PIL import Image
+
+        for name in names:
+            if name not in self.cameras:
+                raise ValueError(f"the scene has {', '.join(self.cameras)}, not {name!r}")
+        if self.robot is None:
+            raise RuntimeError("frames need the running simulation: the server was not attached")
+        images = self.driver.capture_png()             # the benchmark's own RGB capture: render only
+        depth = self._render_depth(names)
+        out = {}
+        for name in names:
+            rgb = np.asarray(Image.open(io.BytesIO(base64.b64decode(images[name]))).convert("RGB"), np.uint8)
+            if depth[name].shape != rgb.shape[:2]:
+                raise RuntimeError(f"{name}: depth {depth[name].shape} does not match the image {rgb.shape[:2]}")
+            out[name] = {"rgb": rgb, "depth": depth[name] if self.depth_enabled[name] else None,
+                         **self._calibration(self.cameras[name], self.resolutions[name])}
+        return out
+
+    def _render_depth(self, names: Sequence[str]) -> dict[str, Any]:
+        """A second render pass at the frozen control boundary, as the benchmark's own capture does it."""
+        np = self.np
+        before = self.session.clock.current_time
+        previous = self.settings.get("/app/player/playSimulations")
+        self.settings.set("/app/player/playSimulations", False)
+        try:
+            self.rep.orchestrator.step(rt_subframes=1, pause_timeline=False, delta_time=0., wait_for_render=True)
+            depth = {}
+            for name in names:
+                values = np.asarray(self.depth[name].get_data())
+                depth[name] = np.ascontiguousarray(values[..., 0] if values.ndim == 3 else values, dtype=np.float32)
+        finally:
+            self.settings.set("/app/player/playSimulations", previous)
+        if self.session.clock.current_time != before:
+            raise RuntimeError("the depth render advanced physics")
+        return depth
+
+    def _calibration(self, path: str, size: Sequence[int]) -> dict[str, Any]:
+        """Pinhole intrinsics of the camera prim and its optical frame in base_link (both read from the stage)."""
+        np = self.np
+        from pxr import UsdGeom
+
+        cache = UsdGeom.XformCache()
+        camera = UsdGeom.Camera(self.stage.GetPrimAtPath(path))
+        width, height = int(size[0]), int(size[1])
+        focal = float(camera.GetFocalLengthAttr().Get())
+        aperture_w, aperture_h = float(camera.GetHorizontalApertureAttr().Get()), float(camera.GetVerticalApertureAttr().Get())
+        offsets = (float(camera.GetHorizontalApertureOffsetAttr().Get() or 0.0),
+                   float(camera.GetVerticalApertureOffsetAttr().Get() or 0.0))
+        if not (focal > 0 and aperture_w > 0 and aperture_h > 0) or max(map(abs, offsets)) > 1e-9:
+            raise RuntimeError(f"{path}: a camera with a shifted aperture or no optics is not supported")
+        intrinsics = np.eye(3)
+        intrinsics[0, 0], intrinsics[1, 1] = width * focal / aperture_w, height * focal / aperture_h
+        intrinsics[0, 2], intrinsics[1, 2] = width / 2.0, height / 2.0
+        base_world = self._world(cache, self.stage.GetPrimAtPath(BASE_LINK))
+        camera_world = self._world(cache, self.stage.GetPrimAtPath(path))
+        optical_world = camera_world @ np.diag([1.0, -1.0, -1.0, 1.0])   # a USD camera looks down -z with +y up
+        return {"intrinsics": intrinsics, "optical_in_robot_base": np.linalg.inv(base_world) @ optical_world}
+
+    @staticmethod
+    def _world(cache, prim) -> Any:
+        import numpy as np
+
+        rows = np.array([list(row) for row in cache.GetLocalToWorldTransform(prim)], float)  # p_world = p_local @ M
+        return rows.T
+
+    # ------------------------------------------------------------------ host-only
+    def result(self) -> dict[str, Any]:
+        """The benchmark's private result (status, success, scores), as plain data."""
+        return json.loads(json.dumps(self.session.result(), default=str))
+
+    def objects(self) -> dict[str, Any]:
+        return {}        # the benchmark publishes no object truth; the audit carries its success flag only
+
+    def handle(self, message: Mapping[str, Any]) -> Any:
+        command = message.get("cmd")
+        if command == "read":
+            return self.state()
+        if command == "step":
+            return self.step(message.get("targets") or {}, message.get("base"), int(message.get("ticks", 1)),
+                             message.get("trunk"))
+        if command == "set_targets":
+            self.held = self._command(message.get("targets") or {}, message.get("trunk"))
+            return None
+        if command == "navigate":
+            return self.navigate(message.get("rows") or [])
+        if command == "frames":
+            return self.frames(message.get("names") or [])
+        if command == "result":
+            return self.result()
+        if command == "objects":
+            return self.objects()
+        if command == "close":
+            self.host.close()
+            return self.result()
+        raise ValueError(f"unknown command {command!r}")
+
+
+def scene_serve(host, output_stream=None) -> None:
+    """The benchmark's line loop, replaced: the same host, our lines. Returns when the harness closes the episode,
+    whereupon ``execute_native`` goes on with the benchmark's own result, report and shutdown."""
+    from robotagentbench.interfaces import mobile_base, robot_profiles as rp
+
+    server = SceneServer(host, rp=rp, mobile_base=mobile_base)
+    try:
+        server.attach()
+        _by_path("rab_scene_loop", HERE / "scene_loop.py").listen(lambda: server)
+    finally:
+        server.cleanup()
+
+
+def _handoff(args, site: Path, usd: Path, physx: Path, package_root: Path) -> int:
+    """The benchmark's dedicated native handoff (its ``native_worker.execute``): a fresh interpreter without site and
+    inherited paths, the benchmark's native libraries first. It starts this file again instead of the benchmark's
+    worker; port, token and robot directory travel in the environment."""
+    env = dict(os.environ)
+    for key in ("PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_AUDIT"):
+        env.pop(key, None)
+    env.update({HANDOFF_MARKER: str(site), "PYTHONDONTWRITEBYTECODE": "1",
+                "LD_LIBRARY_PATH": str(usd / "bin") + os.pathsep + str(physx / "bin"),
+                "PXR_AR_DEFAULT_SEARCH_PATH": str(site / "isaacsim" / "kit" / "mdl" / "core" / "Base")})
+    script = Path(__file__).resolve()
+    code = ("import runpy,sys;sys.path.insert(0," + repr(str(package_root)) + ");"
+            "sys.argv=['robotagentbench-scene-server',*sys.argv[1:]];"
+            + f"runpy.run_path({str(script)!r},run_name='__main__')")
+    forwarded = ["--runtime", str(args.runtime), "--sdk-site", str(args.sdk_site), "--launch", str(args.launch),
+                 "--output", str(args.output), "--lock-root", str(args.lock_root), "--gpu", str(args.gpu),
+                 "--execute", "--wrist-force", args.wrist_force]
+    if args.robot_dir is not None:
+        forwarded += ["--robot-dir", str(Path(args.robot_dir).resolve())]
+    for item in args.input_root:
+        forwarded += ["--input-root", str(item)]
+    if args.public_input_binding is not None:
+        forwarded += ["--public-input-binding", str(args.public_input_binding)]
+    os.execve(sys.executable, [sys.executable, "-I", "-S", "-B", "-c", code, *forwarded], env)
+    raise RuntimeError("the dedicated native handoff unexpectedly returned")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="RobotAgentBench scene server for CaPtain-Harness",
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--runtime", type=Path, required=True, help="the benchmark's runtime.json")
+    parser.add_argument("--sdk-site", type=Path, required=True, help="the benchmark's Isaac Sim SDK site")
+    parser.add_argument("--launch", type=Path, required=True, help="a prepared launch of the benchmark")
+    parser.add_argument("--output", type=Path, required=True, help="a fresh directory inside the benchmark's workspace")
+    parser.add_argument("--lock-root", type=Path, required=True, help="the benchmark's shared GPU lock directory")
+    parser.add_argument("--gpu", type=int, required=True)
+    parser.add_argument("--input-root", type=Path, action="append", default=[])
+    parser.add_argument("--public-input-binding", type=Path)
+    parser.add_argument("--robot-dir", type=Path, help="the benchmark's robot model (scripts/rab_export_robot_model.py)")
+    parser.add_argument("--wrist-force", choices=("joint_force", "none"), default="joint_force",
+                        help="joint_force: read the force through each wrist joint (unverified on a real run); "
+                             "none: report no wrist force")
+    parser.add_argument("--execute", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.execute:       # as the benchmark's own worker: without --execute nothing starts
+        print(json.dumps(dict(mode="describe", native_started=False, launch=str(args.launch), output=str(args.output)),
+                         indent=2))
+        return 0
+    _OPTIONS["wrist_force"] = args.wrist_force
+    if args.robot_dir is not None:
+        os.environ[ROBOT_DIR_ENV] = str(Path(args.robot_dir).resolve())
+    import robotagentbench
+    from robotagentbench.example import sdk_paths
+
+    site, usd, physx = sdk_paths(args.sdk_site)
+    if os.environ.get(HANDOFF_MARKER) != str(site):
+        return _handoff(args, site, usd, physx, Path(robotagentbench.__file__).resolve().parents[1])
+    # In the fresh interpreter the handoff started: the benchmark's own worker from here on, with our line loop
+    # in place of the benchmark's (execute_native imports `serve` from this module after the simulation app is up).
+    import robotagentbench.runtime.action_host as action_host
+
+    action_host.serve = scene_serve
+    from robotagentbench.model_examples import native_worker
+
+    extra = {} if args.public_input_binding is None else dict(public_input_binding=args.public_input_binding)
+    native_worker.execute(args.runtime, args.sdk_site, args.launch, args.output, args.lock_root, args.gpu,
+                          input_roots=tuple(args.input_root), **extra)
+    return 0     # not reached: the benchmark's worker ends the process itself
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

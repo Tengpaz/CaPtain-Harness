@@ -29,8 +29,8 @@ import numpy as np
 from captain_harness.adapters.robotwin2 import wire
 from .kinematics import RobotModel
 
-PORT_ENV = "CAPTAIN_SCENE_PORT"
-TOKEN_ENV = "CAPTAIN_SCENE_TOKEN"
+from .scene_loop import PORT_ENV, TOKEN_ENV  # noqa: E402  (names shared with the servers)
+
 STARTUP_TIMEOUT_S = 600.0     # Isaac Sim takes minutes to come up
 ARMS = ("left", "right")
 
