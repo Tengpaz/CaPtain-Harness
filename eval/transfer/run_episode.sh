@@ -38,7 +38,11 @@
 #               monocular depth from services/depth_server.py at [CAPTAIN_DEPTH_URL], the camera calibration file
 #               ROBOTAGENTBENCH_CAMERA_CALIBRATION from scripts/rab_scene_smoke.py --camera-file, no wrist force).
 #               For the last two ROBOTAGENTBENCH_PYTHON is the benchmark's host Python, and [ROBOTAGENTBENCH_IMAGE],
-#               [ROBOTAGENTBENCH_DOCKER_HOST] name its image and Docker socket.
+#               [ROBOTAGENTBENCH_DOCKER_HOST] name its image and Docker socket. The environment server runs in this
+#               backend's interpreter too (CAPTAIN_SERVER_PYTHON, set here for this backend only): its builder and the
+#               G1's MuJoCo twins are imported in the server process, which the driver would otherwise start in the LIBERO venv.
+#               The other transfer backends get no such variable from this script: export it yourself to start their
+#               environment server in another interpreter than the LIBERO venv.
 # The episode is written to <out_root>/<task name>/ (episode_result.json, driver/ transcript, server logs, host-only files).
 set -uo pipefail
 BENCH=${1:?benchmark: robotwin2|simplerenv|robodojo|capbench|robotagentbench}; TASK=$(readlink -f "${2:?task.json}"); ROOT=${3:?out_root}; shift 3
@@ -87,6 +91,7 @@ case "$BENCH" in
     CAP=200; WALL=${RAB_WALL_TIME:-3600}; ACTIONS=${RAB_MAX_ACTIONS:-2000}; CALLS=${RAB_MAX_TOOL_CALLS:-2000}; EGL=()
     export ROBOTAGENTBENCH_GPU=$GPU      # CAP is the benchmark's bound; WALL, ACTIONS and CALLS are the harness's own
     export CAPTAIN_HARNESS=$H            # the template launches the harness's scene_server.py from this checkout
+    export CAPTAIN_SERVER_PYTHON="$PY"    # the env server builds this backend's twins: the transfer interpreter, not the LIBERO venv
     for name in ROBOTAGENTBENCH_ROOT ROBOTAGENTBENCH_RUNTIME ROBOTAGENTBENCH_LOCK_ROOT ROBOTAGENTBENCH_NATIVE_OUT \
                 ROBOTAGENTBENCH_LAUNCH_DIR; do
       [ -d "${!name:-}" ] && HIDE+=(--sandbox-hide "${!name}")    # the benchmark's tree, as the run directory

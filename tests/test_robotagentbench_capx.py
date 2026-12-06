@@ -1896,3 +1896,40 @@ def test_the_smoke_script_writes_the_worker_connections_camera_calibration(tmp_p
 
     loaded = w.load_camera_calibration(str(camera_file), ["head", "right"], w.LinkKinematics(synthetic_robot_model().xml))
     assert loaded["head"]["resolution"] == (96, 72) and loaded["right"]["link"] == "gripper_r_base_link"
+
+
+# --------------------------------------------------------------------------- the real driver, the real launch path
+@pytest.mark.parametrize("lines", ["harness", "benchmark"])
+def test_the_real_driver_starts_the_suite_where_the_runner_names_it(tmp_path: Path, lines: str) -> None:
+    """scripts/react_episode.py's dry run over the double, on either connection: the environment server as its own process,
+    started where eval/transfer/run_episode.sh starts it (CAPTAIN_SERVER_PYTHON) and with the server flags that script
+    passes, then the builder, the workspace and finish. Without that variable the driver starts every suite's server in the
+    LIBERO venv, which this stack does not run in. The interpreter named here is a wrapper that only sets MUJOCO_GL: the
+    driver offers egl and osmesa, a macOS MuJoCo has neither, and the twins render nothing."""
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    if lines == "harness":
+        config = _capx_config(tmp_path / "stack")
+    else:
+        config = _worker_config(tmp_path / "worker", _fake_checkout(tmp_path / "checkout"), depth=False)   # no depth service here
+    wrapper = tmp_path / "server_python"
+    wrapper.write_text(f'#!/bin/sh\nexport MUJOCO_GL=disable\nexec "{sys.executable}" -B "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    out = tmp_path / "episode"
+    command = [sys.executable, "-B", str(root / "scripts" / "react_episode.py"), "--dry-run", "--suite", "robotagentbench_capx",
+               "--task-id", "0", "--seed", "0", "--output-dir", str(out), "--root", str(root), "--mujoco-gl", "egl",
+               "--sam3-url", "http://127.0.0.1:8114", "--molmo-url", "http://127.0.0.1:8122/v1",
+               "--server-arg=--rab-config", f"--server-arg={config}", "--server-arg=--contact-detector", "--server-arg=residual",
+               "--server-arg=--contact-calibration"]
+    done = subprocess.run(command, cwd=root, env={**os.environ, "CAPTAIN_SERVER_PYTHON": str(wrapper),
+                                                  "PYTHONPATH": str(root / "src"), "PYTHONDONTWRITEBYTECODE": "1"},
+                          capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-2000:]
+    result = json.loads((out / "episode_result.json").read_text(encoding="utf-8"))
+    assert result["termination_reason"] == "dry_run" and result["suite"] == "robotagentbench_capx"
+    assert json.loads((out / "robotagentbench" / "episode.json").read_text(encoding="utf-8"))["lines"] == lines
+    assert (out / "result.json").is_file()
+    task = (out / "workspace" / "TASK.md").read_text(encoding="utf-8")
+    assert ("No depth is available" in task) == (lines == "benchmark")

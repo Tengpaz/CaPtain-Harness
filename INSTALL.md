@@ -215,7 +215,9 @@ python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requireme
 ### RobotAgentBench (the 22 CaP-X capabilities)
 
 - **Environment.** `.venv-transfer` (MuJoCo 3 for the twins; OpenCV, which it declares, for `track_target` and
-  `compare_object_observations`) and the perception services, as for the other transfer benchmarks. The benchmark's own
+  `compare_object_observations`) and the perception services, as for the other transfer benchmarks. The environment
+  server runs in `.venv-transfer` as well: `eval/transfer/run_episode.sh` sets `CAPTAIN_SERVER_PYTHON` for this backend,
+  since the driver would otherwise start every suite's server in the LIBERO venv. The benchmark's own
   native environment as its README installs it (Linux x86_64, Docker, the NVIDIA Container Toolkit, an Isaac
   Sim-compatible GPU, its asset release and configuration bank): its Isaac Sim episode runs there unchanged. The scene
   server (`adapters/robotagentbench/scene_server.py`) runs inside that environment, under the benchmark's Isaac Sim

@@ -595,7 +595,7 @@ nothing has run against the benchmark's real worker**.
 **Checked on a CPU.**
 
 ```bash
-.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py                                       # the stack over the double: every capability once, over the socket and over pipes; a room the benchmark ends; and the whole stack again over the mock worker on the benchmark's own lines
+.venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py                                       # the stack over the double: every capability once, over the socket and over pipes; a room the benchmark ends; the whole stack again over the mock worker on the benchmark's own lines; and the real driver's dry run over the double on either connection, its environment server started as its own process where eval/transfer/run_episode.sh starts it
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py    # and over the benchmark's real G1 kinematics, its real OpenEnd control session and SessionHost, its own output rule, and the second connection against its real SessionHost and pipe loop
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_transfer_wiring.py      # and the launcher's two container commands against the benchmark's own
 ```

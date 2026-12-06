@@ -21,7 +21,20 @@ DEFAULT_PROMPT = ("Read TASK.md in this directory and complete the robot task it
                   "Call robot.finish() when you are done.")
 
 
-def harness_python(root: Path) -> Path:
+SERVER_PYTHON_ENV = "CAPTAIN_SERVER_PYTHON"
+LIBERO_ENV_SUITES = ("libero_", "capgym_")   # built on LIBERO's environment: always its venv
+
+
+def harness_python(root: Path, suite: str = "libero") -> Path:
+    """The environment server's interpreter: the LIBERO venv, or ``CAPTAIN_SERVER_PYTHON`` for another environment.
+
+    The suite's builder is imported in the server process, so the server needs that backend's packages: a transfer
+    benchmark's or a real robot's stack names its interpreter in ``CAPTAIN_SERVER_PYTHON``. Unset, or for LIBERO's own
+    suites and CaP-Gym's, every suite takes ``<root>/.venv-libero``, as before.
+    """
+    override = os.environ.get(SERVER_PYTHON_ENV)
+    if override and not suite.startswith(LIBERO_ENV_SUITES):
+        return Path(override)
     return Path(root) / ".venv-libero" / "bin" / "python"
 
 
@@ -58,7 +71,7 @@ def start_server(root: Path, output_dir: Path, *, suite: str, task_id: int, seed
     root = Path(root).resolve()
     output_dir = Path(output_dir).resolve()
     if libero_variant == "libero":
-        python = harness_python(root)
+        python = harness_python(root, suite)
     else:  # LIBERO-PRO / LIBERO-plus: the fork's own venv (a drop-in `libero` package)
         from captain_harness.server.libero_variants import variant_python
 
@@ -204,6 +217,7 @@ def stop_server(process: subprocess.Popen, url: str | None) -> None:
             pass
 
 
-__all__ = ["DEFAULT_PROMPT", "INLINE_TASK_HEADER", "INLINE_TASK_NOTE", "REPO_ROOT", "build_workspace", "harness_python", "http_json",
+__all__ = ["DEFAULT_PROMPT", "INLINE_TASK_HEADER", "INLINE_TASK_NOTE", "LIBERO_ENV_SUITES", "REPO_ROOT", "SERVER_PYTHON_ENV",
+           "build_workspace", "harness_python", "http_json",
            "initial_image_files", "inline_task_items", "restore_workspace", "server_env", "snapshot_workspace", "start_server",
            "stop_server", "wait_for_server"]

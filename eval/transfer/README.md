@@ -25,7 +25,8 @@ talks to the harness over a pipe; a MuJoCo kinematic twin built from the robot's
 ## Common setup
 
 1. Install the harness, the student Python and the perception services as in [`INSTALL.md`](../../INSTALL.md) (`<harness>` below is this repository's checkout).
-2. Harness interpreter for RoboTwin / RoboDojo / SimplerEnv / RobotAgentBench (the twins need MuJoCo 3; CaP-Bench uses `.venv-libero`):
+2. Harness interpreter for RoboTwin / RoboDojo / SimplerEnv / RobotAgentBench (the twins need MuJoCo 3; CaP-Bench uses `.venv-libero`;
+   for RobotAgentBench the environment server runs in it too, through `CAPTAIN_SERVER_PYTHON`, which `run_episode.sh` sets):
    ```bash
    python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requirements-transfer.txt
    ```

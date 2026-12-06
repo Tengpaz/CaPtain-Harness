@@ -203,6 +203,39 @@ def test_robotagentbench_worker_template_is_the_docker_one_with_another_scene(mo
     assert force_calibration(config, True, "benchmark") == (None, False)     # the flag is moot there: nothing moves at reset
 
 
+def test_the_env_server_of_robotagentbench_runs_in_its_own_interpreter(tmp_path: Path, monkeypatch) -> None:
+    """The driver starts the environment server with one fixed interpreter, the LIBERO venv's, and imports the suite's
+    builder in that process. RobotAgentBench's stack needs the transfer interpreter there (MuJoCo 3, Python 3.11), so its
+    runner names it in CAPTAIN_SERVER_PYTHON. Unset, and for LIBERO's and CaP-Gym's suites, nothing changes."""
+    from captain_harness.server import episode_launch
+
+    monkeypatch.delenv(episode_launch.SERVER_PYTHON_ENV, raising=False)
+    (tmp_path / "out").mkdir()
+    commands: list[list[str]] = []
+
+    class Recorder:  # the server is not started; only its command is read
+        def __init__(self, command, **kwargs):
+            commands.append([str(part) for part in command])
+            kwargs["stdout"].close()
+
+    monkeypatch.setattr(episode_launch.subprocess, "Popen", Recorder)
+
+    def interpreter(suite: str) -> Path:
+        episode_launch.start_server(tmp_path / "repo", tmp_path / "out", suite=suite, task_id=0, seed=0,
+                                    images_dir=tmp_path / "images", max_actions=1, max_tool_calls=1, wall_time_s=1.0, mujoco_gl="egl")
+        return Path(commands[-1][0])
+
+    libero = tmp_path / "repo" / ".venv-libero" / "bin" / "python"
+    assert interpreter("robotagentbench_capx") == libero and interpreter("libero_spatial") == libero   # as before
+    monkeypatch.setenv(episode_launch.SERVER_PYTHON_ENV, "/envs/transfer/bin/python")
+    assert interpreter("robotagentbench_capx") == Path("/envs/transfer/bin/python")
+    assert interpreter("libero_spatial") == libero and interpreter("capgym_lift") == libero
+    script = (TRANSFER / "run_episode.sh").read_text(encoding="utf-8")
+    case = script.split("  robotagentbench)", 1)[1].split("\n  *)", 1)[0]
+    assert 'export CAPTAIN_SERVER_PYTHON="$PY"' in case
+    assert script.count("CAPTAIN_SERVER_PYTHON=") == 1     # this backend's case alone: the other backends start as they did
+
+
 def test_robotagentbench_list_follows_the_benchmarks_routing(tmp_path: Path) -> None:
     """With ROBOTAGENTBENCH_ROOT set: the shipped list is what gen_tasks.py reads off that checkout, and what it reads as
     text is what the benchmark's own routing holds. Run the generator under -I with the checkout as an argument."""
