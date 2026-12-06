@@ -1210,10 +1210,12 @@ def test_full_stack_builder_refuses_to_guess_the_gripper(tmp_path: Path) -> None
     assert not (tmp_path / "episode").exists()        # refused before any scene server was launched
 
 
-def test_the_first_run_smoke_script_runs_over_the_mock_scene(tmp_path: Path) -> None:
+@pytest.mark.parametrize("transport", ["socket", "stdio"])
+def test_the_first_run_smoke_script_runs_over_the_mock_scene(tmp_path: Path, transport: str) -> None:
     """scripts/rab_scene_smoke.py is the first GPU run's checklist as a program: what the scene states, a frame per
     camera on disk, a hold, one arm motion, the hand read with the jaw open and shut, a base move, the result. Here it
-    runs against the double, and its calibration mode writes the file a benchmark run then loads."""
+    runs against the double, over either transport (the benchmark's container offers only its own stdin and stdout), and
+    its calibration mode writes the file a benchmark run then loads."""
     import importlib.util
 
     script = Path(__file__).resolve().parents[1] / "scripts" / "rab_scene_smoke.py"
@@ -1221,7 +1223,7 @@ def test_the_first_run_smoke_script_runs_over_the_mock_scene(tmp_path: Path) -> 
     smoke = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(smoke)
     out = tmp_path / "smoke"
-    assert smoke.main(["--config", str(_capx_config(tmp_path)), "--out", str(out), "--seed", "3"]) == 0
+    assert smoke.main(["--config", str(_capx_config(tmp_path, transport=transport)), "--out", str(out), "--seed", "3"]) == 0
     report = json.loads((out / "report.json").read_text())
     assert report["init"]["control_steps_at_init"] == 0 and report["init"]["episode_id"] == "mock-scene-3"
     assert report["hold"]["control_steps"] == 5 and report["hold"]["max_abs_joint_change_rad"] == 0.0
@@ -1235,11 +1237,11 @@ def test_the_first_run_smoke_script_runs_over_the_mock_scene(tmp_path: Path) -> 
     assert report["result"]["status"] == "running"
 
     force = tmp_path / "force_calibration.json"
-    argv = ["--config", str(_capx_config(tmp_path)), "--out", str(tmp_path / "calibration"), "--seed", "3"]
+    argv = ["--config", str(_capx_config(tmp_path, transport=transport)), "--out", str(tmp_path / "calibration"), "--seed", "3"]
     assert smoke.main([*argv, "--calibrate", "--force-file", str(force)]) == 0
     record = json.loads(force.read_text())
     assert set(record["arms"]) == {"left", "right"} and record["arms"]["right"]["method"]
-    built = _capx_world(tmp_path, _capx_config(tmp_path, force_file=force))    # what a benchmark run then does with it
+    built = _capx_world(tmp_path, _capx_config(tmp_path, transport=transport, force_file=force))   # what a benchmark run then does with it
     try:
         assert built.env._driver.sim.state["control_index"] == 0 and "static calibration" in built.logs[0]
     finally:
@@ -1860,7 +1862,8 @@ def test_the_worker_scene_over_the_benchmarks_real_session_host(tmp_path: Path) 
     assert set(json.loads(kept.read_text())) == {"at_finish", "at_close"} and scene.channel.process.poll() == 0
 
 
-def test_the_smoke_script_writes_the_worker_connections_camera_calibration(tmp_path: Path) -> None:
+@pytest.mark.parametrize("transport", ["socket", "stdio"])
+def test_the_smoke_script_writes_the_worker_connections_camera_calibration(tmp_path: Path, transport: str) -> None:
     """`--camera-file` joins the two connections: what the scene server reads off the stage becomes the file the
     benchmark's own lines need (scene.camera_calibration_file). Over the double, whose head camera is a fixed mount
     and not on the model's link, the reading changes with the head pose and the report says so: on a GPU machine that
@@ -1873,8 +1876,8 @@ def test_the_smoke_script_writes_the_worker_connections_camera_calibration(tmp_p
     spec.loader.exec_module(smoke)
     out = tmp_path / "smoke"
     camera_file = out / "camera_calibration.json"
-    assert smoke.main(["--config", str(_capx_config(tmp_path)), "--out", str(out), "--seed", "3", "--camera-file",
-                       str(camera_file)]) == 0
+    assert smoke.main(["--config", str(_capx_config(tmp_path, transport=transport)), "--out", str(out), "--seed", "3",
+                       "--camera-file", str(camera_file)]) == 0
     report = json.loads((out / "report.json").read_text())
     written = json.loads(camera_file.read_text())
     assert written["schema"] == "captain-rab-camera-calibration/v1" and set(written["cameras"]) == {"head", "right"}

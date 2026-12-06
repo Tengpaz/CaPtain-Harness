@@ -454,7 +454,11 @@ convention does not fit the hand and the code has to change; no config value rep
 
 **The first run on a GPU machine.** In this order; every step stops at the first refusal and says whose it is. One
 config file, rendered by hand once and then completed, serves the smoke run, the calibration and every episode
-(`RAB_CONFIG`); `run_episode.sh` would otherwise render the template, which has no measurements in it.
+(`RAB_CONFIG`); `run_episode.sh` would otherwise render the template, which has no measurements in it. Either template
+can be that file. With the benchmark's own Docker deployment (Isaac Sim inside its image, none on the host), render
+`robotagentbench_g1_capx_docker.json`: everything below then runs through the container's stdin and stdout, and the
+episode is a restored instance of its release (`restore`, below), which the smoke script takes as `--task`. With Isaac
+Sim installed on the host, render `robotagentbench_g1_capx.json` instead:
 
 ```bash
 export ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench ROBOTAGENTBENCH_PYTHON=<its Isaac Sim Python> \
@@ -469,6 +473,19 @@ python3 eval/transfer/render_config.py configs/benchmarks/robotagentbench_g1_cap
        --camera-file runs/rab/camera_calibration.json                                         # the file is for the second connection
 .venv-transfer/bin/python scripts/rab_scene_smoke.py --config "$RAB_CONFIG" --out runs/rab/calibrate --task <task.json> \
        --calibrate --force-file runs/rab/force_calibration.json                   # step 3
+```
+
+In the benchmark's container the same three commands are:
+
+```bash
+export RAB_CONFIG=$PWD/runs/rab/config.json ROBOTAGENTBENCH_PYTHON=<the benchmark's host Python> \
+       ROBOTAGENTBENCH_LOCK_ROOT=<its GPU lock directory> ROBOTAGENTBENCH_LAUNCH_DIR=<the restored selections> CAPTAIN_HARNESS=$PWD
+python3 eval/transfer/render_config.py configs/benchmarks/robotagentbench_g1_capx_docker.json "$RAB_CONFIG"   # after `restore`, below
+head -1 eval/transfer/robotagentbench/release.jsonl > runs/rab/first.json     # one line of the list: its rab_launch is a selection.json
+.venv-transfer/bin/python scripts/rab_scene_smoke.py --config "$RAB_CONFIG" --out runs/rab/smoke --task runs/rab/first.json \
+       --camera-file runs/rab/camera_calibration.json
+.venv-transfer/bin/python scripts/rab_scene_smoke.py --config "$RAB_CONFIG" --out runs/rab/calibrate --task runs/rab/first.json \
+       --calibrate --force-file runs/rab/force_calibration.json
 ```
 
 1. **Smoke run.** Needs no calibration number; `<task.json>` names the episode's launch (`rab_launch`). What each step
@@ -534,10 +551,11 @@ benchmark's own rule places the output of the run (`docker_workflow.output_root`
 owner's directory, which differs for short tasks, OpenEnd, Task Discovery and long tasks). The environment needs
 `OMNI_KIT_ACCEPT_EULA=YES`, as the benchmark's own runs do. `RAB_TEMPLATE=robotagentbench_g1_capx_docker.json` makes
 `run_episode.sh` render that template; then `ROBOTAGENTBENCH_PYTHON` is the benchmark's host Python, and
-`[ROBOTAGENTBENCH_IMAGE]`, `[ROBOTAGENTBENCH_DOCKER_HOST]` name its image and Docker socket. The smoke run and the
-calibration above need a scene server reached directly (Isaac Sim Python, or a wrapper): the container path is for
-episodes. An opt-in test holds the command the launcher assembles against the benchmark's own `worker_command` for the
-same selection, Docker doubled. Not run.
+`[ROBOTAGENTBENCH_IMAGE]`, `[ROBOTAGENTBENCH_DOCKER_HOST]` name its image and Docker socket. The smoke run, the
+calibration and `--camera-file` run over the container's lines as well, so no Isaac Sim Python is needed on the host:
+give the episode's restored selection to the smoke script (`--task`, a line of the release list; the CPU tests hold both
+transports). An opt-in test holds the command the launcher assembles against the benchmark's own `worker_command` for
+the same selection, Docker doubled. Not run.
 
 **The second connection: the benchmark's own worker, from outside.** `scene.lines: "benchmark"`
 (`configs/benchmarks/robotagentbench_g1_capx_worker.json`, `RAB_TEMPLATE=robotagentbench_g1_capx_worker.json`) is how the

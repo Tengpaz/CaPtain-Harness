@@ -2,9 +2,10 @@
 """First run of the RobotAgentBench scene server on a GPU machine: what to look at before any agent is started.
 
 With the backend config of the robotagentbench_capx suite this launches the scene server on the launch the config
-names, or on the one a task JSON names with `--task` (its rab_launch: the same rule as a benchmark episode), under the
-benchmark's Isaac Sim Python (on a CPU the mock scene server) and prints, step by step, what the first GPU run has to
-establish (docs/harness.md, "The first run on a GPU machine"):
+names, or on the one a task JSON names with `--task` (its rab_launch: the same rule as a benchmark episode): under the
+benchmark's Isaac Sim Python, or in the benchmark's own container over its stdin and stdout (the container template; on
+a CPU the mock scene server, over either transport), and prints, step by step, what the first GPU run has to establish
+(docs/harness.md, "The first run on a GPU machine"):
 
   init      the episode, the benchmark's public task context, the cameras' calibration, the joint limits, both hands
   frames    one frame per camera, written to --out as PNG and NPY: check the intrinsics against a point you know
