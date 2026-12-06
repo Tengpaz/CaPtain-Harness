@@ -153,7 +153,7 @@ git clone https://github.com/liberomax/LIBERO-MAX && git -C LIBERO-MAX checkout 
 - **Embodiment.** Two Franka Pandas (RoboTwin's `franka-panda` embodiment) are placed on the official instances.
 
 ```bash
-python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requirements-transfer.txt   # mujoco 3.3.7 for the kinematic twins
+python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requirements-transfer.txt pytest   # mujoco 3.3.7 for the kinematic twins; pytest, which the requirements do not bring, for the checks
 ```
 
 ### RoboDojo
