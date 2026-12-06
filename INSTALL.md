@@ -249,6 +249,12 @@ python3.11 -m venv .venv-transfer && .venv-transfer/bin/pip install -r requireme
   with `--camera-file` (`ROBOTAGENTBENCH_CAMERA_CALIBRATION`), and nothing of the harness is installed in the container.
   It gives the agent the official observation and no simulator depth, calibration or force
   ([docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx)). Not run.
+- **Where jobs are containers** (a cluster with no Docker inside its jobs): `scripts/rab_job_image.sh` builds one image
+  from the benchmark's own, with the harness's two interpreters and bubblewrap in it, and Isaac Sim then runs natively in
+  the job from the direct template; `scripts/rab_job_check.py`, run in a job of it, says what that node can do (its GPUs,
+  Vulkan, the sandbox, the interpreters, Isaac Sim rendering, power). `.venv-transfer/bin/python -m pytest -q
+  tests/test_rab_job_check.py` covers both without a GPU. Neither has been run on such a cluster yet
+  ([docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx)).
 - **Inputs the agent uses.** Beyond the benchmark's official observation: rendered depth (head and the primary arm's
   wrist), camera intrinsics/extrinsics, a wrist force read through the joint that carries each gripper, and SAM3 +
   Molmo2-8B. Not given: the navigation map and the second wrist camera; the frames are each camera's central square at

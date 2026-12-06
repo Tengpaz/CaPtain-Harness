@@ -23,6 +23,7 @@ pinned submodule at `harness/`.
 | change a simulator backend | `src/captain_harness/adapters/{libero,robotwin2,robodojo,simplerenv,capgym}/`; LIBERO variants in `server/libero_variants.py`, `server/libero_max_events.py` |
 | the RobotAgentBench input adapter (in progress) | `src/captain_harness/adapters/robotagentbench/` (`source.py` is the only seam to the benchmark, `transport.py` speaks its bridge lines), `scripts/rab_mock_episode.py`, [docs/harness.md](docs/harness.md#robotagentbench-backend-input-adapter-work-in-progress) |
 | RobotAgentBench with the 22 CaP-X capabilities (GPU side not run yet) | same directory: `scene_server.py` runs under the benchmark's Isaac Sim Python, in its container or not, `scene.py` is its client (socket or pipes), `capx_episode.py` the builder; `worker_scene.py` is the second connection (`scene.lines: benchmark`: the benchmark's own worker, unmodified, driven from outside over its lines, as its Codex agent is); `scripts/rab_scene_smoke.py` (the first GPU run), `scripts/rab_scene_launch.py` (the benchmark's own container: restore, serve; `--lines` picks what it ends in), `eval/transfer/robotagentbench/` (task lists, generator), [docs/harness.md](docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx) |
+| RobotAgentBench where jobs are containers (no Docker in a job; not run on such a cluster yet) | `scripts/rab_job_image.sh` + `scripts/rab_job_image.Dockerfile` (the job image: the benchmark's own plus the harness's interpreters and bubblewrap), `scripts/rab_job_check.py` + `scripts/rab_isaac_render.py` (what a node has to be able to do, checked in the job), `tests/test_rab_job_check.py` |
 | connect real hardware | driver protocol in `src/captain_harness/adapters/hardware/facade.py`, episode builder `adapters/hardware/episode.py` |
 | configs | `configs/benchmarks/` (templates with `${VAR}` paths), `configs/calibration/` (per-robot profiles), `configs/protocols/` |
 | perception / policy / depth services | `services/start_perception.sh`, `services/serve_policy.sh`, `services/depth_server.py` |
@@ -97,6 +98,8 @@ ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench <python> -m pytest -q tests/test_t
                                                                           # the 22 CaP-X capabilities over the scene double, and over a mock worker on the benchmark's own lines; seconds
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py \
                                                                           # also the benchmark's real G1 kinematics, OpenEnd session, output rule and real session host (opt-in)
+.venv-transfer/bin/python -m pytest -q tests/test_rab_job_check.py \
+                                                                          # the node check over a fake nvidia-smi and vulkaninfo, its probes unisolated, and the image's build prepared without Docker; seconds
 MUJOCO_GL=osmesa .venv-libero/bin/python -m pytest -q                  # full suite, ~20 min CPU (known failures: RELEASE_NOTES.md)
 for f in scripts/*.sh scripts/models/*.sh services/*.sh eval/*.sh eval/transfer/*.sh; do bash -n "$f" || echo "FAIL $f"; done
 scripts/download_models.sh --dry-run all

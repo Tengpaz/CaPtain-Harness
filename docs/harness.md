@@ -592,9 +592,61 @@ and the one to compare with them. It needs the first connection's smoke run once
 `worker_command`, Docker doubled, and the receipt against what the scene reads); **no container has been started and
 nothing has run against the benchmark's real worker**.
 
+**Where jobs are containers.** A cluster may run every job as a container of an image pulled from a registry, with no
+Docker inside the job and no GPU on the machine one logs into. The benchmark's own deployment does not fit such a job: it
+launches a Docker container of its own. The direct template does: Isaac Sim runs natively in the job, from the benchmark's
+own image, with the harness beside it.
+
+- **The image**: `scripts/rab_job_image.sh` builds `scripts/rab_job_image.Dockerfile` on the benchmark's image (built
+  once from its checkout as its README says, `robotagentbench:native`) and adds what an episode needs: bubblewrap,
+  `vulkan-tools`, and two interpreters on the benchmark's CPython 3.11, `/opt/captain/transfer` (`requirements-transfer.txt`
+  and `pytest`) and `/opt/captain/student` (`requirements-student.txt`), and the driver's paths. `--target services`
+  adds `/opt/captain/services` (vLLM, `transformers`, MoGe-2: the policy, Molmo2-8B and depth services of the install
+  guide); `--target sam3` adds CaP-X with its sam3 submodule, as its README installs it (`/opt/captain/capx/.venv`; needs
+  `third_party/cap-x`, fetched by `scripts/setup_third_party.sh --capx`). The repository is not in the image: a job reads
+  it from shared storage. Build where Docker is (the development machine), then push:
+
+  ```bash
+  scripts/rab_job_image.sh --tag <registry>/<project>/captain-rab:<tag> --push        # --dry-run shows the command
+  ```
+
+- **The node check**: `scripts/rab_job_check.py`, run in a worker of that image before the first episode. Each check ends
+  `PASS`, `FAIL`, `WARN` or `SKIP`, and `report.json` keeps the details: the GPUs `nvidia-smi` lists and whether other
+  jobs' processes are on them (the benchmark admits a GPU only when nothing runs on it yet); torch's CUDA devices mapped
+  to `nvidia-smi` indices, which is what `--gpu` takes; the Vulkan loader and the NVIDIA driver's ICD (one is written and
+  tried when the container runtime has mounted none); the agent's sandbox, with the command the driver runs; the agent's
+  interpreter in it, on the harness's own runtime probe; the transfer interpreter's libraries; the benchmark's Isaac Sim
+  profile; and, with `--with-driver-check`, the real driver's dry run of this checkout. The default mode then starts Isaac
+  Sim headless (`scripts/rab_isaac_render.py`: an emissive cube rendered to an image, minutes on a job's first start) and
+  logs `nvidia-smi` power around it.
+
+  ```bash
+  export CAPTAIN_TRANSFER_PYTHON=/opt/captain/transfer/bin/python STUDENT_PYTHON=/opt/captain/student/bin/python \
+         ROBOTAGENTBENCH_PYTHON=/usr/local/bin/python3.11 ROBOTAGENTBENCH_SDK_SITE=/opt/robotagentbench/native \
+         OMNI_KIT_ACCEPT_EULA=YES
+  /opt/captain/transfer/bin/python scripts/rab_job_check.py --out <dir on shared storage> --with-driver-check
+  /opt/captain/transfer/bin/python scripts/rab_job_check.py power --out <dir> --interval 5   # logs until Ctrl-C
+  ```
+
+  `power` alone logs a real episode or a service until it is stopped, then summarises each GPU against `--min-watts`
+  (400 by default: half of an H200's limit, one laboratory's rule, measured here and not enforced).
+- **What else a job needs**: the benchmark's directories of the direct template above (`ROBOTAGENTBENCH_ROOT`,
+  `ROBOTAGENTBENCH_RUNTIME`, `ROBOTAGENTBENCH_LAUNCH_DIR`, `ROBOTAGENTBENCH_LOCK_ROOT`, `ROBOTAGENTBENCH_NATIVE_OUT`), on
+  shared storage and by canonical paths; `ROBOTAGENTBENCH_GPU`, an `nvidia-smi` index inside the job; `CAPTAIN_HARNESS`.
+- **The services on a GPU of their own**: the benchmark admits a GPU only when nothing runs on it, so the policy server
+  cannot share an episode's. One job runs the services of the install guide (`VLLM_BIN=/opt/captain/services/bin/vllm`,
+  `TOOLS_PYTHON=/opt/captain/capx/.venv/bin/python`) and binds them on ports the cluster leaves to its jobs (its
+  documentation says which to avoid); the episode jobs reach them by its node's name (`POLICY_URL`, `SAM3_URL`,
+  `MOLMO_URL`, `CAPTAIN_DEPTH_URL`). `services/*.sh` keep a `CUDA_VISIBLE_DEVICES` the scheduler set and move only when
+  `POLICY_GPU`, `SAM3_GPU` or `MOLMO_GPU` says so.
+- **What it rests on, and what is not verified**: the image has never been built, Isaac Sim has never run natively in a
+  job, bubblewrap has never run in a job container, and the power of these workloads is unmeasured. The node check is
+  the first thing to run on such a cluster, and its `report.json` decides each of these.
+
 **Checked on a CPU.**
 
 ```bash
+.venv-transfer/bin/python -m pytest -q tests/test_rab_job_check.py                                        # the node check's GPU, Vulkan and power paths over a fake nvidia-smi and a fake vulkaninfo, its sandbox and student probes unisolated, the image's build prepared without Docker, and the service scripts keeping the scheduler's GPUs
 .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py                                       # the stack over the double: every capability once, over the socket and over pipes; a room the benchmark ends; the whole stack again over the mock worker on the benchmark's own lines; and the real driver's dry run over the double on either connection, its environment server started as its own process where eval/transfer/run_episode.sh starts it
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py    # and over the benchmark's real G1 kinematics, its real OpenEnd control session and SessionHost, its own output rule, and the second connection against its real SessionHost and pipe loop
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_transfer_wiring.py      # and the launcher's two container commands against the benchmark's own
@@ -611,12 +663,6 @@ ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytes
   test runs the harness's scene against the benchmark's real `SessionHost` and pipe loop, over the mock's session); that
   the public robot model's link frames are the simulator's, which `camera_in_link.max_abs_diff` of the smoke run says;
   how good the monocular depth is for the 3-D tools; and what one render per reply costs over an episode.
-- Everything Isaac-bound in `scene_server.py` has never been run: the depth annotator's array shape, the intrinsics
-  against Kit's aperture policy, the frame and the free-motion baseline of the wrist-force read-back, the hand reading
-  (its bounding-box purposes), and that a second render pass leaves the benchmark's own capture unchanged.
-- The scene server inside the benchmark's Docker image: the launcher's command is the benchmark's own up to the image,
-  and nothing has started a container. The first run has to establish that the image accepts the scene server's path
-  inside it, that the lines survive `docker run --interactive`, and that the container ends with the harness's close.
 - No model has run on it: neither a GPT trial nor a CaPtain checkpoint. The Linux sandbox (bwrap) was not exercised on
   this backend.
 - The eleven tasks on the dedicated owners are not served (above: their owners need what the public package does not
