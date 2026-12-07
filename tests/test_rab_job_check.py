@@ -270,3 +270,36 @@ def test_the_render_worker_starts_under_the_handoff_flags_and_reports_rather_tha
     result = json.loads(done.stdout.strip().splitlines()[-1].removeprefix("RENDER_RESULT "))
     assert done.returncode == 1 and result["ok"] is False and result["error"].startswith("ModuleNotFoundError: No module named 'isaacsim'"), (done.stdout, done.stderr[-500:])
     assert result["driver_library"].startswith("libcuda.so.1 does not load") and tmp_path.joinpath("frames").is_dir()
+
+
+SMI_IDLE = """#!/bin/sh
+case "$1" in
+  --query-gpu=index,uuid,memory.used,utilization.gpu) printf '%s\\n' "0, GPU-1111, 20, 0" "1, GPU-2222, 40000, 57" ;;
+  *) exit 9 ;;
+esac
+"""
+
+
+def test_gpu_index_is_the_gpu_the_scheduler_named_else_the_idle_one(tmp_path):
+    """What an episode job gives the benchmark as --gpu: the GPU named in CUDA_VISIBLE_DEVICES (as an index, or as a UUID
+    nvidia-smi translates), else the first idle one by the benchmark's own rule. A named GPU that is not found is an error
+    and never a guess: another GPU of the node may be idle and not be this job's."""
+    env = {"PATH": executable(tmp_path / "bin" / "nvidia-smi", SMI_IDLE) + os.pathsep + os.environ["PATH"], "CUDA_VISIBLE_DEVICES": ""}
+    index = lambda named="": run_check(["gpu-index"], env={**env, "CUDA_VISIBLE_DEVICES": named}).stdout.strip()
+    assert index() == "0" and index("1") == "1" and index("GPU-2222") == "1" and index("gpu-2222, GPU-1111") == "1"
+    assert index("3,5") == "0"                                           # two named, two listed: the container numbers its own from 0
+    named_not_found = run_check(["gpu-index"], env={**env, "CUDA_VISIBLE_DEVICES": "3"})
+    assert named_not_found.returncode == 1 and "CUDA_VISIBLE_DEVICES names 3, which is not among the GPUs nvidia-smi lists here (0, 1)" in named_not_found.stdout
+    assert "cannot choose the --gpu index" in named_not_found.stdout
+    unknown = run_check(["gpu-index"], env={**env, "CUDA_VISIBLE_DEVICES": "GPU-9999"})
+    assert unknown.returncode == 1 and "names GPU-9999" in unknown.stdout
+    broken = {"PATH": executable(tmp_path / "down" / "nvidia-smi", "#!/bin/sh\necho 'NVIDIA-SMI has failed' >&2\nexit 9\n") + os.pathsep + os.environ["PATH"]}
+    assert run_check(["gpu-index"], env={**broken, "CUDA_VISIBLE_DEVICES": ""}).stdout.strip() == "0"       # nothing named: the node check says the rest
+    failing = run_check(["gpu-index"], env={**broken, "CUDA_VISIBLE_DEVICES": "GPU-2222"})
+    assert failing.returncode == 1 and "CUDA_VISIBLE_DEVICES names GPU-2222 and nvidia-smi cannot say which index that is" in failing.stdout
+
+
+def test_a_busy_first_gpu_is_not_chosen_when_nothing_names_one(tmp_path):
+    busy = SMI_IDLE.replace('"0, GPU-1111, 20, 0" "1, GPU-2222, 40000, 57"', '"0, GPU-1111, 500, 12" "1, GPU-2222, 0, 0"')
+    env = {"PATH": executable(tmp_path / "bin" / "nvidia-smi", busy) + os.pathsep + os.environ["PATH"], "CUDA_VISIBLE_DEVICES": ""}
+    assert run_check(["gpu-index"], env=env).stdout.strip() == "1"

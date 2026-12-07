@@ -4,6 +4,8 @@
     python3 -I eval/transfer/robotagentbench/gen_tasks.py $ROBOTAGENTBENCH_ROOT > eval/transfer/robotagentbench/standalone_23.jsonl
     python3 -I eval/transfer/robotagentbench/gen_tasks.py --release $RAB_ROOT/SavedConfigurations/release.json \
         > eval/transfer/robotagentbench/release.jsonl
+    python3 -I eval/transfer/robotagentbench/gen_tasks.py --release $RAB_ROOT/SavedConfigurations/release.json \
+        --launch-of-selection > <a list for a scene server started directly, after restore>
 
 The benchmark routes eleven of the 34 standalone tasks to owners of their own (its `run_original_worker`): five
 failure-recovery tasks, four atomic-coffee tasks and the two cloth tasks. Each keeps its own line loop, so the harness's
@@ -14,7 +16,9 @@ that go through the benchmark's generic native execution.
 compact state per task and episode, 30 episodes each) and lists every instance the same generic execution serves: the
 short tasks above, the four OpenEnd household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and
 Task Discovery, all through the one hook the harness replaces. Each line names the `selection.json` the benchmark's own
-restore writes for that instance (`scripts/rab_scene_launch.py restore-all`), which the container launcher then serves.
+restore writes for that instance (`scripts/rab_scene_launch.py restore`), which the container launcher then serves.
+`--launch-of-selection` gives the same instances by the launch file each restored selection names instead, for the scene
+server started directly (`launch_of_selections`).
 
 The checkout and the release are read as text (json and ast: none of the benchmark's code is imported), so the checkout
 stays as it is and the script runs under any Python 3. The routing of a saved instance is classified here as the
@@ -31,6 +35,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -151,6 +156,47 @@ def standalone(source: Path) -> tuple[list[dict], list[str]]:
     return rows, own
 
 
+RESTORED_SELECTION = "robotagentbench.restored_compact_initial_state.v1"
+
+
+def launch_of_selections(rows: list[dict]) -> tuple[list[dict], list[str]]:
+    """The rows with `rab_launch` the launch file each restored selection names, for a scene server started directly (it
+    takes a launch; the container launcher takes the selection). Read after `scripts/rab_scene_launch.py restore`, from
+    `$ROBOTAGENTBENCH_LAUNCH_DIR/<name>/selection.json` as the benchmark wrote it: nothing of it is imported. A selection
+    that is not there yet, or that belongs to another runtime than `$ROBOTAGENTBENCH_RUNTIME` (the benchmark restores one
+    task into a runtime of its own), leaves its row out and is named in the second list."""
+    launch_dir, runtime = os.environ.get(LAUNCH_DIR_ENV), os.environ.get("ROBOTAGENTBENCH_RUNTIME")
+    if not launch_dir or not runtime:
+        raise SystemExit(f"--launch-of-selection needs {LAUNCH_DIR_ENV} and ROBOTAGENTBENCH_RUNTIME in the environment")
+    kept, left = [], []
+    for row in rows:
+        try:
+            selection = json.loads((Path(launch_dir) / row["name"] / SELECTION).read_text(encoding="utf-8"))
+            launch = selection["launch"] if selection.get("schema") == RESTORED_SELECTION else None
+            if not isinstance(launch, str) or not launch.startswith("/"):
+                raise ValueError("no launch")
+        except (OSError, KeyError, ValueError):
+            left.append(f"{row['name']} (not restored)")
+            continue
+        if Path(selection.get("runtime", "")) != Path(runtime):
+            left.append(f"{row['name']} (restored into another runtime)")
+            continue
+        kept.append({**row, "rab_launch": launch})
+    return kept, left
+
+
+def emit(rows: list[dict], refused: dict[str, list[str]], left: list[str] = ()) -> None:
+    for row in rows:
+        print(json.dumps(row))
+    served = Counter(row["rab_owner"] for row in rows)
+    text = (f"{len(rows)} saved instances through the generic native execution ("
+            + ", ".join(f"{n} {owner}" for owner, n in sorted(served.items())) + "); not served: "
+            + ("; ".join(f"{len(names)} on the {owner} owner" for owner, names in refused.items()) or "none"))
+    if left:
+        text += f"; no launch file for {len(left)}: " + ", ".join(left)
+    sys.stderr.write(text + "\n")
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 1 and not argv[0].startswith("-"):
         rows, own = standalone(Path(argv[0]).resolve() / "src" / "robotagentbench")
@@ -160,14 +206,12 @@ def main(argv: list[str]) -> int:
                          f"{len(own)} on task-specific owners ({', '.join(own)})\n")
         return 0
     if len(argv) == 2 and argv[0] == "--release":
+        emit(*release_rows(Path(argv[1]).resolve()))
+        return 0
+    if len(argv) == 3 and argv[0] == "--release" and argv[2] == "--launch-of-selection":
         rows, refused = release_rows(Path(argv[1]).resolve())
-        for row in rows:
-            print(json.dumps(row))
-        served = Counter(row["rab_owner"] for row in rows)
-        sys.stderr.write(f"{len(rows)} saved instances through the generic native execution ("
-                         + ", ".join(f"{n} {owner}" for owner, n in sorted(served.items())) + "); not served: "
-                         + ("; ".join(f"{len(names)} on the {owner} owner" for owner, names in refused.items()) or "none")
-                         + "\n")
+        rows, left = launch_of_selections(rows)
+        emit(rows, refused, left)
         return 0
     sys.stderr.write(__doc__)
     return 2

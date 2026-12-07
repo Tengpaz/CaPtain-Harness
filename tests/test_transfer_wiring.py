@@ -156,6 +156,57 @@ def test_robotagentbench_container_template_is_the_direct_one_with_another_scene
     assert 'render "${RAB_TEMPLATE:-robotagentbench_g1_capx.json}" robotagentbench_capx' in script
 
 
+def test_robotagentbench_job_template_is_the_direct_one_behind_the_namespace_tool(monkeypatch) -> None:
+    """The job template is for a cluster whose jobs are containers, where the benchmark's own Docker launch is not
+    available: the direct template's scene server, started behind scripts/rab_job_namespace.py, which makes the paths
+    the benchmark's launcher maps. It needs what the direct one needs but an output directory (the server places its own
+    by the benchmark's rule), and it takes the GPU from the job's environment at each episode rather than from the render:
+    one config serves every episode job."""
+    from captain_harness.adapters.robotagentbench import scene
+
+    render = _load("render_config", TRANSFER / "render_config.py")
+    read = lambda name: json.loads((ROOT / "configs" / "benchmarks" / name).read_text())
+    direct, job = read("robotagentbench_g1_capx.json"), read("robotagentbench_g1_capx_job.json")
+    strip = lambda config: {k: v for k, v in config.items() if k not in ("scene", "notes")}
+    assert strip(direct) == strip(job) and sorted(job["scene"]) == ["launch_argv", "options"]
+    for name in ("CAPTAIN_HARNESS", "ROBOTAGENTBENCH_ROOT", "ROBOTAGENTBENCH_PYTHON", "ROBOTAGENTBENCH_RUNTIME",
+                 "ROBOTAGENTBENCH_SDK_SITE", "ROBOTAGENTBENCH_LOCK_ROOT", "CAPTAIN_SCENE_ROBOT_DIR"):
+        monkeypatch.setenv(name, "/opt/" + name.lower())
+    for name in ("ROBOTAGENTBENCH_LAUNCH", "ROBOTAGENTBENCH_NATIVE_OUT", "ROBOTAGENTBENCH_GPU", "CAPTAIN_TRANSFER_PYTHON"):
+        monkeypatch.delenv(name, raising=False)
+    config = json.loads(render.render((ROOT / "configs" / "benchmarks" / "robotagentbench_g1_capx_job.json").read_text()))
+    assert "output" not in config["scene"] and "transport" not in config["scene"]        # a socket, and the server's own output
+    argv = config["scene"]["launch_argv"]
+    assert argv[:5] == ["/opt/captain/transfer/bin/python", "/opt/captain_harness/scripts/rab_job_namespace.py", "--runtime",
+                        "/opt/robotagentbench_runtime", "--"]
+    server = argv[5:]
+    assert server[:2] == ["/opt/robotagentbench_python",
+                          "/opt/captain_harness/src/captain_harness/adapters/robotagentbench/scene_server.py"]
+    valued, alone, index = {}, [], 2
+    while index < len(server):
+        if server[index] == "--execute":
+            alone.append(server[index])
+            index += 1
+        else:
+            valued[server[index]] = server[index + 1]
+            index += 2
+    assert valued == {"--runtime": "/opt/robotagentbench_runtime", "--sdk-site": "/opt/robotagentbench_sdk_site",
+                      "--launch": "$ROBOTAGENTBENCH_LAUNCH", "--lock-root": "/opt/robotagentbench_lock_root",
+                      "--gpu": "$ROBOTAGENTBENCH_GPU", "--robot-dir": "$CAPTAIN_SCENE_ROBOT_DIR"} and alone == ["--execute"]
+    left = {m.group(1) or m.group(3) for value in argv for m in scene._VARIABLE.finditer(value)}
+    assert left == {"ROBOTAGENTBENCH_LAUNCH", "CAPTAIN_SCENE_ROBOT_DIR", "ROBOTAGENTBENCH_GPU"}
+    assert "CAPTAIN_SCENE_ROBOT_DIR" in scene.EPISODE_VARIABLES                  # set by the harness when it launches the server
+    with pytest.raises(ValueError, match=r"variables that are not set: \$\{ROBOTAGENTBENCH_GPU\} \(an operator's variable: render the config, or set it\)"):
+        scene.launch_command(config["scene"], {}, "/prepared/launch.json")     # the job names its GPU (run_episode.sh passes it on)
+    monkeypatch.setenv("ROBOTAGENTBENCH_GPU", "3")
+    command, environment = scene.launch_command(config["scene"], {}, "/prepared/launch.json")
+    assert command[:5] == argv[:5] and command[command.index("--launch") + 1] == "/prepared/launch.json"     # the episode's launch
+    assert command[command.index("--gpu") + 1] == "3" and "--output" not in command and environment["ROBOTAGENTBENCH_GPU"] == "3"
+    monkeypatch.setenv("ROBOTAGENTBENCH_GPU", "5")                             # the next episode job, another GPU: the same config
+    later, _ = scene.launch_command(config["scene"], {}, "/prepared/other.json")
+    assert later[later.index("--gpu") + 1] == "5" and later[later.index("--launch") + 1] == "/prepared/other.json"
+
+
 def test_robotagentbench_worker_template_is_the_docker_one_with_another_scene(monkeypatch) -> None:
     """The worker template is the second way to connect the stack, the benchmark's own Codex connection: the benchmark's
     own worker, driven by the harness from outside. It needs what the docker template needs and two things more, the
@@ -398,6 +449,39 @@ def test_robotagentbench_release_list(tmp_path: Path) -> None:
     (tmp_path / "elsewhere.json").write_text(json.dumps(bank))
     with pytest.raises(SystemExit, match="member of the release"):
         gen.release_rows(tmp_path / "elsewhere.json")
+
+
+def test_robotagentbench_release_list_by_launch_file(tmp_path: Path, monkeypatch) -> None:
+    """`--launch-of-selection`: the same rows by the launch file each restored selection names, for a scene server started
+    directly (it takes a launch; the container launcher takes the selection). A selection not restored yet, or restored
+    into another runtime, leaves its row out and is named."""
+    gen = _load("rab_gen_tasks_launch", TRANSFER / "robotagentbench" / "gen_tasks.py")
+    release, _ = _release_world(tmp_path)
+    launches, runtime = tmp_path / "launches", tmp_path / "Runtime"
+
+    def restored(name: str, launch: str, *, of=runtime) -> None:
+        (launches / name).mkdir(parents=True)
+        (launches / name / "selection.json").write_text(json.dumps({
+            "schema": "robotagentbench.restored_compact_initial_state.v1", "runtime": str(of), "launch": launch}))
+
+    restored("dinner_e01", "/rt/short_tasks/agent_probe_v1/runs/dinner_e01/launch.json")
+    restored("prepare_coffee_e01", "/rt/short_tasks/agent_probe_v1/runs/prepare_coffee_e01/launch.json")
+    restored("stock_wooden_tray_interference_e01", "/elsewhere/launch.json", of=launches / "x-relocation-runtime")
+    monkeypatch.setenv("ROBOTAGENTBENCH_LAUNCH_DIR", str(launches))
+    monkeypatch.setenv("ROBOTAGENTBENCH_RUNTIME", str(runtime))
+    out = subprocess.run([sys.executable, "-I", str(TRANSFER / "robotagentbench" / "gen_tasks.py"), "--release", str(release),
+                          "--launch-of-selection"], capture_output=True, text=True, check=True)
+    rows = [json.loads(line) for line in out.stdout.splitlines()]
+    assert [(r["name"], r["rab_launch"]) for r in rows] == [
+        ("dinner_e01", "/rt/short_tasks/agent_probe_v1/runs/dinner_e01/launch.json"),
+        ("prepare_coffee_e01", "/rt/short_tasks/agent_probe_v1/runs/prepare_coffee_e01/launch.json")]
+    assert rows[0]["rab_episode"] == 1 and rows[0]["rab_owner"] == "room" and len(rows[0]["rab_release_sha256"]) == 64
+    assert "no launch file for 7: dinner_e02 (not restored), long_task_22_e03 (not restored), microwave_heat_take_e04 (not restored), " \
+        "outing_e30 (not restored), select_drink_e01 (not restored), stock_wooden_tray_interference_e01 (restored into another " \
+        "runtime), task_discovery_e01 (not restored)" in out.stderr
+    monkeypatch.delenv("ROBOTAGENTBENCH_RUNTIME")
+    with pytest.raises(SystemExit, match="ROBOTAGENTBENCH_RUNTIME"):
+        gen.launch_of_selections([{"name": "dinner_e01"}])
 
 
 @pytest.mark.skipif(not os.environ.get("ROBOTAGENTBENCH_ROOT"), reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout")

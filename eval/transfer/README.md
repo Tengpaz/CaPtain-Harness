@@ -225,6 +225,10 @@ episode; a line's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` in t
   household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and Task Discovery. A line's `rab_launch`
   is the `selection.json` the benchmark's own restore writes for it, `$ROBOTAGENTBENCH_LAUNCH_DIR/<name>/selection.json`,
   and it records the instance's seed and the release's hash. The instances on the other owners are counted apart.
+- `gen_tasks.py --release <release.json> --launch-of-selection`: the same instances by the launch file each restored
+  selection names (`$ROBOTAGENTBENCH_LAUNCH_DIR` and `ROBOTAGENTBENCH_RUNTIME` in the environment), for the scene server
+  started directly, which takes a launch where the container launcher takes the selection. An instance not restored, or
+  restored into a runtime of its own (`stock_wooden_tray_interference` is), is left out and named.
 
 ```bash
 python3 -I eval/transfer/robotagentbench/gen_tasks.py $ROBOTAGENTBENCH_ROOT > eval/transfer/robotagentbench/standalone_23.jsonl
@@ -238,6 +242,11 @@ The release list runs in the benchmark's own container ([docs/harness.md](../../
 `scripts/rab_scene_launch.py restore` writes its selections (the benchmark's own `restore`, resumable), and
 `RAB_TEMPLATE=robotagentbench_g1_capx_docker.json` makes `run_episode.sh` render the config whose scene command is the
 launcher (`serve`), on the container's stdin and stdout.
+
+Where a job is a container and there is no Docker in it, `RAB_TEMPLATE=robotagentbench_g1_capx_job.json` starts the scene
+server directly, behind `scripts/rab_job_namespace.py`, which makes the benchmark's own paths inside the job;
+`scripts/rab_cluster.sh` holds every step of that, the lists included (`rab restore`; its `RAB_CONFIG`), in
+[docs/robotagentbench-cluster-runbook.md](../../docs/robotagentbench-cluster-runbook.md).
 
 The same list runs on the second connection, `RAB_TEMPLATE=robotagentbench_g1_capx_worker.json`: the launcher's `serve
 --lines benchmark` ends the benchmark's own container command in its own worker, unmodified, and the harness drives it

@@ -26,6 +26,8 @@ transfer interpreter, on a checkout of this repository:
 
     /opt/captain/transfer/bin/python scripts/rab_job_check.py power --out <dir> --interval 5
 
+``gpu-index`` prints the one number an episode of this job gives the benchmark as ``--gpu``, or says why it cannot.
+
 ``report.json`` holds every detail; the exit status is 1 when a check failed. The interpreters are the image's unless the
 environment names others (CAPTAIN_TRANSFER_PYTHON, STUDENT_PYTHON, ROBOTAGENTBENCH_PYTHON, ROBOTAGENTBENCH_SDK_SITE).
 ``--no-sandbox`` runs the student probe unisolated, to test the rest of a node that has no bubblewrap yet.
@@ -343,6 +345,38 @@ def check_cuda(report: Report, paths: dict[str, str]) -> None:
     check.details["gpu_argument"] = mapped[0]
     check.summary += f"; --gpu takes an nvidia-smi index, {mapped[0]} here"
     report.add(check)
+
+
+def gpu_index(smi: str | None) -> str:
+    """The nvidia-smi index an episode of this job gives the benchmark as ``--gpu``: the GPU the scheduler named in
+    CUDA_VISIBLE_DEVICES (an index, or a UUID nvidia-smi lists), else the first that is idle by the benchmark's rule; 0
+    where nothing names one and nvidia-smi says nothing. A GPU that was named and is not found is an error, never a
+    guess: another GPU of the node may be idle and not be this job's."""
+    named = [part.strip() for part in (os.environ.get("CUDA_VISIBLE_DEVICES") or "").split(",") if part.strip()]
+    try:
+        gpus = smi_rows(smi, "gpu", ("index", "uuid", "memory.used", "utilization.gpu")) if smi else []
+    except (OSError, RuntimeError) as exc:
+        if named:
+            raise SystemExit(f"CUDA_VISIBLE_DEVICES names {', '.join(named)} and nvidia-smi cannot say which index that is: {exc}")
+        return "0"
+    listed = [gpu["index"] for gpu in gpus]
+    if named:
+        first = named[0]
+        if first.isdigit():
+            if first in listed or not listed:
+                return first
+            if len(listed) == len(named):          # the container numbers the GPUs it was given from 0
+                return listed[0]
+        else:
+            match = [gpu for gpu in gpus if gpu["uuid"].lower().replace("-", "") == first.lower().replace("-", "")]
+            if match:
+                return match[0]["index"]
+        raise SystemExit(f"CUDA_VISIBLE_DEVICES names {first}, which is not among the GPUs nvidia-smi lists here "
+                         f"({', '.join(listed) or 'none'}): scripts/rab_cluster.sh cannot choose the --gpu index")
+    for gpu in gpus:
+        if (number(gpu["memory.used"]) or 0) <= 32 and number(gpu["utilization.gpu"]) == 0:
+            return gpu["index"]
+    return "0"
 
 
 def icd_manifests(env: dict[str, str]) -> list[str]:
@@ -711,7 +745,7 @@ def finish(report: Report, started: float) -> int:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", nargs="?", choices=("all", "node", "power"), default="all")
+    parser.add_argument("mode", nargs="?", choices=("all", "node", "power", "gpu-index"), default="all")
     parser.add_argument("--out", help="directory for the report and the logs [runs/node-check/<time>]")
     parser.add_argument("--interval", type=int, default=5, help="seconds between two power samples [5]")
     parser.add_argument("--min-watts", type=float, default=400.0, help="power a GPU should keep up [400: half of an H200's limit]")
@@ -719,11 +753,14 @@ def main(argv=None) -> int:
     parser.add_argument("--with-driver-check", action="store_true", help="also the real driver's dry run, from tests/ (a minute)")
     parser.add_argument("--no-sandbox", action="store_true", help="run the student probe without isolation (bubblewrap missing)")
     args = parser.parse_args(argv)
+    smi = find_nvidia_smi()
+    if args.mode == "gpu-index":                      # for a job's command: the index to give the benchmark's --gpu
+        print(gpu_index(smi))
+        return 0
     out = Path(args.out or Path("runs") / "node-check" / time.strftime("%Y%m%d-%H%M%S")).resolve()
     out.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     report = Report(out)
-    smi = find_nvidia_smi()
 
     if args.mode == "power":
         if not smi:

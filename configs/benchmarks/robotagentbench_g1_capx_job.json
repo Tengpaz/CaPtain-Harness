@@ -1,0 +1,78 @@
+{
+ "robot": "RobotAgentBench AgiBot G1 (mobile dual-arm; the benchmark's own Isaac Sim episode behind the harness scene server)",
+ "primary_arm": "right",
+ "robotagentbench": {
+  "root": "${ROBOTAGENTBENCH_ROOT}"
+ },
+ "scene": {
+  "launch_argv": [
+   "${CAPTAIN_TRANSFER_PYTHON:-/opt/captain/transfer/bin/python}",
+   "${CAPTAIN_HARNESS}/scripts/rab_job_namespace.py",
+   "--runtime",
+   "${ROBOTAGENTBENCH_RUNTIME}",
+   "--",
+   "${ROBOTAGENTBENCH_PYTHON}",
+   "${CAPTAIN_HARNESS}/src/captain_harness/adapters/robotagentbench/scene_server.py",
+   "--runtime",
+   "${ROBOTAGENTBENCH_RUNTIME}",
+   "--sdk-site",
+   "${ROBOTAGENTBENCH_SDK_SITE}",
+   "--launch",
+   "$ROBOTAGENTBENCH_LAUNCH",
+   "--lock-root",
+   "${ROBOTAGENTBENCH_LOCK_ROOT}",
+   "--gpu",
+   "$ROBOTAGENTBENCH_GPU",
+   "--execute",
+   "--robot-dir",
+   "$CAPTAIN_SCENE_ROBOT_DIR"
+  ],
+  "options": {}
+ },
+ "control": {
+  "control_frequency_hz": 20,
+  "max_steps_per_call": 600,
+  "osc_output_max": [
+   0.05,
+   0.05,
+   0.05,
+   0.5,
+   0.5,
+   0.5
+  ],
+  "max_goal_step_m": 0.01,
+  "max_goal_step_rad": 0.08,
+  "enforce_limits_without_clipping": true
+ },
+ "cameras": {
+  "agentview": {
+   "scene_camera": "head",
+   "depth": true
+  },
+  "robot0_eye_in_hand": {
+   "scene_camera": "right",
+   "depth": true
+  }
+ },
+ "calibration": {
+  "profile_id": "robotagentbench-g1-v0",
+  "tcp_offset_local_m": null,
+  "gripper": {
+   "profile_id": "agibot-g1-hand-v0",
+   "max_width_m": null,
+   "fingertip_depth_m": null,
+   "finger_height_m": null
+  }
+ },
+ "notes": [
+  "Inputs beyond the benchmark's official policy observation (declared in docs/harness.md): rendered depth for every camera, camera intrinsics and extrinsics, a wrist force read through the joint that carries each gripper, and the SAM3 + Molmo2-8B perception services. navigate maps the benchmark's own base action and adds nothing. The official navigation map and the third camera are not given.",
+  "scene.launch_argv starts scripts/rab_job_namespace.py, then scene_server.py under the benchmark's Isaac Sim Python: where a job is a container of the benchmark's image, the first makes the paths the benchmark's launcher gives an episode as bind mounts of the container it would have started. The scene server admits a launch the benchmark prepared and changes nothing in the benchmark's bootstrap. It has not been run on a GPU machine: read the list at the top of scene_server.py first.",
+  "Variables without braces ($ROBOTAGENTBENCH_LAUNCH, $CAPTAIN_SCENE_OUTPUT, $CAPTAIN_SCENE_ROBOT_DIR) are resolved by the harness when it launches the server for one episode, so the renderer leaves them alone: a task's rab_launch takes the place of $ROBOTAGENTBENCH_LAUNCH for that episode; without one, the operator's variable is used. The output directory must be fresh and inside the benchmark's configured workspace.",
+  "One episode is one prepared launch, one of the benchmark's saved initial configurations; the harness's --seed is recorded and selects nothing.",
+  "calibration: the benchmark publishes the jaw in joint radians only. Measure tcp_offset_local_m, gripper.max_width_m and gripper.fingertip_depth_m on the GPU machine (scripts/rab_scene_smoke.py reads the hand and suggests the three) and put the numbers here; the builder refuses to start without them and guesses nothing. The hand-to-EEF transform comes from the benchmark's public robot contract.",
+  "control.max_steps_per_call: the benchmark allows 600 control steps in one tool call (a whole sandbox program there); the suite caps each motion of the harness at it, so a program with several motions can run longer than the benchmark would allow.",
+  "cameras: the stack's two names, agentview (the benchmark's head camera) and robot0_eye_in_hand (the primary arm's wrist camera). The stack's model-visible text names exactly these two, so the benchmark's third camera, the other wrist, is not given to the model. Each frame is the central square of the official camera at 512x512.",
+  "control.force_calibration_file: a wrist-force calibration measured once offline (scripts/rab_scene_smoke.py --calibrate), loaded by every episode. Without it the stack calibrates by moving both arms before the agent's first call, which spends control steps a benchmark run must not spend.",
+  "TASK.md differs from the frozen LIBERO template; released CaPtain-4B checkpoints are off-distribution on this backend."
+ ]
+}
