@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# RobotAgentBench where jobs are containers: the settings of one installation and the steps of its runbook, in one file.
+#
+#   source <this checkout>/scripts/rab_cluster.sh     # once per shell (bash): loads the settings and defines `rab`
+#   rab <step> [arguments]                            # on the development machine, or in a job of one of the images
+#   bash scripts/rab_cluster.sh <step> [arguments]    # the same from any shell; what a job is started with
+#
+# The settings are five values in ../env.sh on the shared volume (outside both checkouts), created from
+# scripts/rab_cluster.env the first time this file is sourced and filled once; everything else is derived from them.
+# The steps, in the order of docs/robotagentbench-cluster-runbook.md:
+#
+#   development machine   proxy, pull, login, setup, models, images, restore [episodes], submit-services,
+#                        submit-episodes [episodes] [jobs], get <job>, logs <job>, stop <job>
+#   in a job (rab shell)  check, config, smoke, config --from-smoke, calibrate, power -- <command>, episode <task.json>,
+#                        native -- <command>
+#   what a job is given   job-services, job-episodes
+#   anywhere              settings, summarize
+#
+# RAB_DRY_RUN=1 prints the commands a step would give to git, pip, docker, rlaunch and rjob, and runs nothing.
+# Keys and tokens are never written here: HF_TOKEN and OMNI_KIT_ACCEPT_EULA are read from the environment.
+# Optional, beside the settings: CAPTAIN_SERVICE_WAIT (seconds an episode waits for the services [1800]), CAPTAIN_PULL_WAIT
+# (how long rlaunch waits for the image [30m0s]), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY.
+CAPTAIN_HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+export CAPTAIN_HARNESS
+CAPTAIN_WORK=${CAPTAIN_WORK:-$(dirname "$CAPTAIN_HARNESS")}
+export CAPTAIN_WORK
+
+if [ ! -f "$CAPTAIN_WORK/env.sh" ]; then
+  cp "$CAPTAIN_HARNESS/scripts/rab_cluster.env" "$CAPTAIN_WORK/env.sh"
+  echo "rab: settings created at $CAPTAIN_WORK/env.sh, with placeholders: fill them in, then source this file again" >&2
+  return 1 2>/dev/null || exit 1
+fi
+. "$CAPTAIN_WORK/env.sh"
+
+for name in CAPTAIN_STORAGE CAPTAIN_GPU_GROUP CAPTAIN_IMAGE_REGISTRY CAPTAIN_IMAGE_TAG CAPTAIN_PROXY_SCRIPT; do
+  case "${!name:-}" in ''|*'<'*|*'>'*)
+    echo "rab: fill $name in $CAPTAIN_WORK/env.sh" >&2; return 1 2>/dev/null || exit 1 ;; esac
+done
+export CAPTAIN_MOUNT=${CAPTAIN_MOUNT:-/mnt/shared-storage-user/$CAPTAIN_STORAGE}
+export RAB_ROOT=${RAB_ROOT:-$CAPTAIN_WORK/RobotAgentBench} RAB_HOME=$CAPTAIN_WORK/rab
+export RAB_PY=$RAB_ROOT/.venv/bin/python
+export RAB_REPOSITORY=${RAB_REPOSITORY:-https://github.com/AetherLabsAI/RobotAgentBench.git}
+export RAB_ASSETS=${RAB_ASSETS:-assets-0.1.7.json} RAB_INSTANCES=${RAB_INSTANCES:-saved-instances-0.2.17.json}
+export RAB_IMAGE=${RAB_IMAGE:-robotagentbench:native} RAB_TEMPLATE=robotagentbench_g1_capx_job.json
+export CAPTAIN_IMAGE=$CAPTAIN_IMAGE_REGISTRY/captain-rab:$CAPTAIN_IMAGE_TAG
+export CAPTAIN_SERVICES_IMAGE=$CAPTAIN_IMAGE_REGISTRY/captain-rab-sam3:$CAPTAIN_IMAGE_TAG
+export CAPTAIN_MODELS_DIR=$CAPTAIN_WORK/models CAPTAIN_RUNS=$CAPTAIN_WORK/runs
+export CAPTAIN_TRANSFER_PYTHON=${CAPTAIN_TRANSFER_PYTHON:-/opt/captain/transfer/bin/python}
+export STUDENT_PYTHON=${STUDENT_PYTHON:-/opt/captain/student/bin/python}
+export ROBOTAGENTBENCH_ROOT=$RAB_ROOT ROBOTAGENTBENCH_RUNTIME=$RAB_HOME/Runtime
+export ROBOTAGENTBENCH_SDK_SITE=${ROBOTAGENTBENCH_SDK_SITE:-/opt/robotagentbench/native}
+export ROBOTAGENTBENCH_PYTHON=${ROBOTAGENTBENCH_PYTHON:-/usr/local/bin/python3.11}
+export ROBOTAGENTBENCH_LOCK_ROOT=$RAB_HOME/locks ROBOTAGENTBENCH_LAUNCH_DIR=$RAB_HOME/launches
+export ROBOTAGENTBENCH_RELEASE=$RAB_HOME/SavedConfigurations/release.json
+export RAB_CONFIG=$RAB_HOME/config.json RAB_FIRST_TASK=$RAB_HOME/first.json
+export CAPTAIN_JOB_PREFIX=${CAPTAIN_JOB_PREFIX:-captain-rab-}
+CAPTAIN_PYTHON=$CAPTAIN_TRANSFER_PYTHON
+[ -x "$CAPTAIN_PYTHON" ] || CAPTAIN_PYTHON=python3          # outside the images: the development machine's own
+
+rab_die() { echo "rab: $*" >&2; return 1; }
+rab_run() { if [ -n "${RAB_DRY_RUN:-}" ]; then printf '%q ' "$@"; printf '\n'; else "$@"; fi; }
+rab_run_in() { local directory=$1; shift; if [ -n "${RAB_DRY_RUN:-}" ]; then echo "in $directory:"; rab_run "$@"; else (cd "$directory" && "$@"); fi; }
+rab_eula() {
+  [ "${OMNI_KIT_ACCEPT_EULA:-}" = YES ] || { rab_die "export OMNI_KIT_ACCEPT_EULA=YES first (env.sh), once NVIDIA's Omniverse license is accepted"; return 1; }
+  printf '%s\n' -e OMNI_KIT_ACCEPT_EULA=YES
+}
+rab_job_flags() {     # what every job of this installation shares, one flag per line
+  printf '%s\n' "--charged-group=$CAPTAIN_GPU_GROUP" --private-machine=group "--mount=gpfs://gpfs1/$CAPTAIN_STORAGE:$CAPTAIN_MOUNT" \
+    --image-pull-policy=IfNotPresent --enable-sshd
+  [ -z "${CAPTAIN_JOB_PRIVILEGED:-}" ] || printf '%s\n' --privileged=true
+}
+rab_submit_flags() { rab_job_flags; rab_eula; }
+RAB_FLAGS=()
+rab_flags() { local lines line; lines=$("$@") || return $?; RAB_FLAGS=()     # a helper's lines, one flag each
+  while IFS= read -r line; do [ -z "$line" ] || RAB_FLAGS+=("$line"); done <<< "$lines"; return 0; }
+rab_proxy_args() {    # the shell's proxy, as the build arguments Docker gives its containers
+  local name
+  for name in HTTP_PROXY HTTPS_PROXY NO_PROXY FTP_PROXY http_proxy https_proxy no_proxy ftp_proxy; do
+    [ -z "${!name:-}" ] || printf '%s\n' --build-arg "$name=${!name}"
+  done
+  return 0
+}
+rab_in_job() {       # the nvidia-smi index of this job's GPU, as the benchmark's --gpu takes it (run_episode.sh passes it on)
+  local index
+  [ -n "${ROBOTAGENTBENCH_GPU:-}" ] || index=$(SIM_GPU= "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_job_check.py" gpu-index) || return $?
+  export ROBOTAGENTBENCH_GPU=${ROBOTAGENTBENCH_GPU:-$index}
+  export SIM_GPU=${SIM_GPU:-$ROBOTAGENTBENCH_GPU}
+}
+rab_services_env() {  # how episodes reach the services job
+  case "${CAPTAIN_SERVICE_HOST:-}" in ''|*'<'*) rab_die "set CAPTAIN_SERVICE_HOST in $CAPTAIN_WORK/env.sh: the node the services job runs on" ;; esac
+  export POLICY_URL="http://$CAPTAIN_SERVICE_HOST:${CAPTAIN_POLICY_PORT:-8600}/v1" SAM3_URL="http://$CAPTAIN_SERVICE_HOST:${CAPTAIN_SAM3_PORT:-8114}"
+  export MOLMO_URL="http://$CAPTAIN_SERVICE_HOST:${CAPTAIN_MOLMO_PORT:-8122}/v1"
+}
+rab_wait_services() {  # the three ports of the services job, until they answer (CAPTAIN_SERVICE_WAIT seconds [1800])
+  local wait=${CAPTAIN_SERVICE_WAIT:-1800} port open left
+  local deadline=$((SECONDS + wait))            # after `wait`: one local statement expands its words before it assigns
+  while :; do
+    open=1
+    for port in "${CAPTAIN_POLICY_PORT:-8600}" "${CAPTAIN_SAM3_PORT:-8114}" "${CAPTAIN_MOLMO_PORT:-8122}"; do
+      (exec 3<>"/dev/tcp/$CAPTAIN_SERVICE_HOST/$port") 2> /dev/null || { open=; break; }
+    done
+    [ -z "$open" ] || return 0
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || { rab_die "the services at $CAPTAIN_SERVICE_HOST do not answer on their ports after $wait s"; return 1; }
+    sleep $((left < 20 ? left : 20))
+  done
+}
+
+rab_step_proxy() {
+  case "${CAPTAIN_PROXY_SCRIPT:-}" in
+    none) return 0 ;;
+    ''|*'<'*) rab_die "set CAPTAIN_PROXY_SCRIPT in $CAPTAIN_WORK/env.sh"; return 1 ;;
+  esac
+  if [ -n "${RAB_DRY_RUN:-}" ]; then echo "source <(curl -sSL --fail $CAPTAIN_PROXY_SCRIPT)"; return 0; fi
+  local script                                  # sourced here: the proxy is this shell's from now on
+  script=$(curl -sSL --fail "$CAPTAIN_PROXY_SCRIPT") || { rab_die "the proxy setup script was not fetched from $CAPTAIN_PROXY_SCRIPT"; return 1; }
+  [ -n "$script" ] || { rab_die "the proxy setup script at $CAPTAIN_PROXY_SCRIPT is empty"; return 1; }
+  source <(printf '%s\n' "$script")
+}
+rab_step_pull() {
+  (rab_step_proxy && rab_run git -C "$CAPTAIN_HARNESS" pull --ff-only) || return $?
+  [ -n "${RAB_DRY_RUN:-}" ] || . "$CAPTAIN_HARNESS/scripts/rab_cluster.sh"     # the steps as they are now
+}
+rab_step_login() { rab_run docker login "${CAPTAIN_IMAGE_REGISTRY%%/*}"; }
+rab_step_setup() { (
+  set -euo pipefail
+  rab_step_proxy
+  mkdir -p "$RAB_HOME" "$CAPTAIN_RUNS" "$ROBOTAGENTBENCH_LOCK_ROOT" "$ROBOTAGENTBENCH_LAUNCH_DIR"
+  [ -d "$RAB_ROOT/.git" ] || rab_run git clone --branch main "$RAB_REPOSITORY" "$RAB_ROOT"
+  local python=${CAPTAIN_DEV_PYTHON:-python3.11}
+  [ -n "${RAB_DRY_RUN:-}" ] || command -v "$python" > /dev/null || { echo "rab: no $python here: set CAPTAIN_DEV_PYTHON in $CAPTAIN_WORK/env.sh to a Python 3.11 or newer" >&2; exit 1; }
+  [ -x "$RAB_PY" ] || rab_run "$python" -m venv "$RAB_ROOT/.venv"
+  "$RAB_PY" -m robotagentbench --version > /dev/null 2>&1 || rab_run "$RAB_PY" -m pip install "$RAB_ROOT"
+  [ -d "$RAB_HOME/Assets" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets fetch "resources/$RAB_ASSETS" --cache "$RAB_HOME/downloads"
+  [ -d "$RAB_HOME/Assets" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets install "resources/$RAB_ASSETS" --cache "$RAB_HOME/downloads" --destination "$RAB_HOME/Assets"
+  [ -f "$ROBOTAGENTBENCH_RUNTIME/runtime.json" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets configure "resources/$RAB_ASSETS" \
+    --destination "$RAB_HOME/Assets" --runtime "$ROBOTAGENTBENCH_RUNTIME" --profile room
+  [ -f "$ROBOTAGENTBENCH_RELEASE" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench.simulation.saved_instance_release.download \
+    --manifest "resources/$RAB_INSTANCES" --cache "$RAB_HOME/downloads/configurations" --destination "$RAB_HOME/SavedConfigurations"
+) }
+rab_step_models() { (
+  set -euo pipefail
+  rab_step_proxy
+  [ -n "${HF_TOKEN:-}" ] || rab_die "export HF_TOKEN first: an account that accepted the SAM License; it is never stored"
+  local hf bin
+  for bin in "$CAPTAIN_WORK/tools/bin/hf" "$CAPTAIN_WORK/tools/bin/huggingface-cli"; do [ -x "$bin" ] && hf=$bin && break; done
+  if [ -z "$hf" ]; then
+    rab_run "${CAPTAIN_DEV_PYTHON:-python3}" -m venv "$CAPTAIN_WORK/tools"
+    rab_run "$CAPTAIN_WORK/tools/bin/pip" install huggingface_hub
+    hf="$CAPTAIN_WORK/tools/bin/hf"
+  fi
+  rab_run env HF_CLI="$hf" CAPTAIN_MODELS_DIR="$CAPTAIN_MODELS_DIR" "$CAPTAIN_HARNESS/scripts/download_models.sh" policy sam3 molmo2
+) }
+rab_step_images() { (
+  set -euo pipefail
+  rab_step_proxy
+  if [ -n "${RAB_DRY_RUN:-}" ] || ! docker image inspect "$RAB_IMAGE" > /dev/null 2>&1; then
+    rab_flags rab_proxy_args || return $?
+    rab_run_in "$RAB_ROOT" docker build ${RAB_FLAGS[@]+"${RAB_FLAGS[@]}"} --platform linux/amd64 -f docker/Dockerfile -t "$RAB_IMAGE" .
+  fi
+  [ -d "$CAPTAIN_HARNESS/third_party/cap-x/capx/third_party/sam3" ] || rab_run "$CAPTAIN_HARNESS/scripts/setup_third_party.sh" --capx
+  rab_run env DOCKER_PLATFORM=${DOCKER_PLATFORM:-linux/amd64} "$CAPTAIN_HARNESS/scripts/rab_job_image.sh" --tag "$CAPTAIN_IMAGE" --push
+  rab_run env DOCKER_PLATFORM=${DOCKER_PLATFORM:-linux/amd64} "$CAPTAIN_HARNESS/scripts/rab_job_image.sh" --target sam3 --tag "$CAPTAIN_SERVICES_IMAGE" --push
+) }
+rab_step_restore() { local episodes=${1:-1}; (
+  set -euo pipefail
+  local gen="$CAPTAIN_HARNESS/eval/transfer/robotagentbench/gen_tasks.py"
+  local list="$RAB_HOME/release-e$episodes.jsonl" tasks="$RAB_HOME/tasks-e$episodes.jsonl"
+  [ -n "${RAB_DRY_RUN:-}" ] || docker info > /dev/null 2>&1 || { echo "rab: the restore runs the benchmark's containers: Docker is needed (the development machine)" >&2; exit 1; }
+  if [ -n "${RAB_DRY_RUN:-}" ]; then
+    rab_run python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE"                  # every saved instance served natively
+  else
+    python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE" > "$RAB_HOME/release.jsonl"
+    python3 -I -c 'import json, sys; [print(line, end="") for line in open(sys.argv[1]) if json.loads(line)["rab_episode"] <= int(sys.argv[2])]' \
+      "$RAB_HOME/release.jsonl" "$episodes" > "$list"                                # the first N episodes of every task
+  fi
+  rab_run "$RAB_PY" "$CAPTAIN_HARNESS/scripts/rab_scene_launch.py" restore --runtime "$ROBOTAGENTBENCH_RUNTIME" \
+    --release "$ROBOTAGENTBENCH_RELEASE" --tasks "$list" --output-root "$ROBOTAGENTBENCH_LAUNCH_DIR" --image "$RAB_IMAGE"
+  if [ -n "${RAB_DRY_RUN:-}" ]; then
+    rab_run env ROBOTAGENTBENCH_LAUNCH_DIR="$ROBOTAGENTBENCH_LAUNCH_DIR" ROBOTAGENTBENCH_RUNTIME="$ROBOTAGENTBENCH_RUNTIME" \
+      python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE" --launch-of-selection
+  else
+    ROBOTAGENTBENCH_LAUNCH_DIR="$ROBOTAGENTBENCH_LAUNCH_DIR" ROBOTAGENTBENCH_RUNTIME="$ROBOTAGENTBENCH_RUNTIME" \
+      python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE" --launch-of-selection > "$tasks"
+    [ -s "$tasks" ] || { echo "rab: no task of the list has a launch file: the restore above says which failed" >&2; exit 1; }
+    python3 -I -c 'import json, sys                                                  # the smoke run takes a short task, the lightest
+rows = [line for line in open(sys.argv[1]) if line.strip()]
+sys.stdout.write(next((line for line in rows if json.loads(line).get("rab_owner") == "ordinary"), rows[0]))' "$tasks" > "$RAB_FIRST_TASK"
+  fi
+) }
+rab_step_shell() {
+  rab_flags rab_submit_flags || return $?
+  local flags=("${RAB_FLAGS[@]}")
+  rab_run rlaunch "${flags[@]}" --max-wait-duration="${CAPTAIN_PULL_WAIT:-30m0s}" --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" \
+    --memory="${CAPTAIN_JOB_MEMORY:-64000}" "--image=${1:-$CAPTAIN_IMAGE}" \
+    -- bash -c "source '$CAPTAIN_HARNESS/scripts/rab_cluster.sh'; exec bash"
+}
+rab_step_submit_services() {
+  local name="${CAPTAIN_JOB_PREFIX}services"
+  rab_flags rab_submit_flags || return $?
+  local flags=("${RAB_FLAGS[@]}")
+  [ -n "${RAB_DRY_RUN:-}" ] || rjob delete "$name" > /dev/null 2>&1 || true
+  rab_run rjob submit "${flags[@]}" --name="$name" --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" --memory="${CAPTAIN_SERVICES_MEMORY:-200000}" \
+    "--image=$CAPTAIN_SERVICES_IMAGE" -- bash -exc "bash '$CAPTAIN_HARNESS/scripts/rab_cluster.sh' job-services"
+}
+rab_step_submit_episodes() {
+  local episodes=${1:-1} jobs=${2:-1} list="$RAB_HOME/tasks-e${1:-1}.jsonl" shards="$RAB_HOME/shards-e${1:-1}-x${2:-1}" i name
+  [ -s "$list" ] || { echo "rab: no $list: rab restore $episodes first" >&2; return 1; }
+  rab_flags rab_submit_flags || return $?
+  local flags=("${RAB_FLAGS[@]}")
+  [ -n "${RAB_DRY_RUN:-}" ] || mkdir -p "$shards"
+  for ((i = 0; i < jobs; i++)); do
+    [ -n "${RAB_DRY_RUN:-}" ] || awk -v n="$jobs" -v i="$i" 'NR % n == i % n' "$list" > "$shards/shard_$i.jsonl"     # interleaved: every job covers every task
+    name="${CAPTAIN_JOB_PREFIX}e$episodes-$i-$(date +%m%d%H%M)"
+    rab_run rjob submit "${flags[@]}" --name="$name" --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" --memory="${CAPTAIN_JOB_MEMORY:-64000}" \
+      "--image=$CAPTAIN_IMAGE" -e "RAB_TASKS=$shards/shard_$i.jsonl" -- bash -exc "bash '$CAPTAIN_HARNESS/scripts/rab_cluster.sh' job-episodes"
+  done
+}
+rab_step_get() { [ $# -gt 0 ] || { rab_die "which job? (rjob list names them)"; return 1; }; rab_run rjob get "$@"; }
+rab_step_logs() { [ $# -gt 0 ] || { rab_die "which job? (rjob list names them)"; return 1; }; rab_run rjob logs job "$@"; }
+rab_step_stop() { [ $# -gt 0 ] || { rab_die "which job? (rjob list names them)"; return 1; }; rab_run rjob stop "$@"; }
+
+rab_step_check() { rab_in_job; rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_job_check.py" --out "$CAPTAIN_RUNS/node-check" --with-driver-check "$@"; }
+rab_step_power() {     # nvidia-smi's log around a command (a step, or any command); alone, until Ctrl-C
+  [ "${1:-}" != -- ] || shift
+  local out="$CAPTAIN_RUNS/power"
+  if [ $# -eq 0 ] || [ -n "${RAB_DRY_RUN:-}" ]; then
+    rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_job_check.py" power --out "$out"
+    [ $# -eq 0 ] || echo "  around: $*"
+    return 0
+  fi
+  (
+    "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_job_check.py" power --out "$out" &
+    local logger=$!
+    trap 'kill -TERM "$logger" 2> /dev/null; wait "$logger"' EXIT
+    "$@"
+  )
+}
+rab_step_config() {
+  local from= force=
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from-smoke)
+        if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then from=$2; shift; else from=$CAPTAIN_RUNS/smoke/report.json; fi ;;
+      --force-file) force=$2; shift ;;
+      *) break ;;
+    esac
+    shift
+  done
+  local edit=()
+  [ -z "$from" ] || edit+=(--from-smoke "$from")
+  [ -z "$force" ] || edit+=(--force-file "$force")
+  rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_config.py" --template "$CAPTAIN_HARNESS/configs/benchmarks/$RAB_TEMPLATE" \
+    --config "$RAB_CONFIG" "${edit[@]+"${edit[@]}"}"
+}
+rab_step_smoke() { rab_in_job; rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_scene_smoke.py" --config "$RAB_CONFIG" --task "$RAB_FIRST_TASK" --out "$CAPTAIN_RUNS/smoke" "$@"; }
+rab_step_calibrate() {
+  rab_in_job
+  rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_scene_smoke.py" --config "$RAB_CONFIG" --task "$RAB_FIRST_TASK" \
+    --out "$CAPTAIN_RUNS/calibrate" --calibrate --force-file "$RAB_HOME/force_calibration.json" && rab_step_config --force-file "$RAB_HOME/force_calibration.json"
+}
+rab_step_episode() { local task=$1; (
+  set -euo pipefail
+  rab_in_job
+  rab_services_env
+  [ -n "${RAB_DRY_RUN:-}" ] || rab_wait_services
+  rab_run_in "$CAPTAIN_HARNESS" bash eval/transfer/run_episode.sh robotagentbench "$task" "$CAPTAIN_RUNS/episodes"
+) }
+rab_step_native() { rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_job_namespace.py" "$@"; }
+rab_step_job_services() {
+  local pids=() pid
+  if [ -n "${RAB_DRY_RUN:-}" ]; then
+    rab_run "$CAPTAIN_HARNESS/services/serve_policy.sh" "$CAPTAIN_MODELS_DIR/CaPtain-4B" 8600
+    rab_run "$CAPTAIN_HARNESS/services/start_perception.sh" all
+    return
+  fi
+  (
+    set -euo pipefail
+    export HOST=0.0.0.0 LOG_DIR="$CAPTAIN_RUNS/services" VLLM_BIN=/opt/captain/services/bin/vllm TOOLS_PYTHON="${CAPTAIN_CAPX_PYTHON:-/opt/captain/capx/.venv/bin/python}"
+    export POLICY_GPU_UTIL=${CAPTAIN_POLICY_GPU_UTIL:-0.45} MOLMO_GPU_UTIL=${CAPTAIN_MOLMO_GPU_UTIL:-0.25}     # both vLLMs on one card
+    export SAM3_CHECKPOINT="$CAPTAIN_MODELS_DIR/sam3/sam3.pt" MOLMO_MODEL="$CAPTAIN_MODELS_DIR/Molmo2-8B"
+    mkdir -p "$LOG_DIR"
+    cd "$CAPTAIN_HARNESS"
+    echo "rab: the services job runs on $(hostname); its logs are in $LOG_DIR"
+    while IFS= read -r pid; do pids+=("$pid"); done < <({ services/serve_policy.sh "$CAPTAIN_MODELS_DIR/CaPtain-4B" 8600 \
+      && services/start_perception.sh all; } 2>&1 | tee /dev/stderr | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
+    [ "${#pids[@]}" -eq 3 ] || rab_die "three services were to start, ${#pids[@]} did: see $LOG_DIR"
+    "${CAPTAIN_SERVICES_PYTHON:-/opt/captain/services/bin/python}" - <<'POLICY_READY' || rab_die "the policy server did not answer within 30 minutes: see $LOG_DIR"
+import time, urllib.request
+for _ in range(180):
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8600/v1/models", timeout=5)
+        raise SystemExit(0)
+    except OSError:
+        time.sleep(10)
+raise SystemExit(1)
+POLICY_READY
+    echo "rab: the policy server answers; the services stay up as long as this job does"
+    while :; do
+      for pid in "${pids[@]}"; do kill -0 "$pid" 2> /dev/null || rab_die "service $pid ended: see $LOG_DIR"; done
+      sleep 30
+    done
+  ) || rab_die "the services job ends: rab stop ${CAPTAIN_JOB_PREFIX}services, then submit it again to retry"
+}
+rab_step_job_episodes() { (
+  set -euo pipefail
+  [ -n "${RAB_TASKS:-}" ] || rab_die "RAB_TASKS is not set: a job is given it by rab submit-episodes"
+  [ -s "$RAB_CONFIG" ] || rab_die "no backend config at $RAB_CONFIG: in a job, rab config once, after rab smoke and rab calibrate"
+  rab_in_job
+  rab_services_env
+  [ -n "${RAB_DRY_RUN:-}" ] || rab_wait_services
+  rab_run_in "$CAPTAIN_HARNESS" "$CAPTAIN_TRANSFER_PYTHON" eval/transfer/run_jobs.py robotagentbench "$RAB_TASKS" --out "$CAPTAIN_RUNS/episodes"
+) }
+rab_step_summarize() { rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/eval/transfer/summarize.py" robotagentbench "$CAPTAIN_RUNS/episodes" "$@"; }
+rab_step_settings() {
+  local name
+  for name in CAPTAIN_MOUNT CAPTAIN_WORK RAB_ROOT ROBOTAGENTBENCH_RUNTIME RAB_IMAGE CAPTAIN_IMAGE CAPTAIN_SERVICES_IMAGE CAPTAIN_MODELS_DIR \
+      CAPTAIN_RUNS RAB_CONFIG RAB_PY CAPTAIN_TRANSFER_PYTHON STUDENT_PYTHON CAPTAIN_SERVICE_HOST; do
+    printf '%-26s %s\n' "$name" "${!name:-}"
+  done
+}
+
+rab() {
+  case "${1:-}" in
+    proxy) rab_step_proxy ;;
+    pull) rab_step_pull ;;
+    login) rab_step_login ;;
+    setup) rab_step_setup ;;
+    models) rab_step_models ;;
+    images) rab_step_images ;;
+    restore) shift; rab_step_restore "$@" ;;
+    shell) shift; rab_step_shell "$@" ;;
+    submit-services) rab_step_submit_services ;;
+    submit-episodes) shift; rab_step_submit_episodes "$@" ;;
+    get) shift; rab_step_get "$@" ;;
+    logs) shift; rab_step_logs "$@" ;;
+    stop) shift; rab_step_stop "$@" ;;
+    check) shift; rab_step_check "$@" ;;
+    power) shift; rab_step_power "$@" ;;
+    config) shift; rab_step_config "$@" ;;
+    smoke) shift; rab_step_smoke "$@" ;;
+    calibrate) rab_step_calibrate ;;
+    episode) shift; rab_step_episode "$@" ;;
+    native) shift; rab_step_native "$@" ;;
+    job-services) rab_step_job_services ;;
+    job-episodes) rab_step_job_episodes ;;
+    summarize) shift; rab_step_summarize "$@" ;;
+    settings) rab_step_settings ;;
+    *) sed -n '2,/^[^#]/p' "$CAPTAIN_HARNESS/scripts/rab_cluster.sh" | sed '$d' | sed 's/^# \{0,1\}//'; [ $# -eq 0 ] ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  rab "$@"
+  exit $?
+fi

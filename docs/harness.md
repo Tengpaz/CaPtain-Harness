@@ -594,12 +594,15 @@ nothing has run against the benchmark's real worker**.
 
 **Where jobs are containers.** A cluster may run every job as a container of an image pulled from a registry, with no
 Docker inside the job and no GPU on the machine one logs into. The benchmark's own deployment does not fit such a job: it
-launches a Docker container of its own. The direct template is the way towards it: Isaac Sim runs natively in the job,
-from the benchmark's own image, with the harness beside it. One thing is still missing there, and it is why no episode
-has run this way: the benchmark gives an episode its paths as bind mounts of its container (`/job`, the source tree at
-its authors' absolute paths, its asset libraries), and its frozen task code names them; nothing recreates them inside a
-job yet. The order of things from an empty account on, and where this stands, is
-[docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md).
+launches a Docker container of its own, and gives an episode its paths as bind mounts of that container (`/job`, the
+source tree at its authors' absolute paths, its asset libraries), which its frozen task code names. `RAB_TEMPLATE=
+robotagentbench_g1_capx_job.json` fits it: the direct template's scene server behind `scripts/rab_job_namespace.py`,
+which asks the benchmark's launcher for that mapping (its `--plan`, which needs neither Docker nor a GPU) and makes it
+inside the job, as bind mounts where the job may mount, in a mount namespace of its own where it may not, and then starts
+the server. `scripts/rab_cluster.sh` holds the settings of one installation (`scripts/rab_cluster.env`, five values) and
+every step as `rab <step>`: the benchmark's setup, the models, the images, the restored instances, the services job, the
+node check, the smoke run and the calibration in a job, and the episode jobs. The order of things from an empty account on
+is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md); none of it has run on such a cluster.
 
 - **The image**: `scripts/rab_job_image.sh` builds `scripts/rab_job_image.Dockerfile` on the benchmark's image (built
   once from its checkout as its README says, `robotagentbench:native`) and adds what an episode needs: bubblewrap,
@@ -635,8 +638,10 @@ job yet. The order of things from an empty account on, and where this stands, is
   `power` alone logs a real episode or a service until it is stopped, then summarises each GPU against `--min-watts`
   (400 by default: half of an H200's limit, one laboratory's rule, measured here and not enforced).
 - **What else a job needs**: the benchmark's directories of the direct template above (`ROBOTAGENTBENCH_ROOT`,
-  `ROBOTAGENTBENCH_RUNTIME`, `ROBOTAGENTBENCH_LAUNCH_DIR`, `ROBOTAGENTBENCH_LOCK_ROOT`, `ROBOTAGENTBENCH_NATIVE_OUT`), on
-  shared storage and by canonical paths; `ROBOTAGENTBENCH_GPU`, an `nvidia-smi` index inside the job; `CAPTAIN_HARNESS`.
+  `ROBOTAGENTBENCH_RUNTIME`, `ROBOTAGENTBENCH_LAUNCH_DIR`, `ROBOTAGENTBENCH_LOCK_ROOT`; not `ROBOTAGENTBENCH_NATIVE_OUT`,
+  the job template lets the scene server place its output by the benchmark's own rule), on shared storage and by canonical
+  paths; `ROBOTAGENTBENCH_GPU`, an `nvidia-smi` index inside the job (`scripts/rab_job_check.py gpu-index` names it from
+  what the scheduler gave the job); `CAPTAIN_HARNESS`.
 - **The services on a GPU of their own**: the benchmark admits a GPU only when nothing runs on it, so the policy server
   cannot share an episode's. One job runs the services of the install guide (`VLLM_BIN=/opt/captain/services/bin/vllm`,
   `TOOLS_PYTHON=/opt/captain/capx/.venv/bin/python`) and binds them on ports the cluster leaves to its jobs (its
@@ -644,14 +649,16 @@ job yet. The order of things from an empty account on, and where this stands, is
   `MOLMO_URL`, `CAPTAIN_DEPTH_URL`). `services/*.sh` keep a `CUDA_VISIBLE_DEVICES` the scheduler set and move only when
   `POLICY_GPU`, `SAM3_GPU` or `MOLMO_GPU` says so.
 - **What it rests on, and what is not verified**: the image has never been built, Isaac Sim has never run natively in a
-  job, bubblewrap has never run in a job container, the benchmark's paths do not exist inside a job yet (above), and
-  the power of these workloads is unmeasured. The node check is the first thing to run on such a cluster, and its
+  job, bubblewrap has never run in a job container, the benchmark's paths have never been made inside a job (the tool
+  falls back from bind mounts to a mount namespace to symlinks, and symlinks cannot stand in for the one nested mapping),
+  and the power of these workloads is unmeasured. The node check is the first thing to run on such a cluster, and its
   `report.json` decides the first three.
 
 **Checked on a CPU.**
 
 ```bash
-.venv-transfer/bin/python -m pytest -q tests/test_rab_job_check.py                                        # the node check's GPU, Vulkan and power paths over a fake nvidia-smi and a fake vulkaninfo, its sandbox and student probes unisolated, the image's build prepared without Docker, and the service scripts keeping the scheduler's GPUs
+.venv-transfer/bin/python -m pytest -q tests/test_rab_job_check.py                                        # the node check's GPU, Vulkan and power paths over a fake nvidia-smi and a fake vulkaninfo, its sandbox and student probes unisolated, the image's build prepared without Docker, the service scripts keeping the scheduler's GPUs, and the GPU index an episode gives the benchmark
+.venv-transfer/bin/python -m pytest -q tests/test_rab_cluster.py                                          # the benchmark's paths as symlinks behind a stand-in launcher (a nested one refused), and every step of scripts/rab_cluster.sh: in a dry run, with a `rjob` that only records, and the config rendered and completed for real
 .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py                                       # the stack over the double: every capability once, over the socket and over pipes; a room the benchmark ends; the whole stack again over the mock worker on the benchmark's own lines; and the real driver's dry run over the double on either connection, its environment server started as its own process where eval/transfer/run_episode.sh starts it
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py    # and over the benchmark's real G1 kinematics, its real OpenEnd control session and SessionHost, its own output rule, and the second connection against its real SessionHost and pipe loop
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_transfer_wiring.py      # and the launcher's two container commands against the benchmark's own

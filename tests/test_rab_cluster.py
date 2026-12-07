@@ -1,0 +1,488 @@
+"""Where jobs are containers: the paths the benchmark's launcher maps, made inside a job (scripts/rab_job_namespace.py),
+and the settings and the steps of scripts/rab_cluster.sh, on any machine. The benchmark is a stand-in package that
+answers what the tool asks of the real one (its plan, its ICD); the steps run against a work directory of the test's
+own, with the checkout linked under its name: in a dry run, and with a `rjob` that only records. Nothing is cloned,
+installed, built, launched or submitted."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import re
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+TOOL = SCRIPTS / "rab_job_namespace.py"
+CLUSTER = SCRIPTS / "rab_cluster.sh"
+SETTINGS = """export CAPTAIN_STORAGE=demo
+export CAPTAIN_GPU_GROUP=demo_gpu
+export CAPTAIN_IMAGE_REGISTRY=registry.example/demo
+export CAPTAIN_IMAGE_TAG=t1
+export CAPTAIN_PROXY_SCRIPT=none
+export CAPTAIN_SERVICE_HOST=node-7
+export CAPTAIN_DEV_PYTHON=python3.11
+export OMNI_KIT_ACCEPT_EULA=YES
+"""
+
+FAKE = '''
+"""What scripts/rab_job_namespace.py asks of the benchmark, answered: the plan of its launcher and its ICD."""
+import argparse
+import json
+import os
+from pathlib import Path
+
+
+def command(workspace):
+    base = Path(workspace).resolve()
+    logical = Path(os.environ["FAKE_LOGICAL_ROOT"])
+    rows = [(base / "libraries/current_assets", logical / "home/lingjun/api-protocol", True),
+            (base, logical / "job", False),
+            (base / "source", logical / "home/lingjun/source", False)]
+    if (base / "source/assets").is_dir():            # as the benchmark mounts it: nested in the library above
+        rows.append((base / "source/assets", logical / "home/lingjun/api-protocol/assets", True))
+    mounts = [item for row in rows for item in
+              ("--mount", f"type=bind,src={row[0]},dst={row[1]}" + (",readonly" if row[2] else ""))]
+    return ["docker", "run", "--rm", "--network", "none", *mounts, "--runtime", "runc", "robotagentbench:native",
+            "/usr/local/bin/python3.11", "-B", "-m", "robotagentbench.example", "--runtime", "/job", "--plan"]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--runtime", required=True)
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--plan", action="store_true")
+    parser.add_argument("--print-command", action="store_true")
+    args = parser.parse_args()
+    if args.print_command:
+        print(json.dumps(command(args.runtime), indent=2))
+'''
+FAKE_ICD = b'{"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3.194"}}'
+
+
+def load(name: str, path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def executable(path: Path, text: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return str(path.parent)
+
+
+def fake_benchmark(tmp_path: Path) -> tuple[str, str]:
+    """The benchmark's package as the tool reads it, and a `python` that finds it: what the launcher would print for a
+    runtime is taken from the runtime directory and FAKE_LOGICAL_ROOT; the ICD's path from FAKE_ICD_TARGET."""
+    site = tmp_path / "site"
+    package = site / "robotagentbench"
+    (package / "model_examples").mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "model_examples" / "__init__.py").write_text("")
+    (package / "namespace.py").write_text(FAKE.lstrip())
+    (package / "model_examples" / "native_graphics.py").write_text(
+        "import os\n\nTARGET = os.environ['FAKE_ICD_TARGET']\n"
+        f"ICD_BYTES = {FAKE_ICD!r}\n")
+    executable(tmp_path / "bin" / "python",
+               f'#!/bin/sh\nPYTHONPATH="{site}${{PYTHONPATH:+:$PYTHONPATH}}" exec "{sys.executable}" "$@"\n')
+    return site, str(tmp_path / "bin" / "python")
+
+
+def runtime_of(tmp_path: Path, *, nested: bool = False) -> Path:
+    """The benchmark's runtime workspace as the launcher reads it; with `nested`, its source tree has an `assets`
+    directory, which the launcher mounts inside its asset library: one mapping within another."""
+    runtime = tmp_path / "Runtime"
+    (runtime / "libraries" / "current_assets").mkdir(parents=True, exist_ok=True)
+    (runtime / "source" / "assets" if nested else runtime / "source").mkdir(parents=True, exist_ok=True)
+    return runtime
+
+
+class Execd(Exception):
+    pass
+
+
+def start(tool, monkeypatch) -> dict:
+    """`main` ends by becoming the command: keep what it would have become instead."""
+    started: dict = {}
+
+    def execvpe(path, args, env):
+        started.update(path=path, args=list(args), env=dict(env))
+        raise Execd()
+
+    monkeypatch.setattr(os, "execvpe", execvpe)
+    return started
+
+
+def tooled(tmp_path, monkeypatch, eula: bool = True):
+    """The tool, a benchmark stand-in and a runtime; the mappings' destinations and the ICD stay under tmp_path."""
+    tool = load("rab_job_namespace", TOOL)
+    site, python = fake_benchmark(tmp_path)
+    runtime = runtime_of(tmp_path)
+    monkeypatch.setenv("FAKE_LOGICAL_ROOT", str(tmp_path / "logical"))
+    monkeypatch.setenv("FAKE_ICD_TARGET", str(tmp_path / "task_graphics" / "nvidia_original_icd.json"))
+    if eula:
+        monkeypatch.setenv("OMNI_KIT_ACCEPT_EULA", "YES")
+    else:
+        monkeypatch.delenv("OMNI_KIT_ACCEPT_EULA", raising=False)
+    monkeypatch.setattr(tool, "HOME_PATH", str(tmp_path / "rab-home"))
+    argv = ["--isolation", "symlink", "--runtime", str(runtime), "--benchmark-python", python]
+    return tool, python, runtime, argv
+
+
+def test_the_mappings_are_the_benchmarks_own_mount_rows_parents_first(tmp_path, monkeypatch):
+    tool = load("rab_job_namespace", TOOL)
+    site, python = fake_benchmark(tmp_path)
+    runtime = runtime_of(tmp_path, nested=True)
+    monkeypatch.setenv("FAKE_LOGICAL_ROOT", str(tmp_path / "logical"))
+    rows = tool.mappings(python, str(runtime))
+    logical = tmp_path / "logical"
+    assert [(str(Path(row["dst"]).relative_to(logical)), row["readonly"]) for row in rows] == [
+        ("job", False), ("home/lingjun/api-protocol", True), ("home/lingjun/source", False), ("home/lingjun/api-protocol/assets", True)]
+    assert [Path(row["src"]).relative_to(runtime).as_posix() for row in rows] == [
+        ".", "libraries/current_assets", "source", "source/assets"] and all(Path(row["src"]).is_absolute() for row in rows)
+    shutil.rmtree(runtime / "source" / "assets")
+    assert len(tool.mappings(python, str(runtime))) == 3          # what the launcher does not mount is not mapped
+    executable(tmp_path / "fail" / "python", "#!/bin/sh\nexit 3\n")
+    with pytest.raises(SystemExit, match="did not print its plan \\(exit 3\\)"):
+        tool.mappings(str(tmp_path / "fail" / "python"), str(runtime))         # a launcher that fails
+    with pytest.raises(SystemExit, match="did not start"):
+        tool.mappings(str(tmp_path / "nowhere" / "python"), str(runtime))
+
+
+def test_symlinks_make_the_paths_and_the_command_runs_as_the_containers(tmp_path, monkeypatch, capsys):
+    tool, python, runtime, argv = tooled(tmp_path, monkeypatch)
+    started = start(tool, monkeypatch)
+    with pytest.raises(Execd):
+        tool.main([*argv, "--", "worker", "--flag", "a b"])
+    assert started["path"] == "worker" and started["args"] == ["worker", "--flag", "a b"]
+    environment = started["env"]
+    icd = tmp_path / "task_graphics" / "nvidia_original_icd.json"
+    assert environment["HOME"] == str(tmp_path / "rab-home") and Path(environment["HOME"]).is_dir()
+    assert environment["VK_DRIVER_FILES"] == str(icd) and icd.read_bytes() == FAKE_ICD
+    assert environment["PYTHONDONTWRITEBYTECODE"] == "1" and environment["OMNI_KIT_ACCEPT_EULA"] == "YES"     # kept
+    assert environment["FAKE_LOGICAL_ROOT"] == str(tmp_path / "logical")                                # the rest is passed on
+    rows = tool.mappings(python, str(runtime))
+    assert len(rows) == 3
+    for row in rows:
+        assert Path(row["dst"]).is_symlink() and os.path.realpath(row["dst"]) == os.path.realpath(row["src"]), row
+    assert "3 mappings as symlinks; VK_DRIVER_FILES=" in capsys.readouterr().out
+    with pytest.raises(Execd):                                                       # a later episode finds them there and goes on
+        tool.main([*argv, "--", "worker", "--flag", "a b"])
+    assert started["args"] == ["worker", "--flag", "a b"]
+
+
+def test_a_symlink_cannot_stand_in_for_a_nested_mapping(tmp_path, monkeypatch, capsys):
+    tool, python, runtime, argv = tooled(tmp_path, monkeypatch)
+    (runtime / "source" / "assets").mkdir()            # the launcher's nested mapping is back
+    started = start(tool, monkeypatch)
+    with pytest.raises(SystemExit, match="not all in place"):
+        tool.main([*argv, "--", "worker"])
+    assert not started and "a mount is needed for it" in capsys.readouterr().err
+    job = tmp_path / "logical" / "job"
+    job.unlink()
+    job.mkdir()                                        # something else is at the path: not written over
+    with pytest.raises(SystemExit, match="not all in place"):
+        tool.main([*argv, "--", "worker"])
+    assert job.is_dir() and "exists already and is no link to" in capsys.readouterr().err
+
+
+def test_the_eula_and_the_command_are_required_and_print_starts_nothing(tmp_path, monkeypatch, capsys):
+    tool, python, runtime, argv = tooled(tmp_path, monkeypatch, eula=False)
+    started = start(tool, monkeypatch)
+    with pytest.raises(SystemExit, match="OMNI_KIT_ACCEPT_EULA is not YES"):
+        tool.main([*argv, "--", "worker"])
+    assert tool.main([*argv, "--print", "--", "worker", "--x"]) == 0     # admitted without the EULA: it starts nothing
+    with pytest.raises(SystemExit):                                           # no command to start
+        tool.main(argv)
+    with pytest.raises(SystemExit):
+        tool.main([*argv[:2], "--runtime", "relative/path", "--benchmark-python", python, "--", "worker"])
+    assert not started and not (tmp_path / "logical").exists() and not (tmp_path / "task_graphics").exists()
+    printed = capsys.readouterr().out.splitlines()
+    assert len(printed) == 4 and all(line.startswith("symlink ") for line in printed[:3])
+    assert printed[0].endswith("<-  " + str(runtime)) and printed[-1] == "command: worker --x"
+
+
+def test_how_the_mappings_are_made_is_chosen_from_what_the_job_can_do(tmp_path, monkeypatch):
+    tool = load("rab_job_namespace", TOOL)
+    monkeypatch.delenv(tool.INNER, raising=False)
+    monkeypatch.setattr(tool, "cap_sys_admin", lambda: True)
+    assert tool.choose("auto") == "mount" and tool.choose("mount") == "mount" and tool.choose("symlink") == "symlink"
+    monkeypatch.setattr(tool, "cap_sys_admin", lambda: False)
+    monkeypatch.setattr(tool.shutil, "which", lambda name: None)
+    assert tool.choose("auto") == "symlink"
+    monkeypatch.setattr(tool.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(tool, "unshare_works", lambda: True)
+    assert tool.choose("auto") == "unshare"                 # what bubblewrap needs too: a mount namespace of the job's own
+    monkeypatch.setattr(tool, "unshare_works", lambda: False)
+    assert tool.choose("auto") == "symlink"
+    monkeypatch.setattr(tool, "unshare_works", lambda: True)
+    monkeypatch.setenv(tool.INNER, "1")
+    assert tool.choose("auto") == "symlink"                 # never twice
+
+
+def work_of(path: Path, settings: str = SETTINGS) -> Path:
+    """A work directory on a shared volume: the checkout under its name, and the settings beside it."""
+    (path / "rab").mkdir(parents=True, exist_ok=True)
+    if not (path / "CaPtain-Harness").exists():
+        os.symlink(ROOT, path / "CaPtain-Harness")
+    if settings is not None:
+        (path / "env.sh").write_text(settings)
+    return path
+
+
+def rab(step: str, *args, work: Path, dry: bool = True, env: dict | None = None, source: bool = False):
+    """One step in a fresh bash: the script executed (as a job is), or sourced and `rab` called (as on the development
+    machine). The test's environment stands in for the image's: ROBOTAGENTBENCH_GPU is given, so no nvidia-smi is asked."""
+    command = ["bash", "-c", "source '" + str(CLUSTER) + "'; rab " + " ".join([step, *args])] if source else ["bash", str(CLUSTER), step, *args]
+    environment = {name: value for name, value in os.environ.items()
+                   if not name.startswith(("CAPTAIN_", "RAB_", "ROBOTAGENTBENCH_"))
+                   and name.lower() not in ("http_proxy", "https_proxy", "no_proxy", "ftp_proxy")}
+    return subprocess.run(command, cwd=work, env={**environment, "CAPTAIN_WORK": str(work), "ROBOTAGENTBENCH_GPU": "0",
+                                                  **({"RAB_DRY_RUN": "1"} if dry else {}), **(env or {})},
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def fake_rjob(path: Path) -> tuple[str, Path]:
+    """A `rjob` that records what it is given, one call a line, and submits nothing; its directory, and the record."""
+    log = path / "rjob.log"
+    return executable(path / "rbin" / "rjob", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n'), log
+
+
+def test_the_settings_are_created_once_and_placeholders_stop_every_step(tmp_path):
+    work = work_of(tmp_path, settings=None)
+    first = rab("settings", work=work, source=True)
+    assert first.returncode == 127 and "settings created at " + str(work / "env.sh") in first.stdout     # 1, then no `rab`
+    assert (work / "env.sh").read_text() == (SCRIPTS / "rab_cluster.env").read_text()
+    again = rab("settings", work=work, source=True)
+    assert again.returncode == 127 and "fill CAPTAIN_STORAGE in" in again.stdout and "rab: command not found" in again.stdout
+    (work / "env.sh").write_text(SETTINGS)
+    settings = rab("settings", work=work)
+    assert settings.returncode == 0 and "CAPTAIN_SERVICE_HOST       node-7" in settings.stdout
+    assert "RAB_CONFIG                 " + str(work / "rab" / "config.json") in settings.stdout
+    assert "CAPTAIN_IMAGE              registry.example/demo/captain-rab:t1" in settings.stdout
+    assert "CAPTAIN_SERVICES_IMAGE     registry.example/demo/captain-rab-sam3:t1" in settings.stdout
+    assert "RAB_ROOT                   " + str(work / "RobotAgentBench") in settings.stdout
+    usage = rab("no-such-step", work=work)
+    assert usage.returncode == 1 and "development machine" in usage.stdout and "in a job (rab shell)" in usage.stdout
+    assert rab("", work=work, source=True).returncode == 0                      # `rab` alone: the steps
+
+
+def test_the_development_machine_steps_in_a_dry_run(tmp_path):
+    work = work_of(tmp_path)
+    assert rab("proxy", work=work).stdout == ""                                  # `none`: nothing to source
+    assert rab("pull", work=work).stdout.strip() == "git -C " + str(ROOT) + " pull --ff-only"     # no proxy to source: none
+    assert rab("login", work=work).stdout.strip() == "docker login registry.example"
+    setup = rab("setup", work=work)
+    assert setup.returncode == 0 and f"git clone --branch main https://github.com/AetherLabsAI/RobotAgentBench.git {work}/RobotAgentBench" in setup.stdout
+    assert f"in {work}/RobotAgentBench:\n{work}/RobotAgentBench/.venv/bin/python -m robotagentbench assets fetch resources/assets-0.1.7.json" in setup.stdout
+    assert "assets configure resources/assets-0.1.7.json" in setup.stdout and "--profile room" in setup.stdout
+    assert "saved_instance_release.download --manifest resources/saved-instances-0.2.17.json" in setup.stdout
+    refused = rab("models", work=work, env={"HF_TOKEN": ""})
+    assert refused.returncode == 1 and "export HF_TOKEN first" in refused.stdout and "download_models.sh" not in refused.stdout
+    models = rab("models", work=work, env={"HF_TOKEN": "hfSecretOfTheTest"})
+    assert models.returncode == 0 and f"python3.11 -m venv {work}/tools" in models.stdout
+    assert f"env HF_CLI={work}/tools/bin/hf CAPTAIN_MODELS_DIR={work}/models {ROOT}/scripts/download_models.sh policy sam3 molmo2" in models.stdout
+    assert "hfSecretOfTheTest" not in models.stdout                         # the token is read by the HF CLI, not written
+    images = rab("images", work=work)
+    assert images.returncode == 0 and f"in {work}/RobotAgentBench:\ndocker build --platform linux/amd64 -f docker/Dockerfile -t robotagentbench:native ." in images.stdout
+    assert f"env DOCKER_PLATFORM=linux/amd64 {ROOT}/scripts/rab_job_image.sh --tag registry.example/demo/captain-rab:t1 --push" in images.stdout
+    assert "--target sam3 --tag registry.example/demo/captain-rab-sam3:t1 --push" in images.stdout
+    proxied = rab("images", work=work, env={"https_proxy": "http://proxy.example:3128", "no_proxy": "localhost,.example"})
+    assert ("docker build --build-arg HTTPS_PROXY=http://proxy.example:3128 --build-arg NO_PROXY=localhost" in proxied.stdout
+            or "docker build --build-arg https_proxy=http://proxy.example:3128 --build-arg no_proxy=localhost" in proxied.stdout), proxied.stdout
+    restored = rab("restore", "2", work=work)
+    assert restored.returncode == 0
+    gen = f"{ROOT}/eval/transfer/robotagentbench/gen_tasks.py"
+    assert f"python3 -I {gen} --release {work}/rab/SavedConfigurations/release.json " in restored.stdout
+    assert f"{work}/RobotAgentBench/.venv/bin/python {ROOT}/scripts/rab_scene_launch.py restore --runtime {work}/rab/Runtime" in restored.stdout
+    assert f"--tasks {work}/rab/release-e2.jsonl" in restored.stdout and f"--output-root {work}/rab/launches" in restored.stdout
+    assert restored.stdout.count("--launch-of-selection") == 1
+
+
+def test_the_jobs_that_are_submitted_carry_what_every_job_shares(tmp_path):
+    work = work_of(tmp_path)
+    tasks = work / "rab" / "tasks-e1.jsonl"
+    tasks.write_text("".join(json.dumps({"name": f"t{k}_e01", "rab_task_name": f"t{k}", "rab_episode": 1, "rab_launch": f"/l/{k}.json"}) + "\n"
+                            for k in range(5)))
+    shared = ["--charged-group=demo_gpu", "--private-machine=group", "--mount=gpfs://gpfs1/demo:/mnt/shared-storage-user/demo",
+              "--image-pull-policy=IfNotPresent", "--enable-sshd", "-e OMNI_KIT_ACCEPT_EULA=YES"]
+    shell = rab("shell", work=work)
+    assert shell.returncode == 0 and all(flag in shell.stdout for flag in shared)
+    assert "--max-wait-duration=30m0s --gpu=1 --cpu=8 --memory=64000 --image=registry.example/demo/captain-rab:t1 -- bash -c" in shell.stdout
+    plain = shell.stdout.replace("\\", "").replace("'", "")
+    assert f"source {ROOT}/scripts/rab_cluster.sh; exec bash" in plain          # `rab` is in the job's shell
+    services = rab("submit-services", work=work)
+    assert services.returncode == 0 and all(flag in services.stdout for flag in shared)
+    assert "--name=captain-rab-services --gpu=1 --cpu=8 --memory=200000 --image=registry.example/demo/captain-rab-sam3:t1" in services.stdout
+    assert "-- bash -exc bash\\ \\'" + str(ROOT) + "/scripts/rab_cluster.sh\\'\\ job-services" in services.stdout   # run by bash, whatever its mode
+
+    rbin, log = fake_rjob(tmp_path)
+    env = {"PATH": rbin + os.pathsep + os.environ["PATH"]}
+    assert rab("submit-services", work=work, dry=False, env=env).returncode == 0
+    episodes = rab("submit-episodes", "1", "2", work=work, dry=False, env=env)
+    assert episodes.returncode == 0
+    calls = log.read_text().splitlines()
+    assert calls[0] == "delete captain-rab-services" and calls[1].startswith("submit ") and "--name=captain-rab-services" in calls[1]
+    submits = [call for call in calls if call.startswith("submit ")]
+    assert len(submits) == 3 and [re.findall(r"--name=(\S+)", call)[0] for call in submits][:1] == ["captain-rab-services"]
+    assert all(flag in calls[2] and flag in calls[3] for flag in shared)
+    shards = sorted((work / "rab" / "shards-e1-x2").glob("shard_*.jsonl"))
+    assert [path.name for path in shards] == ["shard_0.jsonl", "shard_1.jsonl"]
+    assert [json.loads(line)["name"] for line in shards[0].read_text().splitlines()] == ["t1_e01", "t3_e01"]     # interleaved
+    assert [json.loads(line)["name"] for line in shards[1].read_text().splitlines()] == ["t0_e01", "t2_e01", "t4_e01"]
+    for index, call in enumerate(calls[2:]):
+        assert f"--name=captain-rab-e1-{index}-" in call[:call.index(" --gpu")] and f"-e RAB_TASKS={shards[index]} --" in call   # noqa: E501
+        assert "--image=registry.example/demo/captain-rab:t1" in call and call.endswith(f"-- bash -exc bash '{ROOT}/scripts/rab_cluster.sh' job-episodes")
+        assert call.count(" -e ") == 2 and "--max-wait-duration" not in call     # the EULA and the list; that is rlaunch's
+    assert rab("get", "captain-rab-services", work=work, dry=False, env=env).returncode == 0
+    assert rab("logs", "captain-rab-services", work=work, dry=False, env=env).returncode == 0
+    assert rab("stop", "captain-rab-e1-0-x", "captain-rab-e1-1-x", work=work, dry=False, env=env).returncode == 0
+    assert log.read_text().splitlines()[4:] == ["get captain-rab-services", "logs job captain-rab-services", "stop captain-rab-e1-0-x captain-rab-e1-1-x"]
+    missing = rab("submit-episodes", "9", work=work)
+    assert missing.returncode == 1 and f"no {work}/rab/tasks-e9.jsonl: rab restore 9 first" in missing.stdout
+    without_eula = work_of(tmp_path / "eula", SETTINGS.replace("export OMNI_KIT_ACCEPT_EULA=YES\n", ""))
+    shutil.copy(tasks, without_eula / "rab" / "tasks-e1.jsonl")
+    for step in ("shell", "submit-services", "submit-episodes 1"):
+        done = rab(step.split()[0], *step.split()[1:], work=without_eula, env={"OMNI_KIT_ACCEPT_EULA": ""})
+        assert done.returncode == 1 and "export OMNI_KIT_ACCEPT_EULA=YES first" in done.stdout
+        assert "rjob submit" not in done.stdout and "rlaunch" not in done.stdout
+    privileged = work_of(tmp_path / "privileged", SETTINGS + "export CAPTAIN_JOB_PRIVILEGED=1\n")
+    shutil.copy(tasks, privileged / "rab" / "tasks-e1.jsonl")
+    for step in ("shell", "submit-services", "submit-episodes 1"):
+        done = rab(step.split()[0], *step.split()[1:], work=privileged)
+        assert "--privileged=true" in done.stdout and done.stdout.index("--privileged=true") < done.stdout.index("--gpu=1")
+    unserved = rab("episode", "/nowhere/task.json", work=work_of(tmp_path / "host", SETTINGS.replace("export CAPTAIN_SERVICE_HOST=node-7\n", "")))
+    assert unserved.returncode == 1 and "set CAPTAIN_SERVICE_HOST in" in unserved.stdout
+
+
+def test_the_steps_inside_a_job_in_a_dry_run(tmp_path):
+    work = work_of(tmp_path)
+    home, runs = work / "rab", work / "runs"
+    assert f"{ROOT}/scripts/rab_job_check.py --out {runs}/node-check --with-driver-check" in rab("check", work=work).stdout
+    assert f"power --out {runs}/power" in rab("power", work=work).stdout
+    around = rab("power", "--", "rab", "smoke", work=work).stdout
+    assert f"power --out {runs}/power" in around and "around: rab smoke" in around
+    for step in ("config", "smoke", "calibrate"):
+        done = rab(step, work=work)
+        assert done.returncode == 0 and f"--config {home}/config.json" in done.stdout, done.stdout
+    smoke = rab("smoke", "--seed", "3", work=work).stdout
+    assert f"scripts/rab_scene_smoke.py --config {home}/config.json --task {home}/first.json --out {runs}/smoke --seed 3" in smoke
+    calibrate = rab("calibrate", work=work).stdout.splitlines()
+    assert f"--out {runs}/calibrate --calibrate --force-file {home}/force_calibration.json" in calibrate[0]
+    assert f"scripts/rab_config.py --template {ROOT}/configs/benchmarks/robotagentbench_g1_capx_job.json --config {home}/config.json --force-file {home}/force_calibration.json" in calibrate[1]
+    episode = rab("episode", "/mnt/shared-storage-user/demo/rab/first.json", work=work)
+    assert episode.returncode == 0 and f"in {ROOT}:\nbash eval/transfer/run_episode.sh robotagentbench /mnt/shared-storage-user/demo/rab/first.json {runs}/episodes" in episode.stdout
+    native = rab("native", "--print", "--", "true", work=work).stdout
+    assert "scripts/rab_job_namespace.py --print -- true" in native
+    services = rab("job-services", work=work).stdout
+    assert f"{ROOT}/services/serve_policy.sh {work}/models/CaPtain-4B 8600" in services and f"{ROOT}/services/start_perception.sh all" in services
+    assert f"eval/transfer/summarize.py robotagentbench {runs}/episodes --json x.json" in rab("summarize", "--json", "x.json", work=work).stdout
+    assert not list(work.glob("**/rab-home")) and not list(work.glob("**/task_graphics"))     # a dry run makes nothing
+    no_list = rab("job-episodes", work=work)
+    assert no_list.returncode == 1 and "RAB_TASKS is not set" in no_list.stdout
+    given = {"RAB_TASKS": str(work / "rab" / "shard.jsonl")}
+    no_config = rab("job-episodes", work=work, env=given)
+    assert no_config.returncode == 1 and f"no backend config at {home}/config.json: in a job, rab config once, after rab smoke and rab calibrate" in no_config.stdout
+    (home / "config.json").write_text("{}\n")
+    jobs = rab("job-episodes", work=work, env=given)
+    assert jobs.returncode == 0 and f"in {ROOT}:\n/opt/captain/transfer/bin/python eval/transfer/run_jobs.py robotagentbench {home}/shard.jsonl --out {runs}/episodes" in jobs.stdout
+
+
+def listening_port() -> tuple[int, object]:
+    """A port that answers on this host, and the server object to close."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+
+    def serve():
+        while True:
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                return
+            connection.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1], server
+
+
+def test_an_episode_waits_for_the_services_ports(tmp_path):
+    work = work_of(tmp_path)
+    port, server = listening_port()
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    shut = closed.getsockname()[1]
+    closed.close()
+    ports = f"export CAPTAIN_SERVICE_HOST=127.0.0.1 CAPTAIN_POLICY_PORT={port} CAPTAIN_SAM3_PORT={port} CAPTAIN_MOLMO_PORT={port}"
+    try:
+        answered = subprocess.run(["bash", "-c", f"source '{CLUSTER}' && {ports} && rab_wait_services"], cwd=work,
+                                  env={**os.environ, "CAPTAIN_WORK": str(work)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert answered.returncode == 0 and answered.stdout == "", answered.stdout
+        waited = subprocess.run(["bash", "-c", f"source '{CLUSTER}' && {ports} CAPTAIN_SERVICE_WAIT=1 CAPTAIN_SAM3_PORT={shut} && rab_wait_services"],
+                                cwd=work, env={**os.environ, "CAPTAIN_WORK": str(work)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                timeout=60)
+        assert waited.returncode == 1 and "rab: the services at 127.0.0.1 do not answer on their ports after 1 s" in waited.stdout
+    finally:
+        server.close()
+
+
+def test_the_config_is_rendered_once_and_completed_from_the_smoke_run(tmp_path):
+    work = work_of(tmp_path)
+    home, runs = work / "rab", work / "runs"
+    given = {"CAPTAIN_TRANSFER_PYTHON": sys.executable}
+    first = rab("config", work=work, dry=False, env=given)
+    config = home / "config.json"
+    assert first.returncode == 0 and f"rendered {config} from robotagentbench_g1_capx_job.json" in first.stdout
+    document = json.loads(config.read_text())
+    assert document["scene"]["launch_argv"][1] == str(ROOT / "scripts" / "rab_job_namespace.py")
+    assert document["calibration"]["tcp_offset_local_m"] is None and "force_calibration_file" not in document["control"]
+    assert rab("config", work=work, dry=False, env=given).stdout == f"the backend config is {config}\n"     # there already: kept
+    (runs / "smoke").mkdir(parents=True)
+    (runs / "smoke" / "report.json").write_text(json.dumps(
+        {"hand": {"suggested": {"right": {"tcp_offset_local_m": [0.0123, -0.0002, 0.0987], "gripper.max_width_m": 0.0812,
+                                          "gripper.fingertip_depth_m": 0.0221, "closing_axis_tcp": "x"}}}}))
+    done = rab("config", "--from-smoke", work=work, dry=False, env=given)
+    assert done.returncode == 0 and "calibration.tcp_offset_local_m = [0.0123, -0.0002, 0.0987]" in done.stdout
+    assert "calibration.gripper.max_width_m = 0.0812" in done.stdout and "calibration.gripper.fingertip_depth_m = 0.0221" in done.stdout
+    calibration = json.loads(config.read_text())["calibration"]
+    assert calibration["tcp_offset_local_m"] == [0.0123, -0.0002, 0.0987]
+    assert calibration["gripper"]["max_width_m"] == 0.0812 and calibration["gripper"]["fingertip_depth_m"] == 0.0221
+    missing = rab("config", "--force-file", str(home / "nowhere.json"), work=work, dry=False, env=given)
+    assert missing.returncode == 1 and "no force calibration file there" in missing.stdout
+    (home / "force_calibration.json").write_text("{}\n")
+    done = rab("config", "--from-smoke", str(runs / "smoke" / "report.json"), "--force-file", str(home / "force_calibration.json"),
+               work=work, dry=False, env=given)
+    assert done.returncode == 0 and json.loads(config.read_text())["control"]["force_calibration_file"] == str((home / "force_calibration.json").resolve())
+
+
+def test_the_config_script_refuses_what_it_cannot_read(tmp_path):
+    script = load("rab_config", SCRIPTS / "rab_config.py")
+    good = {"tcp_offset_local_m": [0.01, 0, 0.09], "gripper.max_width_m": 0.08, "gripper.fingertip_depth_m": 0.02}
+    config = {"primary_arm": "right"}
+    assert script.from_smoke(config, {"hand": {"suggested": {"right": good}}}, "right") == {
+        "tcp_offset_local_m": [0.01, 0.0, 0.09], "gripper.max_width_m": 0.08, "gripper.fingertip_depth_m": 0.02}
+    assert config == {"primary_arm": "right", "calibration": {"tcp_offset_local_m": [0.01, 0.0, 0.09], "gripper": {"max_width_m": 0.08, "fingertip_depth_m": 0.02}}}
+    for broken, why in (({"hand": {}}, "no reading of the right hand"),
+                        ({"hand": {"suggested": {"left": good}}}, "no reading of the right hand"),
+                        ({"hand": {"suggested": {"right": {"tcp_offset_local_m": [0, 0]}}}}, "has no gripper.max_width_m"),
+                        ({"hand": {"suggested": {"right": {**good, "tcp_offset_local_m": [0, 0, "x"]}}}}, "tcp_offset_local_m is not a number"),
+                        ({"hand": {"suggested": {"right": {**good, "tcp_offset_local_m": [0, 0]}}}}, "tcp_offset_local_m is not three numbers"),
+                        ({"hand": {"suggested": {"right": {**good, "gripper.max_width_m": -1}}}}, "gripper.max_width_m is not positive"),
+                        ({"hand": {"suggested": {"right": {**good, "gripper.fingertip_depth_m": True}}}}, "gripper.fingertip_depth_m is not a number")):
+        with pytest.raises(SystemExit, match=why):
+            script.from_smoke({}, broken, "right")
+    with pytest.raises(SystemExit, match="no force calibration file there"):
+        script.force_file(tmp_path / "absent.json")
+    assert script.force_file(Path(executable(tmp_path / "cal.json", "{}")) / "cal.json") == (tmp_path / "cal.json").resolve()
