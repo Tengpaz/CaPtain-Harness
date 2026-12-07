@@ -19,7 +19,8 @@
 #
 # RAB_DRY_RUN=1 prints the commands a step would give to git, pip, docker, rlaunch and rjob, and runs nothing.
 # No key or token is needed by any step: OMNI_KIT_ACCEPT_EULA is read from the environment, SAM 3 comes from ModelScope
-# and the other models are open on the Hugging Face Hub.
+# and the other models are open on the Hugging Face Hub. No step needs sudo or runs as root: where Docker answers only to
+# root, CAPTAIN_DOCKER_SUDO=1 in env.sh puts a `docker` first on PATH that is sudo's, so that that command alone is root's.
 # Optional, beside the settings: CAPTAIN_SERVICE_WAIT (seconds an episode waits for the services [1800]), CAPTAIN_PULL_WAIT
 # (how long rlaunch waits for the image [30m0s]), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY.
 CAPTAIN_HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -59,9 +60,71 @@ export CAPTAIN_JOB_PREFIX=${CAPTAIN_JOB_PREFIX:-captain-rab-}
 CAPTAIN_PYTHON=$CAPTAIN_TRANSFER_PYTHON
 [ -x "$CAPTAIN_PYTHON" ] || CAPTAIN_PYTHON=python3          # outside the images: the development machine's own
 
+rab_real_docker() {     # the installed docker, not the wrapper that a shell which sourced this file before has on PATH
+  local entry
+  local IFS=:
+  for entry in $PATH; do
+    case "$entry" in /*) ;; *) continue ;; esac             # as it is written into the wrapper: it has to hold from anywhere
+    [ "$entry" != "$1" ] && [ -x "$entry/docker" ] && { echo "$entry/docker"; return 0; }
+  done
+  return 1
+}
+if [ "${CAPTAIN_DOCKER_SUDO:-}" = 1 ]; then       # only that command is root's: nothing a step writes on the volume is (the
+  rab_docker_dir=$CAPTAIN_WORK/tools/bin          # benchmark's restore starts its containers as the user it runs as, through PATH)
+  rab_docker_real=$(rab_real_docker "$rab_docker_dir") || rab_docker_real=
+  if [ -n "$rab_docker_real" ]; then
+    rab_docker_wrapper=$(printf '#!/bin/sh\nexec sudo %q "$@"\n' "$rab_docker_real")
+    mkdir -p "$rab_docker_dir"
+    if [ "$(cat "$rab_docker_dir/docker" 2> /dev/null)" != "$rab_docker_wrapper" ]; then
+      printf '%s\n' "$rab_docker_wrapper" > "$rab_docker_dir/.docker.$$"
+      chmod 700 "$rab_docker_dir/.docker.$$" && mv -f "$rab_docker_dir/.docker.$$" "$rab_docker_dir/docker"
+    fi
+    case ":$PATH:" in *":$rab_docker_dir:"*) ;; *) PATH="$rab_docker_dir:$PATH" ;; esac
+    export PATH DOCKER=$rab_docker_dir/docker      # what scripts/rab_job_image.sh runs
+  fi
+  unset rab_docker_dir rab_docker_real rab_docker_wrapper
+fi
+
 rab_die() { echo "rab: $*" >&2; return 1; }
-rab_docker() {         # the steps that build or start containers: Docker, for the user that is logged in to the registry
-  docker info > /dev/null 2>&1 || rab_die "Docker does not answer for this user. Where only root may use it, do as root all that needs Docker (rab login, rab images, rab restore), none of them as another user"
+rab_docker() {         # the steps that build or start containers: Docker, for the user that runs them, without sudo
+  local info
+  info=$(docker info 2>&1) || {
+    case "$info" in
+      *permission\ denied*) info="Docker answers only to root here. Put CAPTAIN_DOCKER_SUDO=1 in $CAPTAIN_WORK/env.sh and source this file again: the docker command alone runs as sudo then, and nothing on the volume is root's" ;;
+      *) info="Docker does not answer: ${info##*$'\n'}" ;;
+    esac
+    rab_die "$info"
+  }
+}
+rab_docker_room() {    # the room Docker has where it keeps its images, said before the builds fill it: the three want about 80 GB
+  local root free want=80
+  root=$(docker info --format '{{.DockerRootDir}}' 2> /dev/null) || return 0
+  free=$(df -Pk "$root" 2> /dev/null | awk 'NR == 2 { printf "%d", $4 / 1048576 }') || true     # no such directory yet: nothing to say
+  [ -n "$free" ] || return 0
+  echo "rab: Docker keeps its images at $root, with $free GB free there"
+  [ "$free" -ge "$want" ] || echo "rab: the three images want about $want GB: a bigger data disk (its size is set when the development machine is created), or Docker's data moved (the guide, 011 镜像仓库问题: data-root)" >&2
+}
+rab_dockerfile_bases() {     # the images the benchmark's Dockerfile pins by digest, read from its checkout
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      [Ff][Rr][Oo][Mm]\ *@sha256:*) set -- $line; echo "$2" ;;
+    esac
+  done < "$RAB_ROOT/docker/Dockerfile"
+}
+rab_bases() {          # those, pulled before the benchmark's build: the daemon's own way out of the machine is what fails here
+  local ref line      # (a setting of the machine, not of this user), not a step of the build
+  [ -f "$RAB_ROOT/docker/Dockerfile" ] || { rab_die "no $RAB_ROOT/docker/Dockerfile: rab setup brings the benchmark's checkout"; return 1; }
+  while IFS= read -r ref; do
+    echo "rab: pulling $ref"
+    line=$(docker pull --platform linux/amd64 --quiet "$ref" 2>&1) && continue
+    printf '%s\n' "$line" >&2
+    case "$line" in
+      *timeout*|*deadline\ exceeded*|*no\ such\ host*|*connection\ refused*|*connection\ reset*|*TLS\ handshake*|*certificate*|*[Pp]roxy*|*\ 403*|*\ 407*|*EOF*)
+        echo "rab: the Docker daemon's own way out of this machine failed, not this user's: it is set once for the machine by whoever administers it (the guide, 011 镜像仓库问题, 如何在开发机上配置 Docker Daemon 使用 http/https 代理), or the images can be built in a job, without Docker (the guide, 如何保存rlaunch的环境为镜像, 方式2; no rab step for that yet)" >&2 ;;
+    esac
+    return 1
+  done < <(rab_dockerfile_bases)
 }
 rab_remember_job() {   # what `rab logs` and `rab stop all` work on
   mkdir -p "$RAB_HOME"
@@ -176,6 +239,7 @@ rab_step_images() { (
   rab_step_proxy
   [ -n "${RAB_DRY_RUN:-}" ] || rab_docker
   if [ -n "${RAB_DRY_RUN:-}" ] || ! docker image inspect "$RAB_IMAGE" > /dev/null 2>&1; then
+    [ -n "${RAB_DRY_RUN:-}" ] || { rab_docker_room; rab_bases; }
     rab_flags rab_proxy_args || return $?
     rab_run_in "$RAB_ROOT" docker build ${RAB_FLAGS[@]+"${RAB_FLAGS[@]}"} --platform linux/amd64 -f docker/Dockerfile -t "$RAB_IMAGE" .
   fi

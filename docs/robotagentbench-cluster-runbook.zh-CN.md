@@ -16,7 +16,9 @@
 
 ## 1. 开发机，做一次
 
-开发机建在 CPU 配额组里，并挂载存储卷（指引用「010 workspace开发机」）；上面有 `rlaunch`、`rjob` 和 Docker，还需要 3.11 或更新的 Python（机器上的版本更旧的话，在 `env.sh` 里用 `CAPTAIN_DEV_PYTHON` 指定另一个）。第一次 `rab images` 之前，要用 `sudo` 给 Docker 配两样东西，各一次，按指引的写法来（「011 镜像仓库问题」的《如何在开发机上配置 Docker Daemon 使用 http/https 代理》）：数据放到数据盘上，以及 daemon 的代理。每个镜像都有几十 GB。如果 Docker 只响应 root，那就凡是用到它的步骤都用 root 做（`rab login`、`rab images`、`rab restore`），不要换用户。
+开发机建在 CPU 配额组里，并挂载存储卷（指引「010 workspace开发机」；指引注明“管理员权限不允许挂载 GPFS”）；上面有 `rlaunch`、`rjob` 和 Docker，还需要 3.11 或更新的 Python（机器上的版本更旧的话，在 `env.sh` 里用 `CAPTAIN_DEV_PYTHON` 指定另一个）。
+
+没有任何一步需要 `sudo`（指引没有说这台机器的用户有没有它），也没有任何东西以 root 的身份做：指引说过，root 建的东西平台网页版 VS Code 打不开。只有两件事取决于这台机器的 Docker，`rab images` 都会说出来：一是它的 daemon 能不能出这台机器，拉取 benchmark 的三个基础镜像需要它（这是机器级的一次性设置，由管理这台机器的人用 `sudo` 做：指引「011 镜像仓库问题」的《如何在开发机上配置 Docker Daemon 使用 http/https 代理》；指引《如何保存rlaunch的环境为镜像》的方式 2 还给出了不用 Docker、在作业里构建的办法，`rab` 目前没有对应的步骤）；二是它还剩多少空间（三个镜像约 80 GB；数据盘的大小在建开发机时定）。如果 Docker 只响应 root，`rab login` 会说出来：在 `env.sh` 里写上 `CAPTAIN_DOCKER_SUDO=1`，这样只有 `docker` 这一个命令以 sudo 运行。
 
 ```bash
 source <(curl -sSL http://deploy.i.h.pjlab.org.cn/infra/scripts/setup_proxy.sh)      # 访问外网，仅对当前 shell 生效
@@ -91,4 +93,4 @@ rab summarize                      # 加 --json <文件> 可以把报告存下�
 - **更多 episode**：`rab restore 5`，然后 `rab submit-episodes 5 16`。
 - **停作业**：`rab stop <作业名>`，或者 `rab stop all` 停掉从这里提交过的所有作业。
 - **在作业里、benchmark 的路径就位之后运行命令**：`rab native -- <命令>` 会先在作业里做好 benchmark 启动器所映射的路径，再在那里运行命令，每个 episode 的场景服务器就是这样启动的；只加 `--print` 则只是列出这些路径。
-- **目录布局**，全部在 `/mnt/shared-storage-user/<storage>/` 下：`env.sh`；`CaPtain-Harness/`；`RobotAgentBench/`（benchmark 的代码仓库）；`rab/`（它的资产、runtime 和保存的实例，launch 文件，后端配置，任务表，提交过的作业名）；`models/`；`runs/`（`episodes/`、`smoke/`、`node-check/`、`power/`、services 的日志）；`tools/`（Hugging Face 和 ModelScope 的命令行）。
+- **目录布局**，全部在 `/mnt/shared-storage-user/<storage>/` 下：`env.sh`；`CaPtain-Harness/`；`RobotAgentBench/`（benchmark 的代码仓库）；`rab/`（它的资产、runtime 和保存的实例，launch 文件，后端配置，任务表，提交过的作业名）；`models/`；`runs/`（`episodes/`、`smoke/`、`node-check/`、`power/`、services 的日志）；`tools/`（Hugging Face 和 ModelScope 的命令行；设了 `CAPTAIN_DOCKER_SUDO=1` 时，还有一个走 sudo 的 `docker`）。

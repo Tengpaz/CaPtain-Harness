@@ -1,9 +1,9 @@
 """Where jobs are containers: the paths the benchmark's launcher maps, made inside a job (scripts/rab_job_namespace.py),
 and the settings and the steps of scripts/rab_cluster.sh, on any machine; and the SAM 3 download the models step runs.
 The benchmark is a stand-in package that answers what the tool asks of the real one (its plan, its ICD); the steps run
-against a work directory of the test's own, with the checkout linked under its name: in a dry run, and with a `rjob` that
-only records; the download with a stand-in for ModelScope's CLI. Nothing is cloned, installed, built, launched,
-submitted or downloaded."""
+against a work directory of the test's own, with the checkout linked under its name: in a dry run, with a `rjob` that
+only records and a `docker` (and, where it is root's, a `sudo`) that only record; the download with a stand-in for
+ModelScope's CLI. Nothing is cloned, installed, built, launched, submitted or downloaded."""
 from __future__ import annotations
 
 import json
@@ -244,22 +244,50 @@ def work_of(path: Path, settings: str = SETTINGS) -> Path:
     return path
 
 
+def environment(work: Path, dry: bool, env: dict | None = None) -> dict:
+    """The test's environment stands in for the image's: ROBOTAGENTBENCH_GPU is given, so no nvidia-smi is asked."""
+    names = {name: value for name, value in os.environ.items()
+             if not name.startswith(("CAPTAIN_", "RAB_", "ROBOTAGENTBENCH_"))
+             and name.lower() not in ("http_proxy", "https_proxy", "no_proxy", "ftp_proxy")}
+    return {**names, "CAPTAIN_WORK": str(work), "ROBOTAGENTBENCH_GPU": "0",
+            **({"RAB_DRY_RUN": "1"} if dry else {}), **(env or {})}
+
+
 def rab(step: str, *args, work: Path, dry: bool = True, env: dict | None = None, source: bool = False):
     """One step in a fresh bash: the script executed (as a job is), or sourced and `rab` called (as on the development
-    machine). The test's environment stands in for the image's: ROBOTAGENTBENCH_GPU is given, so no nvidia-smi is asked."""
+    machine), in `environment`'s."""
     command = ["bash", "-c", "source '" + str(CLUSTER) + "'; rab " + " ".join([step, *args])] if source else ["bash", str(CLUSTER), step, *args]
-    environment = {name: value for name, value in os.environ.items()
-                   if not name.startswith(("CAPTAIN_", "RAB_", "ROBOTAGENTBENCH_"))
-                   and name.lower() not in ("http_proxy", "https_proxy", "no_proxy", "ftp_proxy")}
-    return subprocess.run(command, cwd=work, env={**environment, "CAPTAIN_WORK": str(work), "ROBOTAGENTBENCH_GPU": "0",
-                                                  **({"RAB_DRY_RUN": "1"} if dry else {}), **(env or {})},
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return subprocess.run(command, cwd=work, env=environment(work, dry, env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 def fake_rjob(path: Path) -> tuple[str, Path]:
     """A `rjob` that records what it is given, one call a line, and submits nothing; its directory, and the record."""
     log = path / "rjob.log"
     return executable(path / "rbin" / "rjob", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n'), log
+
+
+def fake_docker(path: Path, pull: str = "ok", *, denied: bool = False, free_gb: int = 500) -> tuple[str, Path]:
+    """A `docker`, a `sudo` and a `df` that answer what the images step asks: the daemon is up (`denied`: its socket is
+    root's alone), keeps its images where FAKE_DOCKER_ROOT says with `free_gb` there, pulls (`timeout`: it cannot leave the
+    machine), has no image and fails every build, so that the step ends before anything else is fetched; `sudo` only runs
+    what it is given. Their directory, and the record of what docker was asked."""
+    log = path / "docker.log"
+    sudo = executable(path / "dbin" / "sudo", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{path / "sudo.log"}"\nexec "$@"\n')
+    executable(path / "dbin" / "df", '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                                   'echo "/dev/x 100 50 $(( ' + str(free_gb) + ' * 1048576 )) 100% /"\n')
+    executable(path / "dbin" / "docker", f'''#!/bin/sh
+printf '%s\\n' "$*" >> "{log}"
+case "$1" in
+  info) if [ -n "${{FAKE_DOCKER_DENIED:-}}" ]; then echo "permission denied while trying to connect to the Docker daemon socket"; exit 1; fi
+        [ "$2" != --format ] || echo "${{FAKE_DOCKER_ROOT:-/var/lib/nothing}}"
+        exit 0 ;;
+  pull) [ "{pull}" = ok ] || {{ echo 'Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout'; exit 1; }}
+        echo sha256:deadbeef ;;
+  build) exit 3 ;;
+  image) exit 1 ;;
+esac
+''')
+    return sudo, log
 
 
 def test_the_settings_are_created_once_and_placeholders_stop_every_step(tmp_path):
@@ -316,6 +344,64 @@ def test_the_development_machine_steps_in_a_dry_run(tmp_path):
     assert f"{work}/RobotAgentBench/.venv/bin/python {ROOT}/scripts/rab_scene_launch.py restore --runtime {work}/rab/Runtime" in restored.stdout
     assert f"--tasks {work}/rab/release-e2.jsonl" in restored.stdout and f"--output-root {work}/rab/launches" in restored.stdout
     assert restored.stdout.count("--launch-of-selection") == 1
+
+
+def test_docker_is_the_users_and_where_it_is_roots_only_the_docker_command_is(tmp_path):
+    fakes, log = fake_docker(tmp_path, denied=True)
+    work = work_of(tmp_path / "work")
+    env = {"PATH": fakes + os.pathsep + os.environ["PATH"]}
+    refused = rab("login", work=work, dry=False, env={**env, "FAKE_DOCKER_DENIED": "1"})
+    assert refused.returncode == 1 and refused.stdout.splitlines() == [
+        "rab: Docker answers only to root here. Put CAPTAIN_DOCKER_SUDO=1 in " + str(work / "env.sh")
+        + " and source this file again: the docker command alone runs as sudo then, and nothing on the volume is root's"]
+    assert log.read_text().splitlines() == ["info"]
+    log.write_text("")
+    mine = rab("login", work=work, dry=False, env=env)
+    assert mine.returncode == 0 and log.read_text().splitlines() == ["info", "login registry.example"]
+    assert not (tmp_path / "sudo.log").exists()                             # the user's own Docker: sudo is never asked
+
+    sudoed = work_of(tmp_path / "sudoed", SETTINGS + "export CAPTAIN_DOCKER_SUDO=1\n")
+    wrapper = sudoed / "tools" / "bin" / "docker"
+    shell = "source '" + str(CLUSTER) + "'"                                  # as the development machine has it: sourced in each shell
+    shown = subprocess.run(["bash", "-c", shell + "; command -v docker; echo DOCKER=$DOCKER; " + shell + "; echo $PATH; rab login"],
+                           cwd=sudoed, env=environment(sudoed, False, env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = shown.stdout.splitlines()
+    assert lines[:2] == [str(wrapper), "DOCKER=" + str(wrapper)]
+    assert shown.returncode == 0 and lines[2].split(os.pathsep)[0] == str(wrapper.parent) and lines[2].count(str(wrapper.parent)) == 1
+    assert wrapper.read_text() == f'#!/bin/sh\nexec sudo {fakes}/docker "$@"\n'     # the installed one, not itself
+    assert wrapper.stat().st_mode & 0o777 == 0o700
+    assert (tmp_path / "sudo.log").read_text().splitlines() == [f"{fakes}/docker info", f"{fakes}/docker login registry.example"]
+
+
+def test_the_images_step_says_what_the_daemon_cannot_do_before_it_builds(tmp_path):
+    work = work_of(tmp_path / "work")
+    (work / "RobotAgentBench" / "docker").mkdir(parents=True)
+    refs = [f"{name}@sha256:{char * 64}" for name, char in zip(("node", "python", "ubuntu"), "abc")]     # as its Dockerfile pins them
+    (work / "RobotAgentBench" / "docker" / "Dockerfile").write_text(f"FROM {refs[0]} AS node\nFROM {refs[1]} AS python\nFROM {refs[2]}\n")
+    fakes, log = fake_docker(tmp_path / "stuck", pull="timeout")
+    env = {"PATH": fakes + os.pathsep + os.environ["PATH"], "FAKE_DOCKER_ROOT": str(tmp_path)}
+    stuck = rab("images", work=work, dry=False, env=env)
+    assert stuck.returncode == 1 and stuck.stdout.splitlines() == [
+        f"rab: Docker keeps its images at {tmp_path}, with 500 GB free there",
+        f"rab: pulling {refs[0]}",
+        'Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout',
+        "rab: the Docker daemon's own way out of this machine failed, not this user's: it is set once for the machine by whoever "
+        "administers it (the guide, 011 镜像仓库问题, 如何在开发机上配置 Docker Daemon 使用 http/https 代理), or the images can be "
+        "built in a job, without Docker (the guide, 如何保存rlaunch的环境为镜像, 方式2; no rab step for that yet)"]
+    asked = log.read_text().splitlines()
+    assert asked == ["info", "image inspect robotagentbench:native", "info --format {{.DockerRootDir}}",
+                     f"pull --platform linux/amd64 --quiet {refs[0]}"]
+
+    fakes, log = fake_docker(tmp_path / "room", free_gb=1)
+    built = rab("images", work=work, dry=False, env=env | {"PATH": fakes + os.pathsep + os.environ["PATH"]})
+    assert built.returncode == 3                                     # the build's own end: nothing further is fetched
+    assert [line for line in built.stdout.splitlines() if line.startswith("rab:")] == [
+        f"rab: Docker keeps its images at {tmp_path}, with 1 GB free there",
+        "rab: the three images want about 80 GB: a bigger data disk (its size is set when the development machine is created), "
+        "or Docker's data moved (the guide, 011 镜像仓库问题: data-root)",
+        *(f"rab: pulling {ref}" for ref in refs)]
+    assert log.read_text().splitlines()[3:] == [f"pull --platform linux/amd64 --quiet {ref}" for ref in refs] + [
+        "build --platform linux/amd64 -f docker/Dockerfile -t robotagentbench:native ."]
 
 
 def test_the_jobs_that_are_submitted_carry_what_every_job_shares(tmp_path):
