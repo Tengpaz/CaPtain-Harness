@@ -17,7 +17,8 @@
 #   anywhere              settings, summarize
 #
 # RAB_DRY_RUN=1 prints the commands a step would give to git, pip, docker, rlaunch and rjob, and runs nothing.
-# Keys and tokens are never written here: HF_TOKEN and OMNI_KIT_ACCEPT_EULA are read from the environment.
+# No key or token is needed by any step: OMNI_KIT_ACCEPT_EULA is read from the environment, SAM 3 comes from ModelScope
+# and the other models are open on the Hugging Face Hub.
 # Optional, beside the settings: CAPTAIN_SERVICE_WAIT (seconds an episode waits for the services [1800]), CAPTAIN_PULL_WAIT
 # (how long rlaunch waits for the image [30m0s]), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY.
 CAPTAIN_HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -105,6 +106,11 @@ rab_wait_services() {  # the three ports of the services job, until they answer 
     sleep $((left < 20 ? left : 20))
   done
 }
+rab_dev_python() {    # a Python 3.11 or newer on the development machine
+  local python=${CAPTAIN_DEV_PYTHON:-python3.11}
+  [ -n "${RAB_DRY_RUN:-}" ] || command -v "$python" > /dev/null || { rab_die "no $python here: set CAPTAIN_DEV_PYTHON in $CAPTAIN_WORK/env.sh to a Python 3.11 or newer"; return 1; }
+  echo "$python"
+}
 
 rab_step_proxy() {
   case "${CAPTAIN_PROXY_SCRIPT:-}" in
@@ -127,8 +133,8 @@ rab_step_setup() { (
   rab_step_proxy
   mkdir -p "$RAB_HOME" "$CAPTAIN_RUNS" "$ROBOTAGENTBENCH_LOCK_ROOT" "$ROBOTAGENTBENCH_LAUNCH_DIR"
   [ -d "$RAB_ROOT/.git" ] || rab_run git clone --branch main "$RAB_REPOSITORY" "$RAB_ROOT"
-  local python=${CAPTAIN_DEV_PYTHON:-python3.11}
-  [ -n "${RAB_DRY_RUN:-}" ] || command -v "$python" > /dev/null || { echo "rab: no $python here: set CAPTAIN_DEV_PYTHON in $CAPTAIN_WORK/env.sh to a Python 3.11 or newer" >&2; exit 1; }
+  local python
+  python=$(rab_dev_python) || exit $?             # the benchmark's own tools need Python 3.11
   [ -x "$RAB_PY" ] || rab_run "$python" -m venv "$RAB_ROOT/.venv"
   "$RAB_PY" -m robotagentbench --version > /dev/null 2>&1 || rab_run "$RAB_PY" -m pip install "$RAB_ROOT"
   [ -d "$RAB_HOME/Assets" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets fetch "resources/$RAB_ASSETS" --cache "$RAB_HOME/downloads"
@@ -141,15 +147,15 @@ rab_step_setup() { (
 rab_step_models() { (
   set -euo pipefail
   rab_step_proxy
-  [ -n "${HF_TOKEN:-}" ] || rab_die "export HF_TOKEN first: an account that accepted the SAM License; it is never stored"
-  local hf bin
-  for bin in "$CAPTAIN_WORK/tools/bin/hf" "$CAPTAIN_WORK/tools/bin/huggingface-cli"; do [ -x "$bin" ] && hf=$bin && break; done
-  if [ -z "$hf" ]; then
-    rab_run "${CAPTAIN_DEV_PYTHON:-python3}" -m venv "$CAPTAIN_WORK/tools"
-    rab_run "$CAPTAIN_WORK/tools/bin/pip" install huggingface_hub
-    hf="$CAPTAIN_WORK/tools/bin/hf"
-  fi
-  rab_run env HF_CLI="$hf" CAPTAIN_MODELS_DIR="$CAPTAIN_MODELS_DIR" "$CAPTAIN_HARNESS/scripts/download_models.sh" policy sam3 molmo2
+  local tools="$CAPTAIN_WORK/tools" package created= python
+  python=$(rab_dev_python) || exit $?
+  for package in "huggingface_hub:$tools/bin/hf" "modelscope:$tools/bin/modelscope"; do    # the Hugging Face Hub (the policy, Molmo2-8B), ModelScope (SAM 3)
+    [ -x "${package#*:}" ] && continue
+    if [ -z "$created" ]; then [ -x "$tools/bin/pip" ] || rab_run "$python" -m venv "$tools"; created=1; fi
+    rab_run "$tools/bin/pip" install "${package%%:*}"
+  done
+  rab_run env HF_CLI="$tools/bin/hf" MODELSCOPE_CLI="$tools/bin/modelscope" CAPTAIN_MODELS_DIR="$CAPTAIN_MODELS_DIR" \
+    "$CAPTAIN_HARNESS/scripts/download_models.sh" policy sam3 molmo2
 ) }
 rab_step_images() { (
   set -euo pipefail

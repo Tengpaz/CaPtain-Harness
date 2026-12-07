@@ -1,8 +1,9 @@
 """Where jobs are containers: the paths the benchmark's launcher maps, made inside a job (scripts/rab_job_namespace.py),
-and the settings and the steps of scripts/rab_cluster.sh, on any machine. The benchmark is a stand-in package that
-answers what the tool asks of the real one (its plan, its ICD); the steps run against a work directory of the test's
-own, with the checkout linked under its name: in a dry run, and with a `rjob` that only records. Nothing is cloned,
-installed, built, launched or submitted."""
+and the settings and the steps of scripts/rab_cluster.sh, on any machine; and the SAM 3 download the models step runs.
+The benchmark is a stand-in package that answers what the tool asks of the real one (its plan, its ICD); the steps run
+against a work directory of the test's own, with the checkout linked under its name: in a dry run, and with a `rjob` that
+only records; the download with a stand-in for ModelScope's CLI. Nothing is cloned, installed, built, launched,
+submitted or downloaded."""
 from __future__ import annotations
 
 import json
@@ -289,12 +290,16 @@ def test_the_development_machine_steps_in_a_dry_run(tmp_path):
     assert f"in {work}/RobotAgentBench:\n{work}/RobotAgentBench/.venv/bin/python -m robotagentbench assets fetch resources/assets-0.1.7.json" in setup.stdout
     assert "assets configure resources/assets-0.1.7.json" in setup.stdout and "--profile room" in setup.stdout
     assert "saved_instance_release.download --manifest resources/saved-instances-0.2.17.json" in setup.stdout
-    refused = rab("models", work=work, env={"HF_TOKEN": ""})
-    assert refused.returncode == 1 and "export HF_TOKEN first" in refused.stdout and "download_models.sh" not in refused.stdout
-    models = rab("models", work=work, env={"HF_TOKEN": "hfSecretOfTheTest"})
-    assert models.returncode == 0 and f"python3.11 -m venv {work}/tools" in models.stdout
-    assert f"env HF_CLI={work}/tools/bin/hf CAPTAIN_MODELS_DIR={work}/models {ROOT}/scripts/download_models.sh policy sam3 molmo2" in models.stdout
-    assert "hfSecretOfTheTest" not in models.stdout                         # the token is read by the HF CLI, not written
+    models = rab("models", work=work)
+    assert models.returncode == 0 and f"python3.11 -m venv {work}/tools" in models.stdout and models.stdout.count("-m venv") == 1
+    assert f"{work}/tools/bin/pip install huggingface_hub" in models.stdout and f"{work}/tools/bin/pip install modelscope" in models.stdout
+    assert f"env HF_CLI={work}/tools/bin/hf MODELSCOPE_CLI={work}/tools/bin/modelscope CAPTAIN_MODELS_DIR={work}/models {ROOT}/scripts/download_models.sh policy sam3 molmo2" in models.stdout
+    assert "HF_TOKEN" not in models.stdout                        # no step needs a token: SAM 3 comes from ModelScope
+    for name in ("hf", "pip"):                                     # the tools of an earlier run: only what is missing is installed
+        executable(work / "tools" / "bin" / name, "#!/bin/sh\n")
+    partial = rab("models", work=work)
+    assert partial.returncode == 0 and partial.stdout.count("pip install") == 1 and "pip install modelscope" in partial.stdout
+    assert "-m venv" not in partial.stdout
     images = rab("images", work=work)
     assert images.returncode == 0 and f"in {work}/RobotAgentBench:\ndocker build --platform linux/amd64 -f docker/Dockerfile -t robotagentbench:native ." in images.stdout
     assert f"env DOCKER_PLATFORM=linux/amd64 {ROOT}/scripts/rab_job_image.sh --tag registry.example/demo/captain-rab:t1 --push" in images.stdout
@@ -486,3 +491,42 @@ def test_the_config_script_refuses_what_it_cannot_read(tmp_path):
     with pytest.raises(SystemExit, match="no force calibration file there"):
         script.force_file(tmp_path / "absent.json")
     assert script.force_file(Path(executable(tmp_path / "cal.json", "{}")) / "cal.json") == (tmp_path / "cal.json").resolve()
+
+
+SAM3_SHA256 = "9999e2341ceef5e136daa386eecb55cb414446a00ac2b55eb2dfd2f7c3cf8c9e"     # sam3.pt used for the paper, and what ModelScope serves
+MODELSCOPE = """#!/bin/sh
+printf '%s\\n' "$*" >> "CALLS"
+while [ $# -gt 0 ]; do if [ "$1" = --local_dir ]; then local_dir=$2; fi; shift; done
+mkdir -p "$local_dir"
+printf 'the stand-in is not the checkpoint' > "$local_dir/sam3.pt"
+printf '{}' > "$local_dir/config.json"
+"""
+
+
+def test_sam3_comes_from_modelscope_without_a_token(tmp_path):
+    """scripts/models/download_sam3.sh takes sam3.pt and config.json from ModelScope, where facebook/sam3 needs no account
+    (it is gated on the Hugging Face Hub), with a stand-in for the CLI: the command it is given, where the files go, the
+    sha256 check of the checkpoint, and the second run that finds them there. Without the CLI the script stops with its
+    message alone."""
+    models, calls = tmp_path / "models", tmp_path / "calls.log"
+    executable(tmp_path / "bin" / "modelscope", MODELSCOPE.replace("CALLS", str(calls)))
+    sha = executable(tmp_path / "sha" / "sha256sum", '#!/bin/sh\nexec shasum -a 256 "$@"\n')       # what macOS has for it
+    script = str(SCRIPTS / "models" / "download_sam3.sh")
+    env = {**os.environ, "PATH": sha + os.pathsep + "/usr/bin:/bin", "CAPTAIN_MODELS_DIR": str(models), "MODELSCOPE_CLI": str(tmp_path / "bin" / "modelscope")}
+    dry = subprocess.run(["bash", script, "--dry-run"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert dry.returncode == 0 and f"+ {tmp_path}/bin/modelscope download --model facebook/sam3 sam3.pt config.json --local_dir {models}/sam3" in dry.stdout
+    assert f"(expect {SAM3_SHA256})" in dry.stdout and not calls.exists() and not models.exists()
+    first = subprocess.run(["bash", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert first.returncode == 0 and calls.read_text().splitlines() == [f"download --model facebook/sam3 sam3.pt config.json --local_dir {models}/sam3"]
+    assert (models / "sam3" / "config.json").read_text() == "{}" and "warning: sha256 of" in first.stdout and SAM3_SHA256 in first.stdout   # not the checkpoint: said
+    assert (models / "sam3" / ".captain_download_complete").is_file() and first.stdout.rstrip().endswith(f"export SAM3_CHECKPOINT={models}/sam3/sam3.pt")
+    again = subprocess.run(["bash", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert again.returncode == 0 and "already present" in again.stdout and "warning" not in again.stdout and len(calls.read_text().splitlines()) == 1
+    other = {**env, "SAM3_MODEL_ID": "someone/sam3-copy"}
+    subprocess.run(["bash", script], env={**other, "FORCE": "1"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+    assert calls.read_text().splitlines()[-1] == f"download --model someone/sam3-copy sam3.pt config.json --local_dir {models}/sam3"
+    env.pop("MODELSCOPE_CLI")
+    missing = subprocess.run(["bash", script], env={**env, "CAPTAIN_MODELS_DIR": str(tmp_path / "elsewhere")}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert missing.returncode == 1 and missing.stdout.strip().endswith("error: no ModelScope CLI found; pip install modelscope or set MODELSCOPE_CLI")
+    assert not (tmp_path / "elsewhere").exists()
+    assert (SCRIPTS / "models" / "download_sam3.sh").read_text().count(SAM3_SHA256) == 1       # the file the check expects

@@ -1,7 +1,9 @@
 # Shared helpers for scripts/models/*.sh (sourced, not executed).
 #   CAPTAIN_MODELS_DIR  where weights go                 [<repo>/models]
 #   HF_CLI              Hugging Face CLI executable      [hf, else huggingface-cli]
-#   HF_TOKEN            read from the environment by the HF CLI (needed for gated repos); never written anywhere
+#   MODELSCOPE_CLI      ModelScope CLI executable        [modelscope]  (SAM 3 is taken from modelscope.cn: no token)
+#   HF_TOKEN            read from the environment by the HF CLI, for a gated repository named through the variables
+#                       below (none of the defaults is gated); never written anywhere
 #   DRY_RUN=1 or --dry-run   print the commands without running them
 set -euo pipefail
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -27,6 +29,14 @@ hf_cli() {
   if command -v huggingface-cli >/dev/null 2>&1; then echo huggingface-cli; return; fi
   if [ "$DRY_RUN" = 1 ]; then echo hf; return; fi
   echo "error: no Hugging Face CLI found; pip install -U 'huggingface_hub[cli]' or set HF_CLI" >&2
+  exit 1
+}
+
+modelscope_cli() {
+  if [ -n "${MODELSCOPE_CLI:-}" ]; then echo "$MODELSCOPE_CLI"; return; fi
+  if command -v modelscope >/dev/null 2>&1; then echo modelscope; return; fi
+  if [ "$DRY_RUN" = 1 ]; then echo modelscope; return; fi
+  echo "error: no ModelScope CLI found; pip install modelscope or set MODELSCOPE_CLI" >&2
   exit 1
 }
 

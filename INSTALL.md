@@ -56,18 +56,20 @@ export STUDENT_PYTHON=~/envs/student-py311/bin/python
 
 | Service | Port | Model | Download | Needed for |
 |---|---|---|---|---|
-| SAM 3 segmentation (CaP-X FastAPI server) | 8114 | `facebook/sam3` (`sam3.pt`), **gated** | `scripts/models/download_sam3.sh` | every backend |
+| SAM 3 segmentation (CaP-X FastAPI server) | 8114 | `facebook/sam3` (`sam3.pt`), from ModelScope (SAM License) | `scripts/models/download_sam3.sh` | every backend |
 | Molmo2-8B pointing (vLLM) | 8122 | `allenai/Molmo2-8B` @ `e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b` | `scripts/models/download_molmo2.sh` | every backend |
 | Policy (vLLM, OpenAI-compatible) | 8600 | CaPtain-4B / CaPtain-4B-SFT, or any model | `scripts/models/download_policy.sh` | every backend |
 | MoGe-2 monocular depth | 8130 | `Ruicheng/moge-2-vitl-normal` @ `cb0e8bbd6b1e243589717c78e750b1ba4c093acf` | `scripts/models/download_moge.sh` | only `hardware_real` cameras without a depth sensor |
 
 ```bash
-export HF_TOKEN=...                                 # an account that accepted the SAM License on huggingface.co/facebook/sam3
+pip install modelscope huggingface_hub             # the two CLIs: ModelScope serves sam3, the Hugging Face Hub the rest
 CAPTAIN_MODELS_DIR=/data/models scripts/download_models.sh            # sam3 + molmo2 (default); add `moge` / `policy`; --dry-run prints only
 ```
 
-The scripts can be re-run safely: a finished download is skipped (`FORCE=1` downloads again). They read `HF_TOKEN` from the
-environment and never store it. `sam3.pt` and MoGe's `model.pt` are checked against the sha256 of the files used for the paper.
+The scripts can be re-run safely: a finished download is skipped (`FORCE=1` downloads again). No default repository needs a
+token: SAM 3 comes from ModelScope (modelscope.cn/facebook/sam3, gated on the Hugging Face Hub), which serves the file used
+for the paper. A token one of them reads (`HF_TOKEN`, for a gated repository named through its variables) is never stored.
+`sam3.pt` and MoGe's `model.pt` are checked against the sha256 of the files used for the paper.
 
 **SAM 3 service.** It needs an environment with CaP-X and its `sam3` submodule (`scripts/setup_third_party.sh --capx`;
 install as described in `third_party/cap-x/README.md`). **Molmo2-8B** needs a vLLM environment that supports it.

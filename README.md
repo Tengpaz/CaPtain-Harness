@@ -69,13 +69,14 @@ notes, and the extra observation inputs each backend gives the agent.
 ## Models Preparation
 
 ```bash
-export HF_TOKEN=...                                   # only for the gated SAM 3 weights
 CAPTAIN_MODELS_DIR=/data/models scripts/download_models.sh [--dry-run] [sam3 molmo2 moge policy | all]
 ```
 
-| Asset | Hugging Face id | Used by | Script |
+No account or token is needed: SAM 3 is fetched from ModelScope with its CLI (`pip install modelscope`), the others from the Hugging Face Hub with theirs (`pip install huggingface_hub`).
+
+| Asset | Model id | Used by | Script |
 |---|---|---|---|
-| SAM 3 | `facebook/sam3` (`sam3.pt`). **Gated:** accept the SAM License on its model page, then `export HF_TOKEN` | segmentation service, port 8114 (required) | `scripts/models/download_sam3.sh` |
+| SAM 3 | `facebook/sam3` (`sam3.pt`), from ModelScope; under the SAM License | segmentation service, port 8114 (required) | `scripts/models/download_sam3.sh` |
 | Molmo2-8B | `allenai/Molmo2-8B` @ `e28fa28` | pointing service, port 8122 (required) | `scripts/models/download_molmo2.sh` |
 | MoGe-2 | `Ruicheng/moge-2-vitl-normal` @ `cb0e8bb` | monocular depth, port 8130 (optional: only the hardware backend, for cameras without a depth sensor) | `scripts/models/download_moge.sh` |
 | CaPtain-4B / CaPtain-4B-SFT | `YijiaFan/CaPtain-4B`, `YijiaFan/CaPtain-4B-SFT` | policy, port 8600 | `scripts/models/download_policy.sh` |

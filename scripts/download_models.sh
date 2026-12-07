@@ -4,7 +4,7 @@
 #   scripts/download_models.sh [--dry-run] [ASSET ...]
 #
 # ASSET (default: sam3 molmo2):
-#   sam3      facebook/sam3 sam3.pt                  segmentation service :8114   required   ~3.5 GB  GATED: accept the SAM License, export HF_TOKEN
+#   sam3      facebook/sam3 sam3.pt                  segmentation service :8114   required   ~3.5 GB  from ModelScope: no account needed; SAM License
 #   molmo2    allenai/Molmo2-8B @ e28fa28            pointing service :8122       required   ~35 GB
 #   moge      Ruicheng/moge-2-vitl-normal @ cb0e8bb  depth service :8130          optional: only hardware_real cameras without depth
 #   policy    YijiaFan/CaPtain-4B                   policy (vLLM) :8600          optional; any OpenAI-compatible endpoint works
@@ -13,8 +13,10 @@
 #
 # Environment:
 #   CAPTAIN_MODELS_DIR  target directory                     [<repo>/models]
-#   HF_TOKEN            read by the HF CLI from the environment (gated repos); never stored by these scripts
+#   HF_TOKEN            read by the HF CLI from the environment, for a gated repository named through the variables
+#                       below (none of the defaults is gated); never stored by these scripts
 #   HF_CLI              Hugging Face CLI                     [hf, else huggingface-cli]
+#   MODELSCOPE_CLI      ModelScope CLI (sam3)                [modelscope: pip install modelscope]
 #   CAPTAIN_HF_USER     owner of the CaPtain-4B repos        [placeholder until the release]
 # One script per asset: scripts/models/download_{sam3,molmo2,moge,policy}.sh (same flags).
 set -euo pipefail

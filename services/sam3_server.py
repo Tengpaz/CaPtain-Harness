@@ -3,8 +3,9 @@
 
 cap-x's `capx.serving.launch_sam3_server.main` always calls
 `build_sam3_image_model(enable_inst_interactivity=True)`, which downloads the gated
-facebook/sam3 checkpoint from HF. We patch the builder so a local file can be used
-and the request/response contract stays byte-identical to what the harness expects.
+facebook/sam3 checkpoint from the Hugging Face Hub. We patch the builder so a local
+file can be used (scripts/models/download_sam3.sh fetches it from ModelScope) and
+the request/response contract stays byte-identical to what the harness expects.
 """
 from __future__ import annotations
 
@@ -31,7 +32,8 @@ def main() -> None:
         )
         print(f"[sam3_server] using local checkpoint {ckpt}")
     else:
-        print("[sam3_server] no local checkpoint; sam3 will try HF download (needs HF_TOKEN with facebook/sam3 access)")
+        print("[sam3_server] no local checkpoint: run scripts/models/download_sam3.sh (ModelScope, no token) and pass "
+              "SAM3_CHECKPOINT; sam3 would otherwise try the gated Hugging Face Hub")
     srv.main(device=args.device, port=args.port, host=args.host)
 
 

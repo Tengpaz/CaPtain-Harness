@@ -101,7 +101,7 @@ ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytes
 .venv-transfer/bin/python -m pytest -q tests/test_rab_job_check.py \
                                                                           # the node check over a fake nvidia-smi and vulkaninfo, its probes unisolated, and the image's build prepared without Docker; seconds
 python3 -m pytest -q tests/test_rab_cluster.py \
-                                                                          # the benchmark's paths behind a stand-in launcher, and every step of scripts/rab_cluster.sh in a dry run, with a `rjob` that only records; seconds
+                                                                          # the benchmark's paths behind a stand-in launcher, every step of scripts/rab_cluster.sh in a dry run (with a `rjob` that only records), and the SAM 3 download behind a stand-in for ModelScope's CLI; seconds
 MUJOCO_GL=osmesa .venv-libero/bin/python -m pytest -q                  # full suite, ~20 min CPU (known failures: RELEASE_NOTES.md)
 for f in scripts/*.sh scripts/models/*.sh services/*.sh eval/*.sh eval/transfer/*.sh; do bash -n "$f" || echo "FAIL $f"; done
 scripts/download_models.sh --dry-run all

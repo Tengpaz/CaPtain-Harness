@@ -6,7 +6,7 @@
 # Environment (defaults in brackets):
 #   TOOLS_PYTHON     interpreter with cap-x (pinned in third_party/manifest.json) and its sam3 submodule installed [python3]
 #   VLLM_BIN         vLLM executable for Molmo2-8B                                      [vllm]
-#   SAM3_CHECKPOINT  local sam3.pt (facebook/sam3, gated on HF); empty = download with $HF_TOKEN  []
+#   SAM3_CHECKPOINT  local sam3.pt (facebook/sam3; scripts/models/download_sam3.sh takes it from ModelScope); empty = the library downloads it from the gated Hugging Face Hub  []
 #   MOLMO_MODEL      local dir or HF id of allenai/Molmo2-8B (the paper used revision e28fa28)       [allenai/Molmo2-8B]
 #   SAM3_GPU / MOLMO_GPU  CUDA device indices [the scheduler's CUDA_VISIBLE_DEVICES, else 0 / the same]
 #   MOLMO_GPU_UTIL   vLLM --gpu-memory-utilization for Molmo                             [0.45]

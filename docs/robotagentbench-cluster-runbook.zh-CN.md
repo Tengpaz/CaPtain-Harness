@@ -10,7 +10,7 @@
 - 存储卷上的空间：除了 episode 之外约 75 GB（模型 48 GB，benchmark 的资产和保存的实例 20 GB）。默认配额是 100 GB：跑任务表之前先申请扩容。
 - 开发机上要有 `rlaunch`、`rjob`、Docker 和 3.11 或更新的 Python。第一次构建之前，先让 Docker 的数据放在数据盘上：每个镜像都有几十 GB。
 - 存储卷在开发机和每个作业里挂载到同一个路径（`/mnt/shared-storage-user/<storage>`），两边用同一个用户：benchmark 记录的是绝对路径，要求它们是规范路径（不能经过符号链接），还会核对文件是谁创建的。
-- 一个 `HF_TOKEN`，所属账号要已接受 SAM License；以及你自己对 NVIDIA Omniverse 许可协议的接受。
+- 你自己对两份许可协议的接受：NVIDIA Omniverse 许可协议（`env.sh` 里那一行 EULA）和 Meta 的 SAM License（SAM 3 的权重受它约束，从 ModelScope 获取）。不需要任何账号或 token。
 - 实验室的规范，这些步骤都遵守：正式跑用 `rjob`，`rlaunch` 只用于四小时以内的调试、用完即释放；H200 上功率不低于 400 W，用 `rab power` 测；任务做完把每张 GPU 都释放掉。A100 上任何人都不得设置 `CUDA_VISIBLE_DEVICES`：这里没有任何地方设置它（benchmark 自己的 GPU 租约会在它自己的进程里，把它设成那张被确认空闲的卡的 UUID）。
 
 ## 1. 开发机，做一次
@@ -32,8 +32,7 @@ source /mnt/shared-storage-user/<storage>/CaPtain-Harness/scripts/rab_cluster.sh
 rab settings          # 这些设置推导出的目录布局
 rab login             # 镜像仓库：用户名和 Access Key
 rab setup             # benchmark 的代码仓库、venv、资产、runtime，以及它发布的保存实例
-export HF_TOKEN=...   # 由 Hugging Face 命令行读取；没有任何地方会把它写下来
-rab models            # CaPtain-4B、SAM3、Molmo2-8B：约 48 GB
+rab models            # CaPtain-4B、SAM3、Molmo2-8B：约 48 GB；SAM3 来自 ModelScope，其余来自 Hugging Face Hub
 rab images            # benchmark 自己的镜像，然后是本 harness 的两个镜像并推送；第一次很慢
 rab restore 1         # 每个任务的第 1 个 episode，由 benchmark 自己的 restore 完成（每个是一个 CPU 容器）
 ```

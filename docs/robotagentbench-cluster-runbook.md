@@ -10,7 +10,7 @@ Everything below is one script, [`scripts/rab_cluster.sh`](../scripts/rab_cluste
 - Room on the volume: about 75 GB beside the episodes (the models 48 GB, the benchmark's assets and saved instances 20 GB). Its default quota is 100 GB: ask for more before a task list.
 - On the development machine: `rlaunch`, `rjob`, Docker and a Python 3.11 or newer. Docker's data should be on the data disk before the first build: the images are tens of GB each.
 - The volume mounted at the same path on the development machine and in every job (`/mnt/shared-storage-user/<storage>`), and the same user on both: the benchmark records absolute paths, wants them canonical (nothing through a symlink) and checks who made its files.
-- A `HF_TOKEN` of an account that accepted the SAM License, and your acceptance of NVIDIA's Omniverse license.
+- Your acceptance of two licenses: NVIDIA's Omniverse license (the EULA line of `env.sh`) and Meta's SAM License, under which the SAM 3 weights come from ModelScope. No account or token is needed.
 - The laboratory's rules, which the steps keep to: `rjob` for runs, `rlaunch` for debugging under four hours and released afterwards; 400 W or more on an H200, measured with `rab power`; every GPU released when the task is done. On an A100 nobody sets `CUDA_VISIBLE_DEVICES`: nothing here does (the benchmark's own GPU lease sets it, in its own process, to the UUID of the card it found idle).
 
 ## 1. The development machine, once
@@ -32,8 +32,7 @@ source /mnt/shared-storage-user/<storage>/CaPtain-Harness/scripts/rab_cluster.sh
 rab settings          # the layout the settings give
 rab login             # the registry: the user and the Access Key
 rab setup             # the benchmark's checkout, venv, assets, runtime and its release of saved instances
-export HF_TOKEN=...   # read by the Hugging Face CLI; nothing writes it
-rab models            # CaPtain-4B, SAM3, Molmo2-8B: about 48 GB
+rab models            # CaPtain-4B, SAM3, Molmo2-8B: about 48 GB; SAM3 from ModelScope, the others from the Hugging Face Hub
 rab images            # the benchmark's own image, then the harness's two, pushed; long the first time
 rab restore 1         # episode 1 of every task, by the benchmark's own restore (a CPU container each)
 ```
