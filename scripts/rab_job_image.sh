@@ -5,7 +5,7 @@
 #   scripts/rab_job_image.sh                         # episode jobs' image, tagged captain-rab:<revision>
 #   scripts/rab_job_image.sh --target services       # the service job's: + vLLM (policy, Molmo2-8B) and depth
 #   scripts/rab_job_image.sh --target sam3           # + CaP-X's SAM3 (needs third_party/cap-x: scripts/setup_third_party.sh --capx)
-#   scripts/rab_job_image.sh --tag <registry>/<project>/captain-rab:<tag> --push
+#   scripts/rab_job_image.sh --tag registry.h.pjlab.org.cn/<project>/captain-rab:<tag> --push
 # Options: --base <image> (the benchmark's [robotagentbench:native], built from its checkout as its README says),
 #          --target base|services|sam3 [base], --tag <image[:tag]>, --push, --dry-run (context and commands only)
 # Environment: DOCKER [docker], DOCKER_PLATFORM [] (linux/amd64 when building on another architecture), PIP_INDEX_URL [],

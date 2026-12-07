@@ -25,7 +25,8 @@ TOOL = SCRIPTS / "rab_job_namespace.py"
 CLUSTER = SCRIPTS / "rab_cluster.sh"
 SETTINGS = """export CAPTAIN_STORAGE=demo
 export CAPTAIN_GPU_GROUP=demo_gpu
-export CAPTAIN_IMAGE_REGISTRY=registry.example/demo
+export CAPTAIN_IMAGE_REGISTRY=registry.example
+export CAPTAIN_IMAGE_PROJECT=demo
 export CAPTAIN_IMAGE_TAG=t1
 export CAPTAIN_PROXY_SCRIPT=none
 export CAPTAIN_SERVICE_HOST=node-7
@@ -284,7 +285,8 @@ def test_the_development_machine_steps_in_a_dry_run(tmp_path):
     work = work_of(tmp_path)
     assert rab("proxy", work=work).stdout == ""                                  # `none`: nothing to source
     assert rab("pull", work=work).stdout.strip() == "git -C " + str(ROOT) + " pull --ff-only"     # no proxy to source: none
-    assert rab("login", work=work).stdout.strip() == "docker login registry.example"
+    login = rab("login", work=work).stdout.splitlines()
+    assert login == ["rab: user is the Access Key of the platform (密钥管理), password its Secret Key", "docker login registry.example "]
     setup = rab("setup", work=work)
     assert setup.returncode == 0 and f"git clone --branch main https://github.com/AetherLabsAI/RobotAgentBench.git {work}/RobotAgentBench" in setup.stdout
     assert f"in {work}/RobotAgentBench:\n{work}/RobotAgentBench/.venv/bin/python -m robotagentbench assets fetch resources/assets-0.1.7.json" in setup.stdout
@@ -332,16 +334,22 @@ def test_the_jobs_that_are_submitted_carry_what_every_job_shares(tmp_path):
     assert services.returncode == 0 and all(flag in services.stdout for flag in shared)
     assert "--name=captain-rab-services --gpu=1 --cpu=8 --memory=200000 --image=registry.example/demo/captain-rab-sam3:t1" in services.stdout
     assert "-- bash -exc bash\\ \\'" + str(ROOT) + "/scripts/rab_cluster.sh\\'\\ job-services" in services.stdout   # run by bash, whatever its mode
+    assert not (work / "rab" / "jobs.txt").exists()                             # a dry run submits, and remembers, nothing
 
     rbin, log = fake_rjob(tmp_path)
     env = {"PATH": rbin + os.pathsep + os.environ["PATH"]}
-    assert rab("submit-services", work=work, dry=False, env=env).returncode == 0
+    served = rab("submit-services", work=work, dry=False, env=env)
     episodes = rab("submit-episodes", "1", "2", work=work, dry=False, env=env)
-    assert episodes.returncode == 0
+    assert served.returncode == 0 and episodes.returncode == 0
     calls = log.read_text().splitlines()
     assert calls[0] == "delete captain-rab-services" and calls[1].startswith("submit ") and "--name=captain-rab-services" in calls[1]
     submits = [call for call in calls if call.startswith("submit ")]
     assert len(submits) == 3 and [re.findall(r"--name=(\S+)", call)[0] for call in submits][:1] == ["captain-rab-services"]
+    names = [re.findall(r"--name=(\S+)", call)[0] for call in submits]
+    assert names[0] == "captain-rab-services" and all(re.fullmatch(f"captain-rab-e1-{index}-[0-9]{{8}}", names[index + 1]) for index in range(2))
+    recorded = [line for line in (served.stdout + episodes.stdout).splitlines() if " submitted " in line]
+    assert recorded == [f"rab: {name} submitted   (rab logs {name})" for name in names]      # what to watch, said as it is submitted
+    assert (work / "rab" / "jobs.txt").read_text().splitlines() == names
     assert all(flag in calls[2] and flag in calls[3] for flag in shared)
     shards = sorted((work / "rab" / "shards-e1-x2").glob("shard_*.jsonl"))
     assert [path.name for path in shards] == ["shard_0.jsonl", "shard_1.jsonl"]
@@ -354,7 +362,18 @@ def test_the_jobs_that_are_submitted_carry_what_every_job_shares(tmp_path):
     assert rab("get", "captain-rab-services", work=work, dry=False, env=env).returncode == 0
     assert rab("logs", "captain-rab-services", work=work, dry=False, env=env).returncode == 0
     assert rab("stop", "captain-rab-e1-0-x", "captain-rab-e1-1-x", work=work, dry=False, env=env).returncode == 0
-    assert log.read_text().splitlines()[4:] == ["get captain-rab-services", "logs job captain-rab-services", "stop captain-rab-e1-0-x captain-rab-e1-1-x"]
+    assert log.read_text().splitlines()[4:7] == ["get captain-rab-services", "logs job captain-rab-services", "stop captain-rab-e1-0-x captain-rab-e1-1-x"]
+    assert rab("logs", work=work, dry=False, env=env).returncode == 0             # alone: the last job submitted
+    assert rab("submit-services", work=work, dry=False, env=env).returncode == 0
+    stopped = rab("stop", "all", work=work, dry=False, env=env)                  # every job submitted from here, once each
+    assert stopped.returncode == 0 and log.read_text().splitlines()[7:] == [
+        f"logs job {names[2]}", "delete captain-rab-services", log.read_text().splitlines()[9],
+        f"stop captain-rab-services {names[1]} {names[2]}"]
+    fresh = work_of(tmp_path / "fresh")
+    assert rab("logs", work=fresh, dry=False, env=env).returncode == 1
+    for args in ((), ("all",)):
+        done = rab("stop", *args, work=fresh, dry=False, env=env)
+        assert done.returncode == 1 and "rab: " in done.stdout
     missing = rab("submit-episodes", "9", work=work)
     assert missing.returncode == 1 and f"no {work}/rab/tasks-e9.jsonl: rab restore 9 first" in missing.stdout
     without_eula = work_of(tmp_path / "eula", SETTINGS.replace("export OMNI_KIT_ACCEPT_EULA=YES\n", ""))
@@ -387,8 +406,10 @@ def test_the_steps_inside_a_job_in_a_dry_run(tmp_path):
     calibrate = rab("calibrate", work=work).stdout.splitlines()
     assert f"--out {runs}/calibrate --calibrate --force-file {home}/force_calibration.json" in calibrate[0]
     assert f"scripts/rab_config.py --template {ROOT}/configs/benchmarks/robotagentbench_g1_capx_job.json --config {home}/config.json --force-file {home}/force_calibration.json" in calibrate[1]
-    episode = rab("episode", "/mnt/shared-storage-user/demo/rab/first.json", work=work)
-    assert episode.returncode == 0 and f"in {ROOT}:\nbash eval/transfer/run_episode.sh robotagentbench /mnt/shared-storage-user/demo/rab/first.json {runs}/episodes" in episode.stdout
+    for given in ([], [str(home / "first.json")], ["/mnt/shared-storage-user/demo/rab/other.json"]):     # the first task, unless one is named
+        task = given[0] if given else str(home / "first.json")
+        episode = rab("episode", *given, work=work)
+        assert episode.returncode == 0 and episode.stdout == f"in {ROOT}:\nbash eval/transfer/run_episode.sh robotagentbench {task} {runs}/episodes \n"
     native = rab("native", "--print", "--", "true", work=work).stdout
     assert "scripts/rab_job_namespace.py --print -- true" in native
     services = rab("job-services", work=work).stdout
@@ -530,3 +551,20 @@ def test_sam3_comes_from_modelscope_without_a_token(tmp_path):
     assert missing.returncode == 1 and missing.stdout.strip().endswith("error: no ModelScope CLI found; pip install modelscope or set MODELSCOPE_CLI")
     assert not (tmp_path / "elsewhere").exists()
     assert (SCRIPTS / "models" / "download_sam3.sh").read_text().count(SAM3_SHA256) == 1       # the file the check expects
+
+
+def test_the_shipped_settings_need_only_the_three_values_of_the_installation(tmp_path):
+    """scripts/rab_cluster.env comes with the H cluster's own values (its registry, its proxy script, a first tag); the
+    three marked `yours` are the installation's, and every step stops until they are filled."""
+    shipped = dict(re.findall(r"^export ([A-Z_]+)='([^']*)'", (SCRIPTS / "rab_cluster.env").read_text(), re.M))
+    assert sorted(name for name, value in shipped.items() if value.startswith("<yours")) == [
+        "CAPTAIN_GPU_GROUP", "CAPTAIN_IMAGE_PROJECT", "CAPTAIN_STORAGE"]
+    assert shipped["CAPTAIN_IMAGE_REGISTRY"] == "registry.h.pjlab.org.cn" and shipped["CAPTAIN_IMAGE_TAG"] == "v1"
+    assert shipped["CAPTAIN_PROXY_SCRIPT"].startswith("http") and "/" in shipped["CAPTAIN_PROXY_SCRIPT"]
+    filled = (SCRIPTS / "rab_cluster.env").read_text()
+    for name, value in (("CAPTAIN_STORAGE", "vol"), ("CAPTAIN_GPU_GROUP", "pgpu"), ("CAPTAIN_IMAGE_PROJECT", "demo-pgpu")):
+        filled = re.sub(rf"^export {name}='[^']*'", f"export {name}='{value}'", filled, count=1, flags=re.M)
+    settings = rab("settings", work=work_of(tmp_path, filled)).stdout
+    assert "CAPTAIN_IMAGE              registry.h.pjlab.org.cn/demo-pgpu/captain-rab:v1" in settings
+    assert "CAPTAIN_SERVICES_IMAGE     registry.h.pjlab.org.cn/demo-pgpu/captain-rab-sam3:v1" in settings
+    assert "CAPTAIN_MOUNT              /mnt/shared-storage-user/vol" in settings

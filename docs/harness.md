@@ -599,7 +599,8 @@ source tree at its authors' absolute paths, its asset libraries), which its froz
 robotagentbench_g1_capx_job.json` fits it: the direct template's scene server behind `scripts/rab_job_namespace.py`,
 which asks the benchmark's launcher for that mapping (its `--plan`, which needs neither Docker nor a GPU) and makes it
 inside the job, as bind mounts where the job may mount, in a mount namespace of its own where it may not, and then starts
-the server. `scripts/rab_cluster.sh` holds the settings of one installation (`scripts/rab_cluster.env`, five values) and
+the server. `scripts/rab_cluster.sh` holds the settings of one installation (`scripts/rab_cluster.env`: the H cluster's
+values, and three of the installation's own) and
 every step as `rab <step>`: the benchmark's setup, the models, the images, the restored instances, the services job, the
 node check, the smoke run and the calibration in a job, and the episode jobs. The order of things from an empty account on
 is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md); none of it has run on such a cluster.
@@ -614,7 +615,7 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
   it from shared storage. Build where Docker is (the development machine), then push:
 
   ```bash
-  scripts/rab_job_image.sh --tag <registry>/<project>/captain-rab:<tag> --push        # --dry-run shows the command
+  scripts/rab_job_image.sh --tag registry.h.pjlab.org.cn/<project>/captain-rab:<tag> --push   # --dry-run shows the command
   ```
 
 - **The node check**: `scripts/rab_job_check.py`, run in a worker of that image before the first episode. Each check ends
