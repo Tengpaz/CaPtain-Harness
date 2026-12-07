@@ -594,8 +594,12 @@ nothing has run against the benchmark's real worker**.
 
 **Where jobs are containers.** A cluster may run every job as a container of an image pulled from a registry, with no
 Docker inside the job and no GPU on the machine one logs into. The benchmark's own deployment does not fit such a job: it
-launches a Docker container of its own. The direct template does: Isaac Sim runs natively in the job, from the benchmark's
-own image, with the harness beside it.
+launches a Docker container of its own. The direct template is the way towards it: Isaac Sim runs natively in the job,
+from the benchmark's own image, with the harness beside it. One thing is still missing there, and it is why no episode
+has run this way: the benchmark gives an episode its paths as bind mounts of its container (`/job`, the source tree at
+its authors' absolute paths, its asset libraries), and its frozen task code names them; nothing recreates them inside a
+job yet. The order of things from an empty account on, and where this stands, is
+[docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md).
 
 - **The image**: `scripts/rab_job_image.sh` builds `scripts/rab_job_image.Dockerfile` on the benchmark's image (built
   once from its checkout as its README says, `robotagentbench:native`) and adds what an episode needs: bubblewrap,
@@ -640,8 +644,9 @@ own image, with the harness beside it.
   `MOLMO_URL`, `CAPTAIN_DEPTH_URL`). `services/*.sh` keep a `CUDA_VISIBLE_DEVICES` the scheduler set and move only when
   `POLICY_GPU`, `SAM3_GPU` or `MOLMO_GPU` says so.
 - **What it rests on, and what is not verified**: the image has never been built, Isaac Sim has never run natively in a
-  job, bubblewrap has never run in a job container, and the power of these workloads is unmeasured. The node check is
-  the first thing to run on such a cluster, and its `report.json` decides each of these.
+  job, bubblewrap has never run in a job container, the benchmark's paths do not exist inside a job yet (above), and
+  the power of these workloads is unmeasured. The node check is the first thing to run on such a cluster, and its
+  `report.json` decides the first three.
 
 **Checked on a CPU.**
 
