@@ -1,5 +1,7 @@
 # RobotAgentBench on a cluster whose jobs are containers: from zero to experiments
 
+A Chinese translation is [robotagentbench-cluster-runbook.zh-CN.md](robotagentbench-cluster-runbook.zh-CN.md); this file is the one edits go to first.
+
 The order of things to do, from an empty account to a task list, on a cluster where a job is a container of an image
 pulled from a registry and the machine one logs into has no GPU. The commands are those of one such cluster (the H
 cluster: `rlaunch`, `rjob`, GPFS, a development machine with Docker), as its guides give them. What is true of every
