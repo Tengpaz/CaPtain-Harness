@@ -60,8 +60,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 ENV CAPTAIN_SERVICES_PYTHON=/opt/captain/services/bin/python
 
 # ---- and CaP-X with its sam3 submodule (SAM3, /segment), as its README installs it: uv, Python 3.10, its lock file.
-# third_party/manifest.json pins both. Untried so far: the last line refuses the image if the service does not import.
-# uv's cache is a cache mount too.
+# third_party/manifest.json pins both. The lock is taken as it is (--frozen): an index named for the build (UV_INDEX_URL,
+# a mirror) then serves the locked packages, where resolving the lock again would need every directory that the project's
+# optional groups name (verl, curobo, ...), of which only sam3 is fetched. Untried so far: the last line refuses the image
+# if the service does not import. uv's cache is a cache mount too.
 FROM services AS sam3
 ARG PIP_INDEX_URL
 ARG PIP_TRUSTED_HOST
@@ -77,6 +79,6 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.
     PIP_DEFAULT_TIMEOUT=120 PIP_RETRIES=20 /usr/local/bin/python3.11 -m pip install ${index} uv \
  && cd /opt/captain/capx \
  && UV_HTTP_TIMEOUT=120 uv python install 3.10 --install-dir /opt/captain/uv/python \
- && UV_HTTP_TIMEOUT=120 UV_PYTHON_INSTALL_DIR=/opt/captain/uv/python uv sync \
+ && UV_HTTP_TIMEOUT=120 UV_PYTHON_INSTALL_DIR=/opt/captain/uv/python uv sync --frozen \
  && .venv/bin/python -c "import capx.serving.launch_sam3_server, sam3.model_builder"
 ENV CAPTAIN_CAPX_PYTHON=/opt/captain/capx/.venv/bin/python

@@ -182,6 +182,7 @@ def test_the_image_puts_the_interpreters_where_the_check_looks_for_them():
     assert "compute,utility,graphics" in dockerfile and "/usr/local/nvidia/bin" in dockerfile and "/usr/local/nvidia/lib64" in dockerfile
     assert "ENV OPENBLAS_CORETYPE=SkylakeX" in dockerfile                                      # the BLAS kernel of the benchmark's registered geometry
     assert dockerfile.index("ENV OPENBLAS_CORETYPE=SkylakeX") < dockerfile.index("FROM base AS services")     # in every stage's base
+    assert "uv sync --frozen" in dockerfile          # CaP-X's lock as it is: an index named for the build then needs no other of its submodules
 
 
 def test_the_services_keep_the_gpus_the_scheduler_named():
