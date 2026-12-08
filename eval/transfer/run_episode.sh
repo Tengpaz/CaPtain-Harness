@@ -13,7 +13,8 @@
 #
 # Environment (defaults in brackets):
 #   CAPTAIN_TRANSFER_PYTHON harness interpreter for robotwin2/simplerenv/robodojo/robotagentbench (Python 3.11, requirements-transfer.txt) [.venv-transfer]
-#   CAPTAIN_HARNESS / CAPTAIN_PYTHON (capbench) / STUDENT_PYTHON / POLICY_URL / POLICY_MODEL / SAM3_URL / MOLMO_URL / TEMP: as eval/run_episode.sh
+#   CAPTAIN_HARNESS / CAPTAIN_PYTHON (capbench) / STUDENT_PYTHON / POLICY_URL / POLICY_MODEL / POLICY_AUTH / SAM3_URL / MOLMO_URL / TEMP:
+#   as eval/run_episode.sh
 #   SIM_GPU          GPU index for the simulator process (SAPIEN / Isaac Sim / MuJoCo EGL)            [0]
 #   robotwin2:  ROBOTWIN_ROOT (RoboTwin checkout, patched), ROBOTWIN_PYTHON (its interpreter)
 #   simplerenv: SIMPLERENV_ROOT (SimplerEnv checkout), SIMPLERENV_PYTHON, [SIMPLERENV_EGL_VENDOR_FILE]
@@ -107,7 +108,7 @@ OUT=$ROOT/$NAME
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH=$H/src
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1} OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1} NUMEXPR_NUM_THREADS=${NUMEXPR_NUM_THREADS:-1}
 exec "$PY" "$H/scripts/react_episode.py" --suite "$SUITE" --task-id "$TASK_ID" --seed "$SEED" \
-  --model "${POLICY_MODEL:-captain-4b}" --api chat --auth none --endpoint "${POLICY_URL:-http://127.0.0.1:8600/v1}" --profile captain \
+  --model "${POLICY_MODEL:-captain-4b}" --api chat --auth "${POLICY_AUTH:-none}" --endpoint "${POLICY_URL:-http://127.0.0.1:8600/v1}" --profile captain \
   --output-dir "$OUT" --root "$H" --mujoco-gl egl "${EGL[@]}" \
   --small-context-window 65536 --max-output-tokens 4096 --max-images 12 --wall-time "$WALL" --grace-s 60 --max-actions "$ACTIONS" \
   --max-tool-calls "$CALLS" --max-requests "$CAP" --sam3-url "${SAM3_URL:-http://127.0.0.1:8114}" --molmo-url "${MOLMO_URL:-http://127.0.0.1:8122/v1}" \

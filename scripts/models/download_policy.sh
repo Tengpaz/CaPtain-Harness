@@ -10,8 +10,8 @@
 #
 # Using another model instead: serve it (or use a hosted API) behind an OpenAI-compatible /v1/chat/completions endpoint and
 #   export POLICY_URL=http://<host>:<port>/v1 POLICY_MODEL=<served model name>
-#   for endpoints that need a key, export CAPTAIN_API_KEY (or OPENAI_API_KEY) and append --auth bearer to
-#   eval/run_episode.sh (extra arguments after the 4 positional ones go to scripts/react_episode.py).
+#   for endpoints that need a key, export CAPTAIN_API_KEY (or OPENAI_API_KEY) and either export POLICY_AUTH=bearer or
+#   append --auth bearer to eval/run_episode.sh (extra arguments after the 4 positional ones go to scripts/react_episode.py).
 source "$(dirname "$0")/_common.sh"
 variant=4b
 for a in "$@"; do case "$a" in 4b|4b-sft) variant=$a ;; esac; done

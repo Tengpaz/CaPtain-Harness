@@ -26,6 +26,9 @@
 # Optional, beside the settings: CAPTAIN_SERVICE_WAIT (seconds an episode waits for the services [1800]), CAPTAIN_PULL_WAIT
 # (how long rlaunch waits for the image [30m0s]), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY,
 # CAPTAIN_DOCKER_MIRROR (what dockerd gives the daemon for Docker Hub [https://docker.1ms.run, the guide's example]).
+# CAPTAIN_POLICY_API=1 in env.sh: the coding model is an OpenAI-compatible API elsewhere (POLICY_URL and POLICY_MODEL name
+# it there; its key, CAPTAIN_API_KEY, is in the environment of the episode jobs alone), so CaPtain-4B is neither fetched
+# nor served, and the services job serves the two perception services only.
 CAPTAIN_HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 export CAPTAIN_HARNESS
 CAPTAIN_WORK=${CAPTAIN_WORK:-$(dirname "$CAPTAIN_HARNESS")}
@@ -177,20 +180,52 @@ rab_in_job() {       # the nvidia-smi index of this job's GPU, as the benchmark'
   export ROBOTAGENTBENCH_GPU=${ROBOTAGENTBENCH_GPU:-$index}
   export SIM_GPU=${SIM_GPU:-$ROBOTAGENTBENCH_GPU}
 }
-rab_services_env() {  # how episodes reach the services job
+rab_policy_api() { [ -n "${CAPTAIN_POLICY_API:-}" ]; }    # the coding model is asked at an OpenAI-compatible API, not served by the services job
+rab_services_env() {  # how episodes reach the services job, and the coding model
   case "${CAPTAIN_SERVICE_HOST:-}" in ''|*'<'*) rab_die "set CAPTAIN_SERVICE_HOST in $CAPTAIN_WORK/env.sh: the node the services job runs on" ;; esac
-  export POLICY_URL="http://$CAPTAIN_SERVICE_HOST:${CAPTAIN_POLICY_PORT:-8600}/v1" SAM3_URL="http://$CAPTAIN_SERVICE_HOST:${CAPTAIN_SAM3_PORT:-8114}"
+  export SAM3_URL="http://$CAPTAIN_SERVICE_HOST:${CAPTAIN_SAM3_PORT:-8114}"
   export MOLMO_URL="http://$CAPTAIN_SERVICE_HOST:${CAPTAIN_MOLMO_PORT:-8122}/v1"
+  if ! rab_policy_api; then
+    export POLICY_URL="http://$CAPTAIN_SERVICE_HOST:${CAPTAIN_POLICY_PORT:-8600}/v1"
+    return 0
+  fi
+  case "${POLICY_URL:-}${POLICY_MODEL:-}" in ''|*'<'*)
+    rab_die "CAPTAIN_POLICY_API is set in env.sh: POLICY_URL and POLICY_MODEL have to name the API there"; return 1 ;; esac
+  export POLICY_AUTH=bearer                               # the key is CAPTAIN_API_KEY (else OPENAI_API_KEY), in the environment only
+  [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ] || rab_step_proxy      # an API off the cluster is reached as the machine reaches the internet
+  export no_proxy="${no_proxy:+$no_proxy,}$CAPTAIN_SERVICE_HOST" NO_PROXY="${NO_PROXY:+$NO_PROXY,}$CAPTAIN_SERVICE_HOST"     # the services are not
 }
-rab_wait_services() {  # the three ports of the services job, until they answer (CAPTAIN_SERVICE_WAIT seconds [1800])
-  local wait=${CAPTAIN_SERVICE_WAIT:-1800} port open left
+rab_api_answers() {     # the policy API, once: any HTTP answer means the job reaches it; its key is sent, never said
+  [ -n "${CAPTAIN_API_KEY:-}${OPENAI_API_KEY:-}" ] || {
+    rab_die "the API's key is not in this job's environment: CAPTAIN_API_KEY (exported in rab shell; rjob submit -e CAPTAIN_API_KEY=... puts it into the job's description)"
+    return 1; }
+  "$CAPTAIN_PYTHON" -I - <<'API' || rab_die "the policy API at ${POLICY_URL} does not answer from this job: is it reached through the proxy (${https_proxy:-none}), or is its host in no_proxy?"
+import os, urllib.error, urllib.request
+
+key = os.environ.get("CAPTAIN_API_KEY") or os.environ["OPENAI_API_KEY"]
+request = urllib.request.Request(os.environ["POLICY_URL"].rstrip("/") + "/models", headers={"Authorization": "Bearer " + key})
+try:
+    urllib.request.urlopen(request, timeout=30)
+except urllib.error.HTTPError:
+    pass                                    # 401 or 404 says as much as 200 about the way there
+except OSError:
+    raise SystemExit(1)
+API
+}
+rab_wait_services() {  # the ports of the services job, until they answer (CAPTAIN_SERVICE_WAIT seconds [1800]); then, where the
+  local wait=${CAPTAIN_SERVICE_WAIT:-1800} port open left        # coding model is an API, whether it answers once
   local deadline=$((SECONDS + wait))            # after `wait`: one local statement expands its words before it assigns
+  local ports=("${CAPTAIN_SAM3_PORT:-8114}" "${CAPTAIN_MOLMO_PORT:-8122}")
+  rab_policy_api || ports+=("${CAPTAIN_POLICY_PORT:-8600}")
   while :; do
     open=1
-    for port in "${CAPTAIN_POLICY_PORT:-8600}" "${CAPTAIN_SAM3_PORT:-8114}" "${CAPTAIN_MOLMO_PORT:-8122}"; do
+    for port in "${ports[@]}"; do
       (exec 3<>"/dev/tcp/$CAPTAIN_SERVICE_HOST/$port") 2> /dev/null || { open=; break; }
     done
-    [ -z "$open" ] || return 0
+    if [ -n "$open" ]; then                             # every port answered
+      if rab_policy_api; then rab_api_answers || return $?; fi
+      return 0
+    fi
     left=$((deadline - SECONDS))
     [ "$left" -gt 0 ] || { rab_die "the services at $CAPTAIN_SERVICE_HOST do not answer on their ports after $wait s"; return 1; }
     sleep $((left < 20 ? left : 20))
@@ -337,7 +372,8 @@ rab_step_models() { (
   set -euo pipefail
   rab_step_proxy
   export HF_HUB_DISABLE_XET=1                     # the Hub's xet route stands still behind the laboratory's proxy; its HTTP route moves
-  local tools="$CAPTAIN_WORK/tools" package created= python
+  local tools="$CAPTAIN_WORK/tools" package created= python assets="policy sam3 molmo2"
+  if rab_policy_api; then assets="sam3 molmo2"; fi         # CaPtain-4B is not served there: nothing to fetch of it
   python=$(rab_dev_python) || exit $?
   for package in "huggingface_hub:$tools/bin/hf" "modelscope:$tools/bin/modelscope"; do    # the Hugging Face Hub (the policy, Molmo2-8B), ModelScope (SAM 3)
     [ -x "${package#*:}" ] && continue
@@ -346,7 +382,7 @@ rab_step_models() { (
   done
   rab_run env HF_CLI="$tools/bin/hf" MODELSCOPE_CLI="$tools/bin/modelscope" CAPTAIN_MODELS_DIR="$CAPTAIN_MODELS_DIR" \
     CAPTAIN_HUB_FETCH="$python -I $CAPTAIN_HARNESS/scripts/rab_hub.py" \
-    "$CAPTAIN_HARNESS/scripts/download_models.sh" policy sam3 molmo2
+    "$CAPTAIN_HARNESS/scripts/download_models.sh" $assets
 ) }
 rab_step_images() { (
   set -euo pipefail
@@ -509,24 +545,30 @@ rab_step_episode() { local task=${1:-$RAB_FIRST_TASK}; (     # the first task of
 ) }
 rab_step_native() { rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_job_namespace.py" "$@"; }
 rab_step_job_services() {
-  local pids=() pid
+  local pids=() pid molmo_util=0.25
   if [ -n "${RAB_DRY_RUN:-}" ]; then
-    rab_run "$CAPTAIN_HARNESS/services/serve_policy.sh" "$CAPTAIN_MODELS_DIR/CaPtain-4B" 8600
+    rab_policy_api || rab_run "$CAPTAIN_HARNESS/services/serve_policy.sh" "$CAPTAIN_MODELS_DIR/CaPtain-4B" 8600
     rab_run "$CAPTAIN_HARNESS/services/start_perception.sh" all
     return
   fi
+  local wanted=3
+  if rab_policy_api; then wanted=2; molmo_util=0.9; fi      # Molmo2-8B alone on the card
   (
     set -euo pipefail
     export HOST=0.0.0.0 LOG_DIR="$CAPTAIN_RUNS/services" VLLM_BIN=/opt/captain/services/bin/vllm TOOLS_PYTHON="${CAPTAIN_CAPX_PYTHON:-/opt/captain/capx/.venv/bin/python}"
-    export POLICY_GPU_UTIL=${CAPTAIN_POLICY_GPU_UTIL:-0.45} MOLMO_GPU_UTIL=${CAPTAIN_MOLMO_GPU_UTIL:-0.25}     # both vLLMs on one card
+    export POLICY_GPU_UTIL=${CAPTAIN_POLICY_GPU_UTIL:-0.45} MOLMO_GPU_UTIL=${CAPTAIN_MOLMO_GPU_UTIL:-$molmo_util}     # both vLLMs on one card, or Molmo2 alone
     export SAM3_CHECKPOINT="$CAPTAIN_MODELS_DIR/sam3/sam3.pt" MOLMO_MODEL="$CAPTAIN_MODELS_DIR/Molmo2-8B"
     mkdir -p "$LOG_DIR"
     cd "$CAPTAIN_HARNESS"
     echo "rab: the services job runs on $(hostname); its logs are in $LOG_DIR"
-    while IFS= read -r pid; do pids+=("$pid"); done < <({ services/serve_policy.sh "$CAPTAIN_MODELS_DIR/CaPtain-4B" 8600 \
-      && services/start_perception.sh all; } 2>&1 | tee /dev/stderr | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
-    [ "${#pids[@]}" -eq 3 ] || rab_die "three services were to start, ${#pids[@]} did: see $LOG_DIR"
-    "${CAPTAIN_SERVICES_PYTHON:-/opt/captain/services/bin/python}" - <<'POLICY_READY' || rab_die "the policy server did not answer within 30 minutes: see $LOG_DIR"
+    rab_policy_api && echo "rab: the coding model is asked at $POLICY_URL: it is not served here"
+    while IFS= read -r pid; do pids+=("$pid"); done < <({ rab_policy_api || services/serve_policy.sh "$CAPTAIN_MODELS_DIR/CaPtain-4B" 8600; \
+      services/start_perception.sh all; } 2>&1 | tee /dev/stderr | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
+    [ "${#pids[@]}" -eq "$wanted" ] || rab_die "$wanted services were to start, ${#pids[@]} did: see $LOG_DIR"
+    if rab_policy_api; then
+      echo "rab: the two perception services are up; they stay up as long as this job does"
+    else
+      "${CAPTAIN_SERVICES_PYTHON:-/opt/captain/services/bin/python}" - <<'POLICY_READY' || rab_die "the policy server did not answer within 30 minutes: see $LOG_DIR"
 import time, urllib.request
 for _ in range(180):
     try:
@@ -536,7 +578,8 @@ for _ in range(180):
         time.sleep(10)
 raise SystemExit(1)
 POLICY_READY
-    echo "rab: the policy server answers; the services stay up as long as this job does"
+      echo "rab: the policy server answers; the services stay up as long as this job does"
+    fi
     while :; do
       for pid in "${pids[@]}"; do kill -0 "$pid" 2> /dev/null || rab_die "service $pid ended: see $LOG_DIR"; done
       sleep 30
@@ -556,7 +599,8 @@ rab_step_summarize() { rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/eval/transfer
 rab_step_settings() {
   local name
   for name in CAPTAIN_MOUNT CAPTAIN_WORK RAB_ROOT ROBOTAGENTBENCH_RUNTIME RAB_IMAGE CAPTAIN_IMAGE CAPTAIN_SERVICES_IMAGE CAPTAIN_MODELS_DIR \
-      CAPTAIN_RUNS RAB_CONFIG RAB_FIRST_TASK RAB_PY CAPTAIN_TRANSFER_PYTHON STUDENT_PYTHON CAPTAIN_SERVICE_HOST; do
+      CAPTAIN_RUNS RAB_CONFIG RAB_FIRST_TASK RAB_PY CAPTAIN_TRANSFER_PYTHON STUDENT_PYTHON CAPTAIN_SERVICE_HOST \
+      POLICY_URL POLICY_MODEL POLICY_AUTH; do
     printf '%-26s %s\n' "$name" "${!name:-}"
   done
 }

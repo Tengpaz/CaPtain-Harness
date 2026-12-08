@@ -848,6 +848,60 @@ def test_an_episode_waits_for_the_services_ports(tmp_path):
         server.close()
 
 
+def test_the_coding_model_can_be_an_api_elsewhere(tmp_path):
+    """CAPTAIN_POLICY_API: the coding model is asked at an OpenAI-compatible API, so CaPtain-4B is neither fetched nor
+    served; the services job starts the two perception services only; an episode waits for their two ports and for one
+    answer of the API, sends it the key from the environment, and says nothing of the key."""
+    work = work_of(tmp_path)
+    api = {"CAPTAIN_POLICY_API": "1", "POLICY_URL": "https://api.example/v1", "POLICY_MODEL": "a-model"}
+    models = rab("models", work=work, env=api).stdout
+    assert f"{ROOT}/scripts/download_models.sh sam3 molmo2" in models and "policy" not in models[models.index("download_models.sh"):]
+    served = lambda **more: [line.strip() for line in rab("job-services", work=work, **more).stdout.splitlines()]      # noqa: E731
+    assert served(env=api) == [f"{ROOT}/services/start_perception.sh all"]
+    assert served() == [f"{ROOT}/services/serve_policy.sh {work}/models/CaPtain-4B 8600", f"{ROOT}/services/start_perception.sh all"]
+    assert '--auth "${POLICY_AUTH:-none}"' in (ROOT / "eval" / "transfer" / "run_episode.sh").read_text()   # what the jobs export reaches the driver
+
+    class Api(BaseHTTPRequestHandler):
+        def do_GET(self):                                            # any answer says the way there is open
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    shut = closed.getsockname()[1]
+    closed.close()
+    port, key = server.server_port, "a-key-of-the-test"
+    ports = f"export CAPTAIN_SERVICE_HOST=127.0.0.1 CAPTAIN_SAM3_PORT={port} CAPTAIN_MOLMO_PORT={port} CAPTAIN_POLICY_PORT={shut}"
+    env = lambda **more: {**os.environ, "CAPTAIN_WORK": str(work), "CAPTAIN_POLICY_API": "1", "CAPTAIN_API_KEY": key,   # noqa: E731
+                          "POLICY_URL": f"http://127.0.0.1:{port}/v1", "POLICY_MODEL": "a-model", **more}
+    run = lambda command, **more: subprocess.run(["bash", "-c", f"source '{CLUSTER}' && {ports} && {command}"], cwd=work,   # noqa: E731
+                                                env=env(**more), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    try:
+        given = run('rab_services_env && echo "$POLICY_URL $POLICY_MODEL $POLICY_AUTH $SAM3_URL $MOLMO_URL $no_proxy"')
+        shown = given.stdout.split()
+        assert given.returncode == 0 and given.stderr == "" and shown[:5] == [
+            f"http://127.0.0.1:{port}/v1", "a-model", "bearer", f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/v1"], given.stdout
+        assert len(shown) == 6 and shown[5].split(",")[-1] == "127.0.0.1"        # the services stay off the proxy
+        answered = run("CAPTAIN_SERVICE_WAIT=3 rab_services_env && rab_wait_services")
+        assert answered.returncode == 0 and answered.stdout == "" and answered.stderr == "", answered.stdout + answered.stderr
+        no_key = run("CAPTAIN_SERVICE_WAIT=3 rab_services_env && rab_wait_services", CAPTAIN_API_KEY="")
+        assert no_key.returncode == 1 and "the API's key is not in this job's environment: CAPTAIN_API_KEY" in no_key.stderr
+        away = run("CAPTAIN_SERVICE_WAIT=3 rab_services_env && rab_wait_services", POLICY_URL=f"http://127.0.0.1:{shut}/v1")
+        assert away.returncode == 1 and f"the policy API at http://127.0.0.1:{shut}/v1 does not answer from this job" in away.stderr
+        unnamed = run("CAPTAIN_SERVICE_WAIT=3 rab_services_env", POLICY_URL="", POLICY_MODEL="")
+        assert unnamed.returncode == 1 and "POLICY_URL and POLICY_MODEL have to name the API" in unnamed.stderr
+        for done in (given, answered, no_key, away, unnamed):
+            assert key not in done.stdout + done.stderr                             # the key is sent, never said
+    finally:
+        server.shutdown()
+
+
 def test_the_config_is_rendered_once_and_completed_from_the_smoke_run(tmp_path):
     work = work_of(tmp_path)
     home, runs = work / "rab", work / "runs"

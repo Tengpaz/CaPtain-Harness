@@ -47,7 +47,7 @@ rab devpython         # a Python 3.11 beside env.sh; source the script again aft
 sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh dockerd    # as root, once: the machine's Docker
 rab login             # the user is the Access Key, the password its Secret Key
 rab setup             # the benchmark's checkout, venv, assets, runtime and its release of saved instances
-rab models            # CaPtain-4B, SAM3, Molmo2-8B: about 48 GB; SAM3 from ModelScope, the others from the Hugging Face Hub
+rab models            # SAM3, Molmo2-8B and CaPtain-4B: about 48 GB; SAM3 from ModelScope, the others from the Hugging Face Hub (no CaPtain-4B where the coding model is an API: section 2)
 rab images            # the benchmark's own image, then the harness's two, pushed; long the first time
 sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh restore 1   # as root: episode 1 of every task, by the benchmark's own restore (a CPU container each, from the episode jobs' image)
 ```
@@ -57,6 +57,8 @@ sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab
 ## 2. The services job, once per version of the images
 
 The policy, SAM3 and Molmo2-8B on a GPU of their own, in the `captain-rab-sam3` image. Episodes never share a card with them: the benchmark refuses a card that is in use when an episode starts.
+
+**The coding model.** By default the policy is CaPtain-4B, served by vLLM in this job. Where the coding model is an OpenAI-compatible API elsewhere, say so in `env.sh`: `CAPTAIN_POLICY_API=1`, `POLICY_URL` (the API's `/v1` address) and `POLICY_MODEL`. Then CaPtain-4B is neither fetched nor served, this job starts SAM3 and Molmo2-8B only (Molmo2-8B alone on its card: the two of them are what four of the 22 capabilities call, whichever model writes the code), and every episode asks the API with `Authorization: Bearer $CAPTAIN_API_KEY`. The key belongs in the environment of the episode jobs alone, never in `env.sh`: in `rab shell` export it; `rjob submit -e CAPTAIN_API_KEY=...` carries it into a batch job, and into that job's description. An episode job reaches the API as the development machine reaches the internet (it sources the proxy if it has none; the services stay off the proxy), and waits before its first episode until the API has answered once. Nothing the model sees changes with the model: the prompt, the tools and the receipts are those of CaPtain-4B.
 
 ```bash
 rab submit-services

@@ -685,7 +685,11 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
   `TOOLS_PYTHON=/opt/captain/capx/.venv/bin/python`) and binds them on ports the cluster leaves to its jobs (its
   documentation says which to avoid); the episode jobs reach them by its node's name (`POLICY_URL`, `SAM3_URL`,
   `MOLMO_URL`, `CAPTAIN_DEPTH_URL`). `services/*.sh` keep a `CUDA_VISIBLE_DEVICES` the scheduler set and move only when
-  `POLICY_GPU`, `SAM3_GPU` or `MOLMO_GPU` says so.
+  `POLICY_GPU`, `SAM3_GPU` or `MOLMO_GPU` says so. Where the coding model is an OpenAI-compatible API elsewhere
+  (`CAPTAIN_POLICY_API=1`, `POLICY_URL`, `POLICY_MODEL` in `env.sh`), CaPtain-4B is neither fetched nor served, the job
+  starts the two perception services only, and each episode job authenticates with `CAPTAIN_API_KEY` from its own
+  environment (`POLICY_AUTH=bearer` in `eval/transfer/run_episode.sh`; never written anywhere), reaches the API
+  through the machine's proxy, and waits until it has answered once.
 - **What it rests on, and what is not verified**: on that cluster's development machine (December 2026) the first
   section of the runbook has run: the benchmark's image and the base job image were built there (19 and 19.9 GB), and
   the restore of episode 1 restored all 37 saved instances (the six long tasks and `wipe_table` only with the BLAS

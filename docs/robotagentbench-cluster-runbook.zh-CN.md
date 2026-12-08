@@ -47,7 +47,7 @@ rab devpython         # 在 env.sh 旁边放一个 Python 3.11；做完重新 so
 sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh dockerd    # 以 root 做，一次：这台机器的 Docker
 rab login             # 用户名是 Access Key，密码是它的 Secret Key
 rab setup             # benchmark 的代码仓库、venv、资产、runtime，以及它发布的保存实例
-rab models            # CaPtain-4B、SAM3、Molmo2-8B：约 48 GB；SAM3 来自 ModelScope，其余来自 Hugging Face Hub
+rab models            # SAM3、Molmo2-8B、CaPtain-4B：约 48 GB；SAM3 来自 ModelScope，其余来自 Hugging Face Hub（写代码的模型是 API 时没有 CaPtain-4B：见第 2 节）
 rab images            # benchmark 自己的镜像，然后是本 harness 的两个镜像并推送；第一次很慢
 sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh restore 1   # 以 root 做：每个任务的第 1 个 episode，由 benchmark 自己的 restore 完成（每个是一个 CPU 容器，用 episode 作业的镜像）
 ```
@@ -57,6 +57,8 @@ sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab
 ## 2. services 作业，每个镜像版本做一次
 
 策略模型、SAM3 和 Molmo2-8B 放在单独的一张 GPU 上，用 `captain-rab-sam3` 镜像。episode 永远不和它们共用一张卡：episode 开始时，如果这张卡正在被使用，benchmark 会拒绝它。
+
+**写代码的模型。** 默认的策略是 CaPtain-4B，由这个作业里的 vLLM 提供服务。如果写代码的模型是别处的 OpenAI 兼容 API，在 `env.sh` 里写明：`CAPTAIN_POLICY_API=1`、`POLICY_URL`（API 的 `/v1` 地址）和 `POLICY_MODEL`。这样 CaPtain-4B 既不下载也不提供服务，这个作业只启动 SAM3 和 Molmo2-8B（Molmo2-8B 独占那张卡：不管由哪个模型写代码，22 个能力里有 4 个调用的就是这两个服务），每个 episode 都带着 `Authorization: Bearer $CAPTAIN_API_KEY` 去请求 API。密钥只放在 episode 作业的环境里，绝不写进 `env.sh`：在 `rab shell` 里自己 export；`rjob submit -e CAPTAIN_API_KEY=...` 会把它带进批量作业，也会写进那个作业的描述。episode 作业访问 API 的方式与开发机访问外网的方式相同（作业里没有代理时它自己 source 代理；感知服务不走代理），并且在第一个 episode 之前等到 API 应答过一次。模型看到的东西不随模型改变：提示词、工具和回执就是 CaPtain-4B 的那些。
 
 ```bash
 rab submit-services
