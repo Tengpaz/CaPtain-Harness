@@ -18,17 +18,18 @@
 #   anywhere              settings, summarize
 #
 # RAB_DRY_RUN=1 prints the commands a step would give to git, pip, docker, rlaunch and rjob, and runs nothing.
-# No key or token is needed by any step: OMNI_KIT_ACCEPT_EULA is read from the environment, SAM 3 comes from ModelScope
-# and the other models are open on the Hugging Face Hub. Two steps are root's by what they are: dockerd sets the
-# machine's Docker (once; nothing where it is set), and restore runs as the user a job runs as, root (the benchmark
-# serves only the deployment its own user prepared). The others run as the user: where Docker answers only to root,
-# CAPTAIN_DOCKER_SUDO=1 in env.sh puts a `docker` first on PATH that is sudo's, so that that command alone is root's.
+# No key or token is needed by the steps before the jobs: OMNI_KIT_ACCEPT_EULA is read from the environment, SAM 3 comes
+# from ModelScope and the other models are open on the Hugging Face Hub. Two steps are root's by what they are: dockerd
+# sets the machine's Docker (once; nothing where it is set), and restore runs as the user a job runs as, root (the
+# benchmark serves only the deployment its own user prepared). The others run as the user: where Docker answers only to
+# root, CAPTAIN_DOCKER_SUDO=1 in env.sh puts a `docker` first on PATH that is sudo's, so that that command alone is root's.
 # Optional, beside the settings: CAPTAIN_SERVICE_WAIT (seconds an episode waits for the services [1800]), CAPTAIN_PULL_WAIT
 # (how long rlaunch waits for the image [30m0s]), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY,
 # CAPTAIN_DOCKER_MIRROR (what dockerd gives the daemon for Docker Hub [https://docker.1ms.run, the guide's example]).
 # CAPTAIN_POLICY_API=1 in env.sh: the coding model is an OpenAI-compatible API elsewhere (POLICY_URL and POLICY_MODEL name
-# it there; its key, CAPTAIN_API_KEY, is in the environment of the episode jobs alone), so CaPtain-4B is neither fetched
-# nor served, and the services job serves the two perception services only.
+# it there), so CaPtain-4B is neither fetched nor served, and the services job serves the two perception services only.
+# The API's key is written nowhere. It is CAPTAIN_API_KEY in the environment of the shell that submits, and `rab shell` and
+# `rab submit-episodes` give it, with rjob's own -e, to the jobs that ask the model alone (so it is in their description).
 CAPTAIN_HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 export CAPTAIN_HARNESS
 CAPTAIN_WORK=${CAPTAIN_WORK:-$(dirname "$CAPTAIN_HARNESS")}
@@ -164,6 +165,14 @@ rab_job_flags() {     # what every job of this installation shares, one flag per
   [ -z "${CAPTAIN_JOB_PRIVILEGED:-}" ] || printf '%s\n' --privileged=true
 }
 rab_submit_flags() { rab_job_flags; rab_eula; }
+rab_key_flag() {         # the coding model's key, to the jobs that ask the model and to no other: this shell's CAPTAIN_API_KEY
+  rab_policy_api || return 0
+  [ -n "${CAPTAIN_API_KEY:-}" ] || {
+    rab_die "CAPTAIN_POLICY_API is set and this shell has no CAPTAIN_API_KEY: export it here, and rab shell and rab submit-episodes give it to the jobs (in their description, as rjob's -e does)"
+    return 1; }
+  if [ -n "${RAB_DRY_RUN:-}" ]; then printf '%s\n' -e "CAPTAIN_API_KEY=<the key of this shell>"; else printf '%s\n' -e "CAPTAIN_API_KEY=$CAPTAIN_API_KEY"; fi
+}
+rab_ask_flags() { rab_submit_flags || return $?; rab_key_flag; }     # of a job that asks the model
 RAB_FLAGS=()
 rab_flags() { local lines line; lines=$("$@") || return $?; RAB_FLAGS=()     # a helper's lines, one flag each
   while IFS= read -r line; do [ -z "$line" ] || RAB_FLAGS+=("$line"); done <<< "$lines"; return 0; }
@@ -191,24 +200,26 @@ rab_services_env() {  # how episodes reach the services job, and the coding mode
   fi
   case "${POLICY_URL:-}${POLICY_MODEL:-}" in ''|*'<'*)
     rab_die "CAPTAIN_POLICY_API is set in env.sh: POLICY_URL and POLICY_MODEL have to name the API there"; return 1 ;; esac
-  export POLICY_AUTH=bearer                               # the key is CAPTAIN_API_KEY (else OPENAI_API_KEY), in the environment only
+  export POLICY_AUTH=bearer                               # the key is CAPTAIN_API_KEY, in the environment only
+  [ -n "${CAPTAIN_API_KEY:-}" ] || [ -z "${OPENAI_API_KEY:-}" ] || export CAPTAIN_API_KEY="$OPENAI_API_KEY"     # as the driver's own fallback
   [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ] || rab_step_proxy      # an API off the cluster is reached as the machine reaches the internet
   export no_proxy="${no_proxy:+$no_proxy,}$CAPTAIN_SERVICE_HOST" NO_PROXY="${NO_PROXY:+$NO_PROXY,}$CAPTAIN_SERVICE_HOST"     # the services are not
 }
-rab_api_answers() {     # the policy API, once: any HTTP answer means the job reaches it; its key is sent, never said
-  [ -n "${CAPTAIN_API_KEY:-}${OPENAI_API_KEY:-}" ] || {
-    rab_die "the API's key is not in this job's environment: CAPTAIN_API_KEY (exported in rab shell; rjob submit -e CAPTAIN_API_KEY=... puts it into the job's description)"
+rab_api_answers() {     # the policy API, once, by the way the driver's own requests go (proxy included): any HTTP answer
+  local url=${POLICY_URL%/}   # means the job reaches it; its key is sent, never said
+  [ -n "${CAPTAIN_API_KEY:-}" ] || {
+    rab_die "the API's key is not in this job's environment: export CAPTAIN_API_KEY in the shell that submits (rab shell, rab submit-episodes give it to the job)"
     return 1; }
-  "$CAPTAIN_PYTHON" -I - <<'API' || rab_die "the policy API at ${POLICY_URL} does not answer from this job: is it reached through the proxy (${https_proxy:-none}), or is its host in no_proxy?"
-import os, urllib.error, urllib.request
-
-key = os.environ.get("CAPTAIN_API_KEY") or os.environ["OPENAI_API_KEY"]
-request = urllib.request.Request(os.environ["POLICY_URL"].rstrip("/") + "/models", headers={"Authorization": "Bearer " + key})
+  "$CAPTAIN_PYTHON" -I - "$url" <<'API' || rab_die "the policy API at $url does not answer from this job: is it reached through the proxy (${https_proxy:-none}), or is its host in no_proxy?"
+import os, sys
+sys.path.insert(0, os.path.join(os.environ["CAPTAIN_HARNESS"], "src"))
+from urllib.parse import urlsplit
+from captain_harness.react.llm import open_connection
 try:
-    urllib.request.urlopen(request, timeout=30)
-except urllib.error.HTTPError:
-    pass                                    # 401 or 404 says as much as 200 about the way there
-except OSError:
+    connection = open_connection(sys.argv[1], connect_timeout_s=30)
+    connection.request("GET", urlsplit(sys.argv[1]).path + "/models", headers={"Authorization": "Bearer " + os.environ["CAPTAIN_API_KEY"]})
+    connection.getresponse().read()
+except Exception:                                         # 401 or 404 says as much as 200 about the way there
     raise SystemExit(1)
 API
 }
@@ -450,7 +461,7 @@ rab_restore_count() {    # <list> <launch dir> <tasks>: one line of what is rest
   [ ${#failed[@]} -eq 0 ]
 }
 rab_step_shell() {
-  rab_flags rab_submit_flags || return $?
+  rab_flags rab_ask_flags || return $?
   local flags=("${RAB_FLAGS[@]}")
   rab_run rlaunch "${flags[@]}" --max-wait-duration="${CAPTAIN_PULL_WAIT:-30m0s}" --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" \
     --memory="${CAPTAIN_JOB_MEMORY:-64000}" "--image=${1:-$CAPTAIN_IMAGE}" \
@@ -468,7 +479,7 @@ rab_step_submit_services() {
 rab_step_submit_episodes() {
   local episodes=${1:-1} jobs=${2:-1} list="$RAB_HOME/tasks-e${1:-1}.jsonl" shards="$RAB_HOME/shards-e${1:-1}-x${2:-1}" i name
   [ -s "$list" ] || { echo "rab: no $list: rab restore $episodes first" >&2; return 1; }
-  rab_flags rab_submit_flags || return $?
+  rab_flags rab_ask_flags || return $?
   local flags=("${RAB_FLAGS[@]}")
   [ -n "${RAB_DRY_RUN:-}" ] || mkdir -p "$shards"
   for ((i = 0; i < jobs; i++)); do
@@ -603,6 +614,9 @@ rab_step_settings() {
       POLICY_URL POLICY_MODEL POLICY_AUTH; do
     printf '%-26s %s\n' "$name" "${!name:-}"
   done
+  if rab_policy_api; then      # said, never shown
+    printf '%-26s %s\n' CAPTAIN_API_KEY "$([ -n "${CAPTAIN_API_KEY:-}" ] && echo 'in this shell' || echo 'NOT in this shell: the jobs that ask the model need it')"
+  fi
 }
 
 rab() {

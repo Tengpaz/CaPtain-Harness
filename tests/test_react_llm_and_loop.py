@@ -1,6 +1,7 @@
-"""Responses client against a fake SSE server; the bare loop against scripted responses."""
+"""Responses client against a fake SSE server; the bare loop against scripted responses; both clients' way to an endpoint."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import threading
@@ -10,7 +11,8 @@ from pathlib import Path
 import pytest
 
 from captain_harness.react.catalog import profile_for
-from captain_harness.react.llm import ContextWindowExceeded, ResponsesClient
+from captain_harness.react.chat_llm import ChatCompletionsClient
+from captain_harness.react.llm import ContextWindowExceeded, ModelRequestError, ResponsesClient, proxy_for
 from captain_harness.react.loop import Loop
 from captain_harness.react.sandbox import Sandbox
 from captain_harness.react.tools import ToolRouter
@@ -167,3 +169,90 @@ def test_loop_stops_at_deadline(harness, tmp_path):
     loop = Loop(client=client, body={}, history=[], router=router, profile=profile_for("gpt-5.5"), output_dir=tmp_path / "d",
                 prompt_cache_key="k", deadline_monotonic=0.0)
     assert loop.run().termination == "deadline" and client.bodies == []
+
+
+# --------------------------------------------------------------------------- the way there: a proxy
+class FakeProxy:
+    """A stand-in proxy: answers each CONNECT with `200 Connection established`, keeps what it was asked and the first
+    byte the client sends in the tunnel (a TLS handshake record, for an https target), and closes the tunnel."""
+
+    def __init__(self):
+        self.connects, self.first = [], []
+        handler_self = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_CONNECT(self):
+                handler_self.connects.append((self.path, self.headers.get("Proxy-Authorization")))
+                self.send_response(200, "Connection established")
+                self.end_headers()
+                self.wfile.flush()
+                handler_self.first.append(self.connection.recv(1))
+                self.close_connection = True
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.port = self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def proxy_env(monkeypatch):
+    """The environment as if no proxy were named; name one with `.setenv`."""
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    return monkeypatch
+
+
+def test_an_https_endpoint_takes_the_proxy_the_environment_names_for_it_and_nothing_else_does(proxy_env):
+    assert proxy_for("https://api.example/v1") is None and proxy_for("http://node.example:8600/v1") is None      # nothing named: as before
+    proxy_env.setenv("https_proxy", "http://proxy.example:3128")
+    assert proxy_for("https://api.example/v1") == ("proxy.example", 3128, {})
+    assert proxy_for("http://node.example:8600/v1") is None      # http: directly, always
+    proxy_env.setenv("https_proxy", "http://user:pa%40ss@proxy.example:3128")
+    assert proxy_for("https://api.example/v1") == ("proxy.example", 3128, {"Proxy-Authorization": "Basic " + base64.b64encode(b"user:pa@ss").decode()})
+    proxy_env.delenv("https_proxy")
+    proxy_env.setenv("all_proxy", "proxy.example")
+    assert proxy_for("https://api.example/v1") == ("proxy.example", 80, {})     # no scheme, no port
+    proxy_env.delenv("all_proxy")
+    proxy_env.setenv("HTTPS_PROXY", "http://upper.example:3128")
+    assert proxy_for("https://api.example/v1") == ("upper.example", 3128, {})   # the upper-case spelling
+    proxy_env.setenv("no_proxy", "localhost,.internal.example,10.0.0.0/8")
+    assert proxy_for("https://api.internal.example/v1") is None and proxy_for("https://api.example/v1") == ("upper.example", 3128, {})
+    proxy_env.setenv("no_proxy", "*")
+    assert proxy_for("https://api.example/v1") is None
+    proxy_env.delenv("no_proxy")
+    for own in ("https://localhost:8443/v1", "https://127.0.0.1:8443/v1", "https://[::1]:8443/v1"):
+        assert proxy_for(own) is None                                            # this machine: directly
+    proxy_env.setenv("https_proxy", "https://secure.example:3128")
+    with pytest.raises(ModelRequestError, match="cannot do"):
+        proxy_for("https://api.example/v1")
+
+
+def test_the_clients_go_through_a_proxy_for_an_https_endpoint_and_straight_to_an_http_one(proxy_env):
+    proxy, direct = FakeProxy(), FakeResponses([completed([message("direct")])])
+    proxy_env.setenv("https_proxy", f"http://127.0.0.1:{proxy.port}")
+    proxy_env.setenv("http_proxy", f"http://127.0.0.1:{proxy.port}")      # nor is a local http server routed through it
+    try:
+        once = {"stream_max_retries": 1, "request_max_retries": 0, "connect_timeout_s": 5}
+        for client in (ResponsesClient("https://api.example/v1", **once), ChatCompletionsClient("https://api.example/v1", **once)):
+            with pytest.raises(ModelRequestError, match="connection failed"):     # the stand-in closes the tunnel
+                client.respond({"model": "m", "input": []})
+        assert proxy.connects == [("api.example:443", None)] * 2
+        assert proxy.first == [b"\x16", b"\x16"]        # a TLS handshake record: sent to the target, through the open tunnel
+        answered = ResponsesClient(direct.url, auth="none").respond({"model": "m", "input": []})
+        assert answered.items[0]["content"][0]["text"] == "direct" and direct.requests and len(proxy.connects) == 2
+        proxy_env.setenv("no_proxy", "api.example")
+        with pytest.raises(ModelRequestError, match="connection failed"):
+            ResponsesClient("https://api.example/v1", **once).respond({"model": "m", "input": []})
+        assert len(proxy.connects) == 2                 # in no_proxy: not through the proxy, straight out to a name nowhere resolved
+    finally:
+        proxy.close()
+        direct.server.shutdown()
+        direct.server.server_close()

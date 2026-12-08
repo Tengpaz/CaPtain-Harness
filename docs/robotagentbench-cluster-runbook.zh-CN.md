@@ -58,7 +58,7 @@ sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab
 
 策略模型、SAM3 和 Molmo2-8B 放在单独的一张 GPU 上，用 `captain-rab-sam3` 镜像。episode 永远不和它们共用一张卡：episode 开始时，如果这张卡正在被使用，benchmark 会拒绝它。
 
-**写代码的模型。** 默认的策略是 CaPtain-4B，由这个作业里的 vLLM 提供服务。如果写代码的模型是别处的 OpenAI 兼容 API，在 `env.sh` 里写明：`CAPTAIN_POLICY_API=1`、`POLICY_URL`（API 的 `/v1` 地址）和 `POLICY_MODEL`。这样 CaPtain-4B 既不下载也不提供服务，这个作业只启动 SAM3 和 Molmo2-8B（Molmo2-8B 独占那张卡：不管由哪个模型写代码，22 个能力里有 4 个调用的就是这两个服务），每个 episode 都带着 `Authorization: Bearer $CAPTAIN_API_KEY` 去请求 API。密钥只放在 episode 作业的环境里，绝不写进 `env.sh`：在 `rab shell` 里自己 export；`rjob submit -e CAPTAIN_API_KEY=...` 会把它带进批量作业，也会写进那个作业的描述。episode 作业访问 API 的方式与开发机访问外网的方式相同（作业里没有代理时它自己 source 代理；感知服务不走代理），并且在第一个 episode 之前等到 API 应答过一次。模型看到的东西不随模型改变：提示词、工具和回执就是 CaPtain-4B 的那些。
+**写代码的模型。** 默认的策略是 CaPtain-4B，由这个作业里的 vLLM 提供服务。如果写代码的模型是别处的 OpenAI 兼容 API，在 `env.sh` 里写明：`CAPTAIN_POLICY_API=1`、`POLICY_URL`（API 的 `/v1` 地址）和 `POLICY_MODEL`。这样 CaPtain-4B 既不下载也不提供服务，这个作业只启动 SAM3 和 Molmo2-8B（Molmo2-8B 独占那张卡：不管由哪个模型写代码，22 个能力里有 4 个调用的就是这两个服务），每个 episode 都带着 `Authorization: Bearer $CAPTAIN_API_KEY` 去请求 API。密钥不写到任何地方，`env.sh` 也不例外：在提交作业的那个 shell 里 export `CAPTAIN_API_KEY`（`rab settings` 会说出它在不在），`rab shell` 和 `rab submit-episodes` 用 rjob 自己的 `-e` 把它只交给请求模型的那些作业，所以它会出现在这些作业的描述里。episode 作业访问 API 的方式与开发机访问外网的方式相同（作业里没有代理时它自己 source 代理；感知服务不走代理），并且在第一个 episode 之前等到 API 应答过一次。有三件事是 API 模型的而不是 CaPtain-4B 的，由 `eval/transfer/run_episode.sh` 按 `CAPTAIN_POLICY_API` 设置：工具返回的图片放进紧跟在 tool 消息之后的 user 消息里（试过的那个 API，GPT-6 Astra，会把 tool 消息里的图片悄悄丢掉：这样问它时它回答说没有附图，转而用 PIL 去读图片文件）；不发送 `chat_template_kwargs`；输出预算是 16384 个 token（`CAPTAIN_POLICY_OUTPUT_TOKENS`），因为它的推理 token 也算作输出。模型读到的一切都是 CaPtain-4B 的那些：提示词、工具、回执、上下文窗口。
 
 ```bash
 rab submit-services

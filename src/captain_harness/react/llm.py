@@ -6,9 +6,13 @@
   (200 ms * 2^(n-1) * jitter), honouring Retry-After and "try again in Xs" hints.
 * auth: none (a local proxy or server without auth) or bearer (``Authorization: Bearer $CAPTAIN_API_KEY``,
   falling back to ``$OPENAI_API_KEY``).
+* the way there: an https endpoint is reached through the proxy the environment names for it (``https_proxy``, unless
+  the host is on this machine or in ``no_proxy``: ``open_connection``), as every other HTTP client does it; ``http.client``
+  alone would connect directly and, behind a network that lets out only through a proxy, time out.
 """
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -18,10 +22,12 @@ import socket
 import ssl
 import time
 import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 RETRY_AFTER_RE = re.compile(r"try again in ([0-9.]+)\s*(ms|s)", re.IGNORECASE)
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
 class ModelRequestError(RuntimeError):
@@ -93,6 +99,42 @@ class EnvTokenProvider:
 
     def invalidate(self) -> None:  # static token: nothing to refresh
         pass
+
+
+def proxy_for(url: str) -> tuple[str, int, dict[str, str]] | None:
+    """The proxy the environment names for an https URL: its ``https_proxy`` (then ``all_proxy``, the upper-case spellings
+    too), as (host, port, headers for the CONNECT). None for every other URL: an http endpoint is reached directly, as
+    always, and so is an https one whose host is on this machine or in ``no_proxy`` (hosts, domains, addresses)."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.hostname in LOOPBACK_HOSTS:
+        return None
+    proxies = urllib.request.getproxies_environment()
+    target = next((proxies[name] for name in ("https", "all") if proxies.get(name)), None)
+    if not target or urllib.request.proxy_bypass_environment(parts.hostname, proxies):
+        return None
+    proxy = urllib.parse.urlsplit(target if "://" in target else "http://" + target)
+    if proxy.scheme != "http" or not proxy.hostname:
+        raise ModelRequestError(f"an https endpoint is reached through an {proxy.scheme or 'plain'} proxy, which this client cannot do: {parts.hostname}")
+    headers = {}
+    if proxy.username is not None or proxy.password is not None:
+        credentials = f"{urllib.parse.unquote(proxy.username or '')}:{urllib.parse.unquote(proxy.password or '')}"
+        headers["Proxy-Authorization"] = "Basic " + base64.b64encode(credentials.encode("utf-8")).decode("ascii")
+    return proxy.hostname, proxy.port or 80, headers
+
+
+def open_connection(url: str, *, connect_timeout_s: float) -> http.client.HTTPConnection:
+    """A connection to ``url`` that the next ``request()`` sends through the proxy the environment names for it, if any
+    (``proxy_for``): to the proxy then, which opens a tunnel to the host, whose name the TLS handshake still carries.
+    Not connected yet."""
+    parts = urllib.parse.urlsplit(url)
+    tunnel = proxy_for(url)
+    if parts.scheme != "https":
+        return http.client.HTTPConnection(parts.hostname, parts.port, timeout=connect_timeout_s)
+    if not tunnel:
+        return http.client.HTTPSConnection(parts.hostname, parts.port, timeout=connect_timeout_s, context=ssl.create_default_context())
+    connection = http.client.HTTPSConnection(tunnel[0], tunnel[1], timeout=connect_timeout_s, context=ssl.create_default_context())
+    connection.set_tunnel(parts.hostname, parts.port or 443, headers=tunnel[2])
+    return connection
 
 
 class ResponsesClient:
@@ -172,11 +214,7 @@ class ResponsesClient:
     def _once(self, body: dict[str, Any]) -> ResponseResult:
         url = urllib.parse.urlsplit(self.endpoint)
         path = url.path + (f"?{url.query}" if url.query else "")
-        conn_cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-        kwargs: dict[str, Any] = {"timeout": self.connect_timeout_s}
-        if url.scheme == "https":
-            kwargs["context"] = ssl.create_default_context()
-        conn = conn_cls(url.hostname, url.port, **kwargs)
+        conn = open_connection(self.endpoint, connect_timeout_s=self.connect_timeout_s)
         payload = json.dumps({**body, "stream": True}).encode("utf-8")
         try:
             try:
@@ -282,4 +320,5 @@ class ResponsesClient:
                               status=str(completed.get("status") or "completed"), latency_s=0.0, attempts=1, raw=completed)
 
 
-__all__ = ["ContextWindowExceeded", "ModelRequestError", "ResponseResult", "ResponsesClient", "RetryableModelError", "backoff_delay"]
+__all__ = ["ContextWindowExceeded", "ModelRequestError", "ResponseResult", "ResponsesClient", "RetryableModelError",
+           "backoff_delay", "open_connection", "proxy_for"]

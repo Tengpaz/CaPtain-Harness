@@ -15,6 +15,9 @@
 #   CAPTAIN_TRANSFER_PYTHON harness interpreter for robotwin2/simplerenv/robodojo/robotagentbench (Python 3.11, requirements-transfer.txt) [.venv-transfer]
 #   CAPTAIN_HARNESS / CAPTAIN_PYTHON (capbench) / STUDENT_PYTHON / POLICY_URL / POLICY_MODEL / POLICY_AUTH / SAM3_URL / MOLMO_URL / TEMP:
 #   as eval/run_episode.sh
+#   CAPTAIN_POLICY_API  the coding model is an OpenAI-compatible API elsewhere, not a CaPtain model on a vLLM server: what
+#                       its chat API takes instead of vLLM's (the model itself); CAPTAIN_API_KEY in the environment is sent
+#                       as the bearer token [unset]; CAPTAIN_POLICY_OUTPUT_TOKENS [16384] bounds one completion
 #   SIM_GPU          GPU index for the simulator process (SAPIEN / Isaac Sim / MuJoCo EGL)            [0]
 #   robotwin2:  ROBOTWIN_ROOT (RoboTwin checkout, patched), ROBOTWIN_PYTHON (its interpreter)
 #   simplerenv: SIMPLERENV_ROOT (SimplerEnv checkout), SIMPLERENV_PYTHON, [SIMPLERENV_EGL_VENDOR_FILE]
@@ -107,12 +110,22 @@ esac
 OUT=$ROOT/$NAME
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH=$H/src
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1} OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1} NUMEXPR_NUM_THREADS=${NUMEXPR_NUM_THREADS:-1}
+# The coding model. A CaPtain model on a vLLM server gets the protocol of eval/run_episode.sh: thinking on through the
+# server's chat template, 4096 output tokens, the images a tool returns inside the tool message, where the Qwen3.5 chat
+# template renders them. An API elsewhere (CAPTAIN_POLICY_API) gets what a hosted model's chat API takes: its key as a
+# bearer token; those images in a user message after the tool messages (dropped from a tool message without a word, a
+# model asked at one could not see them and read the image files instead); no chat-template keyword; a completion budget
+# that holds the reasoning tokens it counts as output too. The window, the limits and all the model reads are the same.
+POLICY=(--enable-thinking on --max-output-tokens 4096 --api-key-env none)
+if [ -n "${CAPTAIN_POLICY_API:-}" ]; then
+  POLICY=(--enable-thinking server --hoist-tool-images --max-output-tokens "${CAPTAIN_POLICY_OUTPUT_TOKENS:-16384}" --api-key-env CAPTAIN_API_KEY)
+fi
 exec "$PY" "$H/scripts/react_episode.py" --suite "$SUITE" --task-id "$TASK_ID" --seed "$SEED" \
   --model "${POLICY_MODEL:-captain-4b}" --api chat --auth "${POLICY_AUTH:-none}" --endpoint "${POLICY_URL:-http://127.0.0.1:8600/v1}" --profile captain \
-  --output-dir "$OUT" --root "$H" --mujoco-gl egl "${EGL[@]}" \
-  --small-context-window 65536 --max-output-tokens 4096 --max-images 12 --wall-time "$WALL" --grace-s 60 --max-actions "$ACTIONS" \
+  --output-dir "$OUT" --root "$H" --mujoco-gl egl ${EGL[@]+"${EGL[@]}"} \
+  --small-context-window 65536 --max-images 12 --wall-time "$WALL" --grace-s 60 --max-actions "$ACTIONS" \
   --max-tool-calls "$CALLS" --max-requests "$CAP" --sam3-url "${SAM3_URL:-http://127.0.0.1:8114}" --molmo-url "${MOLMO_URL:-http://127.0.0.1:8122/v1}" \
-  --runtime-tool-contract python-runtime/v1 --inline-task --enable-thinking on --context-strategy window --context-limit 60000 \
+  --runtime-tool-contract python-runtime/v1 --inline-task --context-strategy window --context-limit 60000 \
   --keep-recent-tokens 16000 --tool-output-tokens 4000 --spill-tool-output --context-hard-limit 65536 \
-  --student-python "$STUDENT_PYTHON" "${HIDE[@]}" --temperature "${TEMP:-1.0}" --top-p 1.0 \
+  --student-python "$STUDENT_PYTHON" "${HIDE[@]}" --temperature "${TEMP:-1.0}" --top-p 1.0 "${POLICY[@]}" \
   "${SERVER[@]}" --server-arg=--contact-detector --server-arg=residual --server-arg=--contact-calibration "$@"

@@ -32,7 +32,6 @@ import json
 import os
 import re
 import socket
-import ssl
 import time
 import urllib.parse
 import uuid
@@ -47,6 +46,7 @@ from captain_harness.react.llm import (
     RetryableModelError,
     _retry_hint,
     backoff_delay,
+    open_connection,
 )
 
 CUSTOM_INPUT_PARAMETER = "input"
@@ -540,11 +540,7 @@ class ChatCompletionsClient:
     def _once(self, request: dict[str, Any]) -> dict[str, Any]:
         url = urllib.parse.urlsplit(self.url)
         path = url.path + (f"?{url.query}" if url.query else "")
-        conn_cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-        kwargs: dict[str, Any] = {"timeout": self.connect_timeout_s}
-        if url.scheme == "https":
-            kwargs["context"] = ssl.create_default_context()
-        conn = conn_cls(url.hostname, url.port, **kwargs)
+        conn = open_connection(self.url, connect_timeout_s=self.connect_timeout_s)
         payload = json.dumps(request).encode("utf-8")
         try:
             try:

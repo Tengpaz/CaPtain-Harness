@@ -87,8 +87,10 @@ VLLM_BIN=/path/to/vllm-env/bin/vllm POLICY_GPU=0 services/serve_policy.sh $CAPTA
 ```
 
 Instead of serving a local model, you can use any OpenAI-compatible chat endpoint: set `POLICY_URL=http://<host>:<port>/v1`
-and `POLICY_MODEL=<served name>`. If the endpoint needs a key, export `CAPTAIN_API_KEY` (or `OPENAI_API_KEY`) and append
-`--auth bearer` to the episode command, or export `POLICY_AUTH=bearer` for the episode scripts to pass it.
+and `POLICY_MODEL=<served name>`. If the endpoint needs a key, export `CAPTAIN_API_KEY` and `POLICY_AUTH=bearer`: the
+episode scripts then name that variable to the driver (`--api-key-env CAPTAIN_API_KEY`, whose chat client sends it as a
+bearer token). An `https` endpoint is reached through the proxy the environment names (`https_proxy`, unless the host is
+in `no_proxy`); an `http` one is connected to directly.
 
 **MoGe-2 depth service** (optional). It needs torch, the MoGe code, fastapi and uvicorn:
 

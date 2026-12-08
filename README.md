@@ -83,8 +83,13 @@ No account or token is needed: SAM 3 is fetched from ModelScope with its CLI (`p
 
 The scripts can be re-run safely, print every command they run (`--dry-run` only prints), and never store tokens. You do not
 need the CaPtain weights to use the harness: point it at **any OpenAI-compatible endpoint** with
-`POLICY_URL=http://<host>:<port>/v1 POLICY_MODEL=<name>`. For endpoints that need a key, add `--auth bearer` and export
-`CAPTAIN_API_KEY` (or `OPENAI_API_KEY`).
+`POLICY_URL=http://<host>:<port>/v1 POLICY_MODEL=<name>`. For an endpoint that needs a key, export `CAPTAIN_API_KEY` and
+`POLICY_AUTH=bearer`: the episode scripts then name that variable to the driver (`--api-key-env CAPTAIN_API_KEY`; the chat
+client sends it as a bearer token, `--auth bearer` alone is the Responses API's, which also takes `OPENAI_API_KEY`). An
+`https` endpoint is reached through the proxy the environment names (`https_proxy`, unless the host is in `no_proxy`); an
+`http` one is connected to directly. A model hosted at an API may take text only in `tool` messages: `--hoist-tool-images`
+moves the images a tool returns into a user message after them (the RobotAgentBench episode script does so with
+`CAPTAIN_POLICY_API=1`).
 
 ## Quick Start
 
@@ -168,6 +173,8 @@ python scripts/rab_mock_episode.py --out runs/rab-mock --no-sandbox        # mac
 python scripts/rab_mock_episode.py --out runs/rab-mock                     # Linux with bwrap
 POLICY_URL=... POLICY_MODEL=... CAPTAIN_API_KEY=... \
   python scripts/rab_mock_episode.py --out runs/rab-mock                   # an OpenAI-compatible model instead of the fixed program
+POLICY_URL=... POLICY_MODEL=... CAPTAIN_API_KEY=... CAPTAIN_POLICY_API=1 \
+  python scripts/rab_mock_episode.py --out runs/rab-mock                   # one hosted at an API: the images a tool returns in a user message
 ```
 
 The public/private split, the capability mapping, what stays on the host, and what is not done yet:

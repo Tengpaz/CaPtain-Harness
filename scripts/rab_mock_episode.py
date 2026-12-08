@@ -17,8 +17,10 @@ the script refuses to run there without --no-sandbox; that mode then relies on t
 until the episode is over, not on a sandbox, and is for development only.
 
 Model: `--scripted` (default, offline: SCRIPTED_TURNS) or an OpenAI-compatible chat endpoint. With an endpoint the
-defaults come from the environment: POLICY_URL, POLICY_MODEL and CAPTAIN_API_KEY (or OPENAI_API_KEY) with --auth bearer.
-This is NOT a benchmark result: the episode is synthetic.
+defaults come from the environment: POLICY_URL, POLICY_MODEL and CAPTAIN_API_KEY (or OPENAI_API_KEY) with --auth bearer;
+CAPTAIN_POLICY_API, as eval/transfer/run_episode.sh reads it, for a model hosted at an API (the images a tool returns
+in a user message after the tool messages; a completion budget for its reasoning tokens too). This is NOT a benchmark
+result: the episode is synthetic.
 """
 from __future__ import annotations
 
@@ -268,7 +270,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grace-s", type=float, default=60.0, help="extra seconds the loop may run past the wall budget")
     p.add_argument("--python-cell-timeout", type=float, default=600.0)
     p.add_argument("--max-images", type=int, default=16, help="keep only the N most recent images in the replayed history")
-    p.add_argument("--max-output-tokens", type=int, default=4096)
+    p.add_argument("--max-output-tokens", type=int, default=None,
+                   help="bound of one completion [4096; 16384 with CAPTAIN_POLICY_API, whose reasoning tokens count as output]")
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--inline-task", action=argparse.BooleanOptionalAction, default=True,
                    help="inline TASK.md as a developer message and attach the initial frames to the prompt")
@@ -313,8 +316,9 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.endpoint and not args.scripted:
                 key = os.environ.get(args.api_key_env) or (os.environ.get("OPENAI_API_KEY") if args.auth == "bearer" else None)
-                client: Any = ChatCompletionsClient(args.endpoint, api_key=key, max_output_tokens=args.max_output_tokens,
-                                                    temperature=args.temperature, max_images=args.max_images, event_sink=sink)
+                api = bool(os.environ.get("CAPTAIN_POLICY_API"))     # as eval/transfer/run_episode.sh reads it
+                client: Any = ChatCompletionsClient(args.endpoint, api_key=key, max_output_tokens=args.max_output_tokens or (16384 if api else 4096),
+                                                    temperature=args.temperature, max_images=args.max_images, hoist_tool_images=api, event_sink=sink)
                 nudges = 2
             else:
                 client, nudges = ScriptedClient(), 0

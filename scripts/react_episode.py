@@ -401,7 +401,7 @@ def main() -> int:
                 "wall_s": round(loop_wall, 1),
                 "sandbox": sandbox.enabled,
                 "endpoint": args.endpoint,
-                "auth": args.auth if args.api == "responses" else "none",
+                "auth": args.auth if args.api == "responses" else ("bearer" if os.environ.get(args.api_key_env) else "none"),
                 "api": args.api,
                 "chat": None if args.api != "chat" else {
                     "max_output_tokens": args.max_output_tokens, "temperature": args.temperature, "top_p": args.top_p,

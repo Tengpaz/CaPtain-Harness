@@ -207,6 +207,8 @@ python scripts/rab_mock_episode.py --out runs/rab-mock --no-sandbox        # mac
 python scripts/rab_mock_episode.py --out runs/rab-mock                     # Linux with bwrap
 POLICY_URL=... POLICY_MODEL=... CAPTAIN_API_KEY=... \
   python scripts/rab_mock_episode.py --out runs/rab-mock                   # an OpenAI-compatible model instead of the fixed program
+POLICY_URL=... POLICY_MODEL=... CAPTAIN_API_KEY=... CAPTAIN_POLICY_API=1 \
+  python scripts/rab_mock_episode.py --out runs/rab-mock                   # one hosted at an API: the images a tool returns in a user message
 ```
 
 The script runs the production env server (`--suite robotagentbench_mock`), the real `python` tool with `robot.py`, and
@@ -687,9 +689,16 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
   `MOLMO_URL`, `CAPTAIN_DEPTH_URL`). `services/*.sh` keep a `CUDA_VISIBLE_DEVICES` the scheduler set and move only when
   `POLICY_GPU`, `SAM3_GPU` or `MOLMO_GPU` says so. Where the coding model is an OpenAI-compatible API elsewhere
   (`CAPTAIN_POLICY_API=1`, `POLICY_URL`, `POLICY_MODEL` in `env.sh`), CaPtain-4B is neither fetched nor served, the job
-  starts the two perception services only, and each episode job authenticates with `CAPTAIN_API_KEY` from its own
-  environment (`POLICY_AUTH=bearer` in `eval/transfer/run_episode.sh`; never written anywhere), reaches the API
-  through the machine's proxy, and waits until it has answered once.
+  starts the two perception services only, and each episode job asks the API with `Authorization: Bearer $CAPTAIN_API_KEY`.
+  The key is written nowhere, `env.sh` included: it is exported in the shell that submits, and `rab shell` and
+  `rab submit-episodes` give it, with rjob's own `-e`, to the jobs that ask the model alone (so it is in their
+  description). An episode names it to the driver (`--api-key-env`), reaches an `https` API through the proxy the job has
+  (the chat client tunnels through `https_proxy` unless the host is in `no_proxy`; an `http` endpoint is direct, as
+  before), and waits until the API has answered once. Three things are set for an API model that are not CaPtain-4B's
+  (`eval/transfer/run_episode.sh`, from `CAPTAIN_POLICY_API`): the images a tool returns go into a user message after the
+  tool messages (`--hoist-tool-images`: the API tried, GPT-6 Astra, drops them from a tool message without a word: asked
+  at one, it answered that no image was attached, and located the cup by reading the image files with PIL); no `chat_template_kwargs`; 16384 completion tokens
+  (`CAPTAIN_POLICY_OUTPUT_TOKENS`), which hold the reasoning tokens it is charged.
 - **What it rests on, and what is not verified**: on that cluster's development machine (December 2026) the first
   section of the runbook has run: the benchmark's image and the base job image were built there (19 and 19.9 GB), and
   the restore of episode 1 restored all 37 saved instances (the six long tasks and `wipe_table` only with the BLAS

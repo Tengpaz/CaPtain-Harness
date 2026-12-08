@@ -10,8 +10,8 @@
 #   STUDENT_PYTHON    sandboxed Python 3.11 for the agent    [required; see README "Student Python"]
 #   POLICY_URL        OpenAI-compatible endpoint (vLLM)      [http://127.0.0.1:8600/v1]
 #   POLICY_MODEL      served model name                      [captain-4b]
-#   POLICY_AUTH       none (a local server) or bearer: Authorization: Bearer $CAPTAIN_API_KEY (else $OPENAI_API_KEY), read from the
-#                     environment for an endpoint elsewhere; never written anywhere   [none]
+#   POLICY_AUTH       none (a local server) or bearer: Authorization: Bearer $CAPTAIN_API_KEY, read from the environment for an
+#                     endpoint elsewhere and never written anywhere   [none]
 #   SAM3_URL / MOLMO_URL perception services                 [http://127.0.0.1:8114 / http://127.0.0.1:8122/v1]
 #   EGL_DEVICE        MuJoCo EGL device index                [0]
 #   TEMP              sampling temperature                   [1.0]
@@ -26,8 +26,10 @@ OUT=$ROOT/${SUITE}_${TID}_seed-${SEED}
 mkdir -p "$ROOT"
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl PYTHONPATH=$H/src LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH:-$H/.libero-config}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1} OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1}
+# The chat client takes the key of an endpoint elsewhere from the variable named to it (POLICY_AUTH bearer); a local server is asked without one.
+if [ "${POLICY_AUTH:-none}" = bearer ]; then KEY=(--api-key-env CAPTAIN_API_KEY); else KEY=(--api-key-env none); fi
 exec "$PY" "$H/scripts/react_episode.py" --suite "$SUITE" --task-id "$TID" --seed "$SEED" \
-  --model "${POLICY_MODEL:-captain-4b}" --api chat --auth "${POLICY_AUTH:-none}" --endpoint "${POLICY_URL:-http://127.0.0.1:8600/v1}" --profile captain \
+  --model "${POLICY_MODEL:-captain-4b}" --api chat --auth "${POLICY_AUTH:-none}" --endpoint "${POLICY_URL:-http://127.0.0.1:8600/v1}" --profile captain "${KEY[@]}" \
   --output-dir "$OUT" --root "$H" --mujoco-gl egl --egl-device "${EGL_DEVICE:-0}" \
   --small-context-window 65536 --max-output-tokens 4096 --max-images 12 --wall-time 1080 --grace-s 60 --max-actions 150 \
   --max-tool-calls 600 --max-requests 60 --sam3-url "${SAM3_URL:-http://127.0.0.1:8114}" --molmo-url "${MOLMO_URL:-http://127.0.0.1:8122/v1}" \

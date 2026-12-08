@@ -859,7 +859,42 @@ def test_the_coding_model_can_be_an_api_elsewhere(tmp_path):
     served = lambda **more: [line.strip() for line in rab("job-services", work=work, **more).stdout.splitlines()]      # noqa: E731
     assert served(env=api) == [f"{ROOT}/services/start_perception.sh all"]
     assert served() == [f"{ROOT}/services/serve_policy.sh {work}/models/CaPtain-4B 8600", f"{ROOT}/services/start_perception.sh all"]
-    assert '--auth "${POLICY_AUTH:-none}"' in (ROOT / "eval" / "transfer" / "run_episode.sh").read_text()   # what the jobs export reaches the driver
+
+    # what the driver is given: the stand-in interpreter prints its arguments, one a line
+    stand_in = tmp_path / "python"
+    executable(stand_in, '#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    (work / "config.json").write_text("{}\n")          # the operator's config, rendered already: no template is rendered here
+
+    def driver(**variables) -> list[str]:
+        done = subprocess.run(
+            [str(ROOT / "eval" / "transfer" / "run_episode.sh"), "robotagentbench", str(work / "task.json"), str(work / "runs")], cwd=work,
+            env=environment(work, dry=False, env={"CAPTAIN_TRANSFER_PYTHON": str(stand_in), "STUDENT_PYTHON": "python3",
+                                                  "RAB_CONFIG": str(work / "config.json"), **variables}),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    after = lambda lines, flag: lines[lines.index(flag) + 1]        # noqa: E731  the argument after a flag
+    served_model, asked_api = driver(POLICY_MODEL="a-model"), driver(**api)     # the same model name: only the policy's flags differ
+    assert [after(served_model, flag) for flag in ("--api-key-env", "--enable-thinking", "--max-output-tokens")] == ["none", "on", "4096"]
+    assert "--hoist-tool-images" not in served_model
+    assert [after(asked_api, flag) for flag in ("--api-key-env", "--enable-thinking", "--max-output-tokens")] == ["CAPTAIN_API_KEY", "server", "16384"]
+    assert "--hoist-tool-images" in asked_api
+
+    def rest(lines):        # the invocation without the policy's own flags, and the model's name and address: the window, the limits, the budget
+        kept, skip = [], False
+        for line in lines:
+            if skip:
+                skip = False
+            elif line == "--hoist-tool-images":
+                pass
+            elif line in ("--api-key-env", "--enable-thinking", "--max-output-tokens", "--model", "--endpoint"):
+                skip = True
+            else:
+                kept.append(line)
+        return kept
+
+    assert rest(served_model) == rest(asked_api)
 
     class Api(BaseHTTPRequestHandler):
         def do_GET(self):                                            # any answer says the way there is open
@@ -891,15 +926,40 @@ def test_the_coding_model_can_be_an_api_elsewhere(tmp_path):
         answered = run("CAPTAIN_SERVICE_WAIT=3 rab_services_env && rab_wait_services")
         assert answered.returncode == 0 and answered.stdout == "" and answered.stderr == "", answered.stdout + answered.stderr
         no_key = run("CAPTAIN_SERVICE_WAIT=3 rab_services_env && rab_wait_services", CAPTAIN_API_KEY="")
-        assert no_key.returncode == 1 and "the API's key is not in this job's environment: CAPTAIN_API_KEY" in no_key.stderr
+        assert no_key.returncode == 1 and "the API's key is not in this job's environment: export CAPTAIN_API_KEY in the shell that submits" in no_key.stderr
+        fallback = run('CAPTAIN_SERVICE_WAIT=3 rab_services_env && test "$CAPTAIN_API_KEY" = "$OPENAI_API_KEY" && rab_wait_services',
+                       CAPTAIN_API_KEY="", OPENAI_API_KEY=key)
+        assert fallback.returncode == 0 and fallback.stderr == "", fallback.stdout + fallback.stderr   # as the driver's own fallback
         away = run("CAPTAIN_SERVICE_WAIT=3 rab_services_env && rab_wait_services", POLICY_URL=f"http://127.0.0.1:{shut}/v1")
         assert away.returncode == 1 and f"the policy API at http://127.0.0.1:{shut}/v1 does not answer from this job" in away.stderr
         unnamed = run("CAPTAIN_SERVICE_WAIT=3 rab_services_env", POLICY_URL="", POLICY_MODEL="")
         assert unnamed.returncode == 1 and "POLICY_URL and POLICY_MODEL have to name the API" in unnamed.stderr
-        for done in (given, answered, no_key, away, unnamed):
+        for done in (given, answered, no_key, fallback, away, unnamed):
             assert key not in done.stdout + done.stderr                             # the key is sent, never said
     finally:
         server.shutdown()
+
+
+def test_the_key_of_the_api_goes_to_the_jobs_that_ask_the_model_and_is_said_to_no_one(tmp_path):
+    """With CAPTAIN_POLICY_API, `rab shell` and `rab submit-episodes` give the shell's CAPTAIN_API_KEY to the jobs (rjob's
+    own -e), the services job gets none, a shell without it is told so before anything is started, `rab settings` says
+    whether it is there, and a dry run names it as this shell's: the key itself is in no line printed."""
+    work = work_of(tmp_path)
+    (work / "rab" / "tasks-e1.jsonl").write_text('{"name": "a"}\n{"name": "b"}\n')
+    api = {"CAPTAIN_POLICY_API": "1", "POLICY_URL": "https://api.example/v1", "POLICY_MODEL": "a-model", "OMNI_KIT_ACCEPT_EULA": "YES"}
+    key = "a-key-of-the-test-9f3d"
+    shown = "-e CAPTAIN_API_KEY=<the key of this shell>"
+    flagged = [line.strip() for line in rab("submit-episodes", "1", "2", work=work, env={**api, "CAPTAIN_API_KEY": key}).stdout.splitlines()]
+    assert len(flagged) == 2 and all(shown in line.replace("\\", "") and line.startswith("rjob submit ") for line in flagged), flagged
+    shell = rab("shell", work=work, env={**api, "CAPTAIN_API_KEY": key}).stdout
+    assert shown in shell.replace("\\", "") and shell.startswith("rlaunch ")
+    assert "CAPTAIN_API_KEY" not in rab("submit-services", work=work, env={**api, "CAPTAIN_API_KEY": key}).stdout
+    without = rab("shell", work=work, env=api)
+    assert without.returncode == 1 and "this shell has no CAPTAIN_API_KEY" in without.stdout and "rlaunch" not in without.stdout, without.stdout
+    settings = rab("settings", work=work, env={**api, "CAPTAIN_API_KEY": key}).stdout
+    assert f"{'CAPTAIN_API_KEY':<26} in this shell" in settings and key not in settings
+    assert f"{'CAPTAIN_API_KEY':<26} NOT in this shell" in rab("settings", work=work, env=api).stdout
+    assert "CAPTAIN_API_KEY" not in rab("shell", work=work).stdout and "CAPTAIN_API_KEY" not in rab("settings", work=work).stdout   # CaPtain-4B: no key at all
 
 
 def test_the_config_is_rendered_once_and_completed_from_the_smoke_run(tmp_path):
