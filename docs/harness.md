@@ -688,11 +688,12 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
   `POLICY_GPU`, `SAM3_GPU` or `MOLMO_GPU` says so.
 - **What it rests on, and what is not verified**: on that cluster's development machine (December 2026) the first
   section of the runbook has run: the benchmark's image and the base job image were built there (19 and 19.9 GB), and
-  the restore of episode 1 restored 30 of 37 saved instances (the six long tasks and `wipe_table` as told above). No job
-  has run yet: Isaac Sim has never run natively in a job, bubblewrap has never run in a job container, the benchmark's
-  paths have never been made inside a job (the tool falls back from bind mounts to a mount namespace to symlinks, and
-  symlinks cannot stand in for the one nested mapping), and the power of these workloads is unmeasured. The node check is
-  the first thing to run on such a cluster, and its `report.json` decides the first three.
+  the restore of episode 1 restored all 37 saved instances (the six long tasks and `wipe_table` only with the BLAS
+  kernel told above); 36 of them have a launch file in the runtime, the other is restored into a runtime of its own. No
+  job has run yet: Isaac Sim has never run natively in a job, bubblewrap has never run in a job container, the
+  benchmark's paths have never been made inside a job (the tool falls back from bind mounts to a mount namespace to
+  symlinks, and symlinks cannot stand in for the one nested mapping), and the power of these workloads is unmeasured.
+  The node check is the first thing to run on such a cluster, and its `report.json` decides the first three.
 
 **Checked on a CPU.**
 
