@@ -47,16 +47,21 @@ ARG PIP_INDEX_URL
 ARG PIP_TRUSTED_HOST
 ARG VLLM_VERSION=0.29.0
 ARG TRANSFORMERS_VERSION=5.17
-RUN index=""; [ -n "${PIP_INDEX_URL}" ] && index="--index-url ${PIP_INDEX_URL}"; \
+# Gigabytes of CUDA wheels over a slow proxy: pip's cache is a cache mount (BuildKit keeps it from build to build), so
+# that a build the network fails starts again with the wheels it has; and every download is tried twenty times, with a
+# longer timeout, before pip gives up.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    index=""; [ -n "${PIP_INDEX_URL}" ] && index="--index-url ${PIP_INDEX_URL}"; \
     for host in ${PIP_TRUSTED_HOST}; do index="${index} --trusted-host ${host}"; done; \
     /usr/local/bin/python3.11 -m venv /opt/captain/services \
- && /opt/captain/services/bin/pip install --no-cache-dir ${index} \
+ && PIP_DEFAULT_TIMEOUT=120 PIP_RETRIES=20 /opt/captain/services/bin/pip install ${index} \
       "vllm==${VLLM_VERSION}" "transformers==${TRANSFORMERS_VERSION}.*" \
       "MoGe @ git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a" fastapi uvicorn
 ENV CAPTAIN_SERVICES_PYTHON=/opt/captain/services/bin/python
 
 # ---- and CaP-X with its sam3 submodule (SAM3, /segment), as its README installs it: uv, Python 3.10, its lock file.
 # third_party/manifest.json pins both. Untried so far: the last line refuses the image if the service does not import.
+# uv's cache is a cache mount too.
 FROM services AS sam3
 ARG PIP_INDEX_URL
 ARG PIP_TRUSTED_HOST
@@ -64,13 +69,14 @@ ARG UV_INDEX_URL
 ARG UV_INSECURE_HOST
 ARG UV_PYTHON_INSTALL_MIRROR
 COPY capx/ /opt/captain/capx/
-RUN index=""; [ -n "${PIP_INDEX_URL}" ] && index="--index-url ${PIP_INDEX_URL}"; \
+RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
+    index=""; [ -n "${PIP_INDEX_URL}" ] && index="--index-url ${PIP_INDEX_URL}"; \
     for host in ${PIP_TRUSTED_HOST}; do index="${index} --trusted-host ${host}"; done; \
     [ -n "${UV_INDEX_URL}" ] && export UV_INDEX_URL; [ -n "${UV_INSECURE_HOST}" ] && export UV_INSECURE_HOST; \
     [ -n "${UV_PYTHON_INSTALL_MIRROR}" ] && export UV_PYTHON_INSTALL_MIRROR; \
-    /usr/local/bin/python3.11 -m pip install --no-cache-dir ${index} uv \
+    PIP_DEFAULT_TIMEOUT=120 PIP_RETRIES=20 /usr/local/bin/python3.11 -m pip install ${index} uv \
  && cd /opt/captain/capx \
- && uv python install 3.10 --install-dir /opt/captain/uv/python \
- && UV_PYTHON_INSTALL_DIR=/opt/captain/uv/python uv sync \
+ && UV_HTTP_TIMEOUT=120 uv python install 3.10 --install-dir /opt/captain/uv/python \
+ && UV_HTTP_TIMEOUT=120 UV_PYTHON_INSTALL_DIR=/opt/captain/uv/python uv sync \
  && .venv/bin/python -c "import capx.serving.launch_sam3_server, sam3.model_builder"
 ENV CAPTAIN_CAPX_PYTHON=/opt/captain/capx/.venv/bin/python
