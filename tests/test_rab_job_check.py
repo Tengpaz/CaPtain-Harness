@@ -183,6 +183,8 @@ def test_the_image_puts_the_interpreters_where_the_check_looks_for_them():
     assert "ENV OPENBLAS_CORETYPE=SkylakeX" in dockerfile                                      # the BLAS kernel of the benchmark's registered geometry
     assert dockerfile.index("ENV OPENBLAS_CORETYPE=SkylakeX") < dockerfile.index("FROM base AS services")     # in every stage's base
     assert "uv sync --frozen" in dockerfile          # CaP-X's lock as it is: an index named for the build then needs no other of its submodules
+    sam3 = dockerfile[dockerfile.index("FROM services AS sam3"):]
+    assert "build-essential" in sam3 and sam3.index("build-essential") < sam3.index("uv sync --frozen")     # its packages that come as source are built
 
 
 def test_the_services_keep_the_gpus_the_scheduler_named():

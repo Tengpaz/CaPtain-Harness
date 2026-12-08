@@ -70,6 +70,9 @@ ARG PIP_TRUSTED_HOST
 ARG UV_INDEX_URL
 ARG UV_INSECURE_HOST
 ARG UV_PYTHON_INSTALL_MIRROR
+# A compiler and make for the packages CaP-X's lock takes as source (pyliblzfse, iopath, ...): the benchmark's image has none.
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
 COPY capx/ /opt/captain/capx/
 RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=/root/.cache/uv \
     index=""; [ -n "${PIP_INDEX_URL}" ] && index="--index-url ${PIP_INDEX_URL}"; \
