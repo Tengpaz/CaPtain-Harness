@@ -597,10 +597,10 @@ def test_the_asset_archives_are_fetched_again_where_a_connection_stands_still(tm
 
 
 def test_the_hub_models_are_fetched_again_where_a_connection_stands_still(tmp_path):
-    """scripts/rab_hub.py against a stand-in for the Hub: its tree in two pages; one file whose first connection ends early
-    (the next one starts from what is there), one the Hub says 429 to first and of which an earlier start is gone on with,
-    one that is in the directory already, one there with other content (fetched again); the file without a sha256 is the
-    CLI's; the default branch and a named revision."""
+    """scripts/rab_hub.py against a stand-in for the Hub: its tree in two pages; the mirror that HF_ENDPOINT names answering
+    308, which is followed; one file whose first connection ends early (the next one starts from what is there), one the Hub
+    says 429 to first and of which an earlier start is gone on with, one that is in the directory already, one there with
+    other content (fetched again); the file without a sha256 is the CLI's; the default branch and a named revision."""
     payloads = {"kept.bin": bytes(range(256)) * 500, "late.bin": b"late" * 30000, "early.bin": bytes(range(255, -1, -1)) * 400,
                 "sub/wrong.bin": b"wrong" * 20000}
     digests = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
@@ -613,16 +613,22 @@ def test_the_hub_models_are_fetched_again_where_a_connection_stands_still(tmp_pa
         def do_GET(self):
             asks.append(self.path)
             path, _, query = self.path.partition("?")
-            if path.startswith("/api/"):                                 # what the repository is, then its tree, a page at a time
+            if "/api/" in path:                                         # what the repository is, then its tree, a page at a time
                 page = 0
                 if "/tree/" in path:
                     page = int(query.split("cursor=")[1]) if "cursor=" in query else 0
                     body = json.dumps(tree[page * 3:(page + 1) * 3]).encode()
                 else:
                     body = json.dumps({"sha": "c0ffee"}).encode()
+                if path.startswith("/api/"):                             # asked of the mirror that HF_ENDPOINT names: a 308 to the Hub,
+                    self.send_response(308)                              # which Python before 3.11 does not follow by itself
+                    self.send_header("Location", root + "/hub" + self.path)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 if "/tree/" in path and page == 0:
-                    self.send_header("Link", f"<{root}/api/models/demo/model/tree/c0ffee?recursive=true&cursor=1>; rel=\"next\"")
+                    self.send_header("Link", f"<{root}/hub/api/models/demo/model/tree/c0ffee?recursive=true&cursor=1>; rel=\"next\"")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -670,12 +676,13 @@ def test_the_hub_models_are_fetched_again_where_a_connection_stands_still(tmp_pa
     assert {name: (directory / name).read_bytes() for name in payloads} == payloads
     assert not list(directory.rglob("*.urlpart")) and not (directory / "config.json").exists()
     assert ("late.bin", 30000) in ranges and ("early.bin", 10000) in ranges and ("kept.bin", 0) not in ranges
-    assert "/api/models/demo/model?" not in asks and "/api/models/demo/model/tree/c0ffee?recursive=true" in asks
+    assert "/api/models/demo/model?" not in asks and "/api/models/demo/model" in asks      # the mirror first: the default branch, no query
+    assert "/hub/api/models/demo/model/tree/c0ffee?recursive=true" in asks                 # then the Hub it sent the request to
     assert any("cursor=1" in path for path in asks)
     again = subprocess.run([sys.executable, "-I", str(SCRIPTS / "rab_hub.py"), "demo/model", "v1", str(directory)],
                            env=environment(tmp_path, False, {"HF_ENDPOINT": root}), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert again.returncode == 0 and again.stdout == ""                      # all there: nothing fetched again
-    assert "/api/models/demo/model/revision/v1" in asks
+    assert "/api/models/demo/model/revision/v1" in asks and "/hub/api/models/demo/model/revision/v1" in asks
     server.shutdown()
 
 

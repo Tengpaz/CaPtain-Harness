@@ -36,6 +36,11 @@ AGAIN = (OSError, urllib.error.URLError, ValueError, http.client.HTTPException)
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
+class Redirects(urllib.request.HTTPRedirectHandler):
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307     # a 308 is followed under Python 3.10 too: a mirror named
+OPENER = urllib.request.build_opener(Redirects)                            # by HF_ENDPOINT answers with one (the Hub: a 200)
+
+
 def again(error: BaseException, wait: int) -> int:
     """Sleep after a failed connection, as the Hub asks where it says 429; the wait to use next time."""
     if isinstance(error, urllib.error.HTTPError) and error.code == 429:
@@ -54,7 +59,7 @@ def ask(url: str) -> tuple[bytes, str | None]:
     wait = 2
     for _ in range(CONNECTIONS):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "CaPtain-Harness"}), timeout=60) as source:
+            with OPENER.open(urllib.request.Request(url, headers={"User-Agent": "CaPtain-Harness"}), timeout=60) as source:
                 return source.read(), source.headers.get("Link")
         except AGAIN as error:
             print("%s: %s; again" % (url, error), flush=True)
@@ -109,7 +114,7 @@ def fetch(url: str, directory: Path, name: str, digest: str, size: int) -> bool:
         if have:
             request.add_header("Range", "bytes=%d-" % have)
         try:
-            with urllib.request.urlopen(request, timeout=60) as source:
+            with OPENER.open(request, timeout=60) as source:
                 if have and source.status != 206:
                     have = 0                                     # the whole file came again: it starts over
                 with part.open("ab" if have else "wb") as output:
