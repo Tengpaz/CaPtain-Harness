@@ -618,13 +618,22 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
   scripts/rab_job_image.sh --tag registry.h.pjlab.org.cn/<project>/captain-rab:<tag> --push   # --dry-run shows the command
   ```
 
-- **Docker without sudo**: no step needs `sudo` or runs as root. `rab images` first pulls the base images the benchmark's
-  Dockerfile pins by digest, which is where a daemon that cannot leave the machine says so (a setting of the machine, made
-  by whoever administers it: the guide's 如何在开发机上配置 Docker Daemon 使用 http/https 代理), and says how much room
-  Docker has (the three images want about 80 GB). Where the Docker socket is root's alone, `CAPTAIN_DOCKER_SUDO=1` in
-  `env.sh` puts a `docker` first on PATH that is sudo's (`tools/bin/docker`): that command alone is root's, so what the
-  restore's containers write on the volume stays the user's (the benchmark gives them `--user` itself, as the user its
-  Python runs as).
+- **The development machine's Docker**: `rab dockerd`, as root and once, gives the daemon the shell's proxy (its way out
+  of the machine: the guide's 如何在开发机上配置 Docker Daemon 使用 http/https 代理) and, where Docker Hub's anonymous
+  pull limit is spent for the laboratory's shared address, a registry mirror in `daemon.json` (the earlier file kept),
+  restarting Docker where no container runs; where the daemon already gets Docker Hub, it changes nothing. `rab images`
+  first takes the base images the benchmark's Dockerfile pins by digest from ECR's public mirror of Docker Hub (the same
+  digests), then resolves the pinned names by the daemon's own route, and says how much room Docker has (the three images
+  want about 80 GB). Where the Docker socket is root's alone, `CAPTAIN_DOCKER_SUDO=1` in `env.sh` puts a `docker` first on
+  PATH that is sudo's (`tools/bin/docker`), so that that command alone is root's.
+- **What else the first section needed on that cluster**: `rab devpython` (the machine's image has Python 3.10 only: uv's
+  standalone 3.11 lands beside `env.sh` and is named there); `scripts/rab_assets.py` before the benchmark's `assets fetch`
+  (which takes one connection per archive, gives up when one stands still, and then refuses to go on over what it kept:
+  the archives are fetched one connection at a time, started again where one stands still and waiting as the Hub asks on
+  429, so that its fetch only verifies them); `HF_HUB_DISABLE_XET=1` in `rab models` (the Hub's xet route stands still
+  behind the laboratory's proxy, its HTTP route moves); the caches and temporary files on the cloud disk, never the system
+  disk (`env.sh`); and the restore as root, the user a job runs as: the scene server in the job validates the prepared
+  deployment with `native_deployment.validate`, which refuses one owned by another user.
 
 - **The node check**: `scripts/rab_job_check.py`, run in a worker of that image before the first episode. Each check ends
   `PASS`, `FAIL`, `WARN` or `SKIP`, and `report.json` keeps the details: the GPUs `nvidia-smi` lists and whether other
@@ -667,7 +676,7 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
 
 ```bash
 .venv-transfer/bin/python -m pytest -q tests/test_rab_job_check.py                                        # the node check's GPU, Vulkan and power paths over a fake nvidia-smi and a fake vulkaninfo, its sandbox and student probes unisolated, the image's build prepared without Docker, the service scripts keeping the scheduler's GPUs, and the GPU index an episode gives the benchmark
-.venv-transfer/bin/python -m pytest -q tests/test_rab_cluster.py                                          # the benchmark's paths as symlinks behind a stand-in launcher (a nested one refused), every step of scripts/rab_cluster.sh: in a dry run, with a `rjob` that only records and with a `docker` and a `sudo` that only record (Docker as the user's, and as sudo's only where it is root's), the config rendered and completed for real, and the SAM 3 download behind a stand-in for ModelScope's CLI
+.venv-transfer/bin/python -m pytest -q tests/test_rab_cluster.py                                          # the benchmark's paths as symlinks behind a stand-in launcher (a nested one refused), every step of scripts/rab_cluster.sh: in a dry run, with a `rjob` that only records and with a `docker` and a `sudo` that only record (Docker as the user's, and as sudo's only where it is root's), the machine's Docker and the benchmark's asset archives over stand-ins for the machine and for the Hub, the config rendered and completed for real, and the SAM 3 download behind a stand-in for ModelScope's CLI
 .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py                                       # the stack over the double: every capability once, over the socket and over pipes; a room the benchmark ends; the whole stack again over the mock worker on the benchmark's own lines; and the real driver's dry run over the double on either connection, its environment server started as its own process where eval/transfer/run_episode.sh starts it
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_robotagentbench_capx.py    # and over the benchmark's real G1 kinematics, its real OpenEnd control session and SessionHost, its own output rule, and the second connection against its real SessionHost and pipe loop
 ROBOTAGENTBENCH_ROOT=/path/to/RobotAgentBench .venv-transfer/bin/python -m pytest -q tests/test_transfer_wiring.py      # and the launcher's two container commands against the benchmark's own

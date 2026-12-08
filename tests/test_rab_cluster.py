@@ -2,8 +2,8 @@
 and the settings and the steps of scripts/rab_cluster.sh, on any machine; and the SAM 3 download the models step runs.
 The benchmark is a stand-in package that answers what the tool asks of the real one (its plan, its ICD); the steps run
 against a work directory of the test's own, with the checkout linked under its name: in a dry run, with a `rjob` that
-only records and a `docker` (and, where it is root's, a `sudo`) that only record; the download with a stand-in for
-ModelScope's CLI. Nothing is cloned, installed, built, launched, submitted or downloaded."""
+only records, with a `docker` (and, where it is root's, a `sudo`) that only record, and the machine's Docker and the
+benchmark's asset archives over stand-ins for the machine and for the Hub; the download with a stand-in for ModelScope's CLI. Nothing is cloned, installed, built, launched, submitted or downloaded."""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import re
@@ -266,27 +267,36 @@ def fake_rjob(path: Path) -> tuple[str, Path]:
     return executable(path / "rbin" / "rjob", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n'), log
 
 
-def fake_docker(path: Path, pull: str = "ok", *, denied: bool = False, free_gb: int = 500) -> tuple[str, Path]:
-    """A `docker`, a `sudo` and a `df` that answer what the images step asks: the daemon is up (`denied`: its socket is
-    root's alone), keeps its images where FAKE_DOCKER_ROOT says with `free_gb` there, pulls (`timeout`: it cannot leave the
-    machine), has no image and fails every build, so that the step ends before anything else is fetched; `sudo` only runs
-    what it is given. Their directory, and the record of what docker was asked."""
+def fake_docker(path: Path, *, free_gb: int = 500) -> tuple[str, Path]:
+    """A `docker`, a `sudo`, an `id`, a `systemctl` and a `df` that answer what the Docker steps ask: the daemon is up
+    unless FAKE_DOCKER_DENIED is set (then its socket is root's alone), keeps its images where FAKE_DOCKER_ROOT says with
+    `free_gb` there, pulls unless FAKE_DOCKER_PULL is `timeout` (it cannot leave the machine) or `limit` (Docker Hub's
+    anonymous pull limit is spent), has a container running where FAKE_DOCKER_CONTAINERS is set, has no image and fails
+    every build, so that a step ends before anything else is fetched; `sudo` only runs what it is given; `id -u` says 0
+    where FAKE_ROOT is set, 1000 otherwise. Their directory, and the record of what docker was asked."""
     log = path / "docker.log"
     sudo = executable(path / "dbin" / "sudo", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{path / "sudo.log"}"\nexec "$@"\n')
     executable(path / "dbin" / "df", '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
                                    'echo "/dev/x 100 50 $(( ' + str(free_gb) + ' * 1048576 )) 100% /"\n')
-    executable(path / "dbin" / "docker", f'''#!/bin/sh
-printf '%s\\n' "$*" >> "{log}"
+    executable(path / "dbin" / "id", '#!/bin/sh\n[ -z "${FAKE_ROOT:-}" ] && echo 1000 || echo 0\n')
+    executable(path / "dbin" / "systemctl", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{path / "systemctl.log"}"\n')
+    executable(path / "dbin" / "docker", '''#!/bin/sh
+printf '%s\\n' "$*" >> "LOG"
 case "$1" in
-  info) if [ -n "${{FAKE_DOCKER_DENIED:-}}" ]; then echo "permission denied while trying to connect to the Docker daemon socket"; exit 1; fi
-        [ "$2" != --format ] || echo "${{FAKE_DOCKER_ROOT:-/var/lib/nothing}}"
+  info) if [ -n "${FAKE_DOCKER_DENIED:-}" ]; then echo "permission denied while trying to connect to the Docker daemon socket"; exit 1; fi
+        [ "$2" != --format ] || echo "${FAKE_DOCKER_ROOT:-/var/lib/nothing}"
         exit 0 ;;
-  pull) [ "{pull}" = ok ] || {{ echo 'Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout'; exit 1; }}
+  pull) case "${FAKE_DOCKER_PULL:-ok}" in
+          timeout) echo 'Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout'; exit 1 ;;
+          limit) echo 'Error response from daemon: toomanyrequests: You have reached your unauthenticated pull rate limit'; exit 1 ;;
+        esac
         echo sha256:deadbeef ;;
+  ps) [ -z "${FAKE_DOCKER_CONTAINERS:-}" ] || echo c17 ;;
+  rmi) exit 0 ;;
   build) exit 3 ;;
   image) exit 1 ;;
 esac
-''')
+'''.replace("LOG", str(log)))
     return sudo, log
 
 
@@ -318,6 +328,7 @@ def test_the_development_machine_steps_in_a_dry_run(tmp_path):
     setup = rab("setup", work=work)
     assert setup.returncode == 0 and f"git clone --branch main https://github.com/AetherLabsAI/RobotAgentBench.git {work}/RobotAgentBench" in setup.stdout
     assert f"in {work}/RobotAgentBench:\n{work}/RobotAgentBench/.venv/bin/python -m robotagentbench assets fetch resources/assets-0.1.7.json" in setup.stdout
+    assert f"python3.11 -I {ROOT}/scripts/rab_assets.py {work}/RobotAgentBench/resources/assets-0.1.7.json {work}/rab/downloads" in setup.stdout
     assert "assets configure resources/assets-0.1.7.json" in setup.stdout and "--profile room" in setup.stdout
     assert "saved_instance_release.download --manifest resources/saved-instances-0.2.17.json" in setup.stdout
     models = rab("models", work=work)
@@ -347,10 +358,10 @@ def test_the_development_machine_steps_in_a_dry_run(tmp_path):
 
 
 def test_docker_is_the_users_and_where_it_is_roots_only_the_docker_command_is(tmp_path):
-    fakes, log = fake_docker(tmp_path, denied=True)
+    fakes, log = fake_docker(tmp_path)
     work = work_of(tmp_path / "work")
     env = {"PATH": fakes + os.pathsep + os.environ["PATH"]}
-    refused = rab("login", work=work, dry=False, env={**env, "FAKE_DOCKER_DENIED": "1"})
+    refused = rab("login", work=work, dry=False, env=env | {"FAKE_DOCKER_DENIED": "1"})
     assert refused.returncode == 1 and refused.stdout.splitlines() == [
         "rab: Docker answers only to root here. Put CAPTAIN_DOCKER_SUDO=1 in " + str(work / "env.sh")
         + " and source this file again: the docker command alone runs as sudo then, and nothing on the volume is root's"]
@@ -373,24 +384,24 @@ def test_docker_is_the_users_and_where_it_is_roots_only_the_docker_command_is(tm
     assert (tmp_path / "sudo.log").read_text().splitlines() == [f"{fakes}/docker info", f"{fakes}/docker login registry.example"]
 
 
-def test_the_images_step_says_what_the_daemon_cannot_do_before_it_builds(tmp_path):
+def test_the_images_step_takes_the_pinned_base_images_from_two_routes_and_says_whose_the_failure_is(tmp_path):
     work = work_of(tmp_path / "work")
     (work / "RobotAgentBench" / "docker").mkdir(parents=True)
     refs = [f"{name}@sha256:{char * 64}" for name, char in zip(("node", "python", "ubuntu"), "abc")]     # as its Dockerfile pins them
     (work / "RobotAgentBench" / "docker" / "Dockerfile").write_text(f"FROM {refs[0]} AS node\nFROM {refs[1]} AS python\nFROM {refs[2]}\n")
-    fakes, log = fake_docker(tmp_path / "stuck", pull="timeout")
+    routes = lambda ref: [f"pull --platform linux/amd64 --quiet public.ecr.aws/docker/library/{ref}",      # ECR's mirror: the same digests
+                          f"pull --platform linux/amd64 --quiet {ref}"]                                    # then the pinned name by the daemon's route
+    fakes, log = fake_docker(tmp_path / "stuck")
     env = {"PATH": fakes + os.pathsep + os.environ["PATH"], "FAKE_DOCKER_ROOT": str(tmp_path)}
-    stuck = rab("images", work=work, dry=False, env=env)
+    stuck = rab("images", work=work, dry=False, env=env | {"FAKE_DOCKER_PULL": "timeout"})
+    timeout = 'Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout'
     assert stuck.returncode == 1 and stuck.stdout.splitlines() == [
         f"rab: Docker keeps its images at {tmp_path}, with 500 GB free there",
-        f"rab: pulling {refs[0]}",
-        'Error response from daemon: Get "https://registry-1.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout',
-        "rab: the Docker daemon's own way out of this machine failed, not this user's: it is set once for the machine by whoever "
-        "administers it (the guide, 011 镜像仓库问题, 如何在开发机上配置 Docker Daemon 使用 http/https 代理), or the images can be "
-        "built in a job, without Docker (the guide, 如何保存rlaunch的环境为镜像, 方式2; no rab step for that yet)"]
-    asked = log.read_text().splitlines()
-    assert asked == ["info", "image inspect robotagentbench:native", "info --format {{.DockerRootDir}}",
-                     f"pull --platform linux/amd64 --quiet {refs[0]}"]
+        f"rab: pulling {refs[0]}", timeout, "rab: not from ECR's public mirror of Docker Hub: the daemon's own route, then", timeout,
+        f"rab: the daemon gets {refs[0]} neither from ECR's mirror of Docker Hub nor by its own route: what it lacks is the machine's "
+        "(as root, rab dockerd sets it: the daemon's way out of the machine, and a registry mirror where Docker Hub's anonymous pull "
+        "limit is spent for the laboratory's shared address: the guide, 011 镜像仓库问题, 如何在开发机上配置 Docker Daemon 使用 http/https 代理)"]
+    assert log.read_text().splitlines() == ["info", "image inspect robotagentbench:native", "info --format {{.DockerRootDir}}", *routes(refs[0])]
 
     fakes, log = fake_docker(tmp_path / "room", free_gb=1)
     built = rab("images", work=work, dry=False, env=env | {"PATH": fakes + os.pathsep + os.environ["PATH"]})
@@ -399,9 +410,155 @@ def test_the_images_step_says_what_the_daemon_cannot_do_before_it_builds(tmp_pat
         f"rab: Docker keeps its images at {tmp_path}, with 1 GB free there",
         "rab: the three images want about 80 GB: a bigger data disk (its size is set when the development machine is created), "
         "or Docker's data moved (the guide, 011 镜像仓库问题: data-root)",
-        *(f"rab: pulling {ref}" for ref in refs)]
-    assert log.read_text().splitlines()[3:] == [f"pull --platform linux/amd64 --quiet {ref}" for ref in refs] + [
+        *(line for ref in refs for line in (
+            f"rab: pulling {ref}",
+            "rab: its layers came from the public mirror of Docker Hub on ECR; the pinned name itself goes by the daemon's own route"))]
+    assert log.read_text().splitlines()[3:] == [line for ref in refs for line in routes(ref)] + [
         "build --platform linux/amd64 -f docker/Dockerfile -t robotagentbench:native ."]
+
+
+def test_dockerd_sets_the_machine_only_where_it_is_not_set(tmp_path):
+    """The one step that is root's: as another user it stops; where the daemon already gets Docker Hub it changes nothing;
+    else it writes the daemon's proxy (the shell's), restarts Docker where no container runs, and where that is not enough
+    adds the registry mirror to daemon.json, keeping what was there and a copy of the file as it was."""
+    fakes, log = fake_docker(tmp_path)
+    work = work_of(tmp_path / "work")
+    etc = tmp_path / "etc"
+    (etc / "docker").mkdir(parents=True)
+    original = '{\n    "data-root": "/data/docker"\n}\n'
+    (etc / "docker" / "daemon.json").write_text(original)
+    env = {"PATH": fakes + os.pathsep + os.environ["PATH"], "RAB_ETC": str(etc), "http_proxy": "http://proxy.example:3128",
+           "https_proxy": "http://proxy.example:3128", "no_proxy": "localhost,.example"}
+    calls, dropin, config = tmp_path / "systemctl.log", etc / "systemd" / "system" / "docker.service.d" / "http-proxy.conf", etc / "docker" / "daemon.json"
+    refused = rab("dockerd", work=work, dry=False, env=env)
+    assert refused.returncode == 1 and refused.stdout.strip() == f"rab: the machine's Docker is root's to set: sudo bash '{CLUSTER}' dockerd"
+    assert not dropin.exists() and not calls.exists() and config.read_text() == original
+    bare = rab("dockerd", work=work, env={key: value for key, value in env.items() if "proxy" not in key})
+    assert bare.returncode == 0 and "HTTP_PROXY=<the proxy rab proxy gives this shell>" in bare.stdout     # a dry run before rab proxy
+    assert not dropin.exists()
+
+    shown = rab("dockerd", work=work, env=env | {"FAKE_ROOT": "1"}).stdout.splitlines()
+    assert shown[0] == "rab: the daemon's proxy is written to " + str(dropin)
+    assert [line.split() for line in shown[1:]] == [             # what it would write, then the restart, word for word
+        f"mkdir -p {dropin.parent}; write [Service] Environment HTTP_PROXY=http://proxy.example:3128 HTTPS_PROXY=http://proxy.example:3128 "
+        f"NO_PROXY=localhost,.example to {dropin}".split(), ["systemctl", "daemon-reload"], ["systemctl", "restart", "docker"]]
+    assert not dropin.exists() and not calls.exists() and config.read_text() == original
+
+    fine = rab("dockerd", work=work, dry=False, env=env | {"FAKE_ROOT": "1"})
+    assert fine.returncode == 0 and fine.stdout.strip() == "rab: the daemon gets images from Docker Hub: nothing to set"
+    assert log.read_text().splitlines() == ["info", "pull -q hello-world", "rmi -f hello-world"]
+    assert not dropin.exists() and not calls.exists() and config.read_text() == original
+
+    busy = rab("dockerd", work=work, dry=False, env=env | {"FAKE_ROOT": "1", "FAKE_DOCKER_PULL": "timeout", "FAKE_DOCKER_CONTAINERS": "1"})
+    assert busy.returncode == 1 and busy.stdout.splitlines()[-1] == "rab: containers are running (docker ps): stop them, then rab dockerd again"
+    assert dropin.read_text() == ('[Service]\nEnvironment="HTTP_PROXY=http://proxy.example:3128"\n'
+                                  'Environment="HTTPS_PROXY=http://proxy.example:3128"\nEnvironment="NO_PROXY=localhost,.example"\n')
+    assert not calls.exists() and config.read_text() == original           # written, but nothing restarted over running containers
+    dropin.unlink()
+
+    set_ = rab("dockerd", work=work, dry=False, env=env | {"FAKE_ROOT": "1", "FAKE_DOCKER_PULL": "limit"})
+    limit = "Error response from daemon: toomanyrequests: You have reached your unauthenticated pull rate limit"
+    assert set_.returncode == 1 and set_.stdout.splitlines() == [           # each asking of the daemon says what it answered
+        limit, "rab: the daemon's proxy is written to " + str(dropin), limit,
+        "rab: still not: https://docker.1ms.run goes into " + str(config) + " (registry-mirrors, as the guide's daemon.json has it); "
+        "the file as it was is kept in " + str(work / "rab" / "docker"), limit,
+        "rab: not yet: what docker pull hello-world says is what the daemon still lacks (the guide, 011 镜像仓库问题); rab images takes the "
+        "base images it pins from the public mirror of Docker Hub on ECR either way"]
+    assert calls.read_text().splitlines() == ["daemon-reload", "restart docker", "daemon-reload", "restart docker"]
+    assert json.loads(config.read_text()) == {"data-root": "/data/docker", "registry-mirrors": ["https://docker.1ms.run"]}
+    kept = list((work / "rab" / "docker").glob("daemon.json.*"))
+    assert len(kept) == 1 and kept[0].read_text() == original
+    custom = rab("dockerd", work=work, dry=False, env=env | {"FAKE_ROOT": "1", "FAKE_DOCKER_PULL": "limit", "CAPTAIN_DOCKER_MIRROR": "https://mirror.example"})
+    assert custom.returncode == 1 and json.loads(config.read_text())["registry-mirrors"] == ["https://mirror.example", "https://docker.1ms.run"]
+    assert dropin.exists()                                                     # there already: not written twice
+    no_proxy = rab("dockerd", work=work, dry=False, env={key: value for key, value in (env | {"FAKE_ROOT": "1"}).items() if "proxy" not in key})
+    assert no_proxy.returncode == 1 and "rab: this shell has no proxy to give the daemon (http_proxy, https_proxy): rab proxy first" in no_proxy.stdout
+
+
+def test_devpython_puts_a_python_beside_the_settings_or_says_one_is_there(tmp_path):
+    work = work_of(tmp_path / "work")
+    put = rab("devpython", work=work).stdout.splitlines()
+    assert [line.rstrip() for line in put[:4]] == [                    # said, command for command (each ends in a space)
+        f"mkdir -p {work}/devpython", "sh -c curl\\ -LsSf\\ https://astral.sh/uv/install.sh\\ \\|\\ sh",
+        f"{work}/devpython/bin/uv python install 3.11",
+        f"ln -sfn {work}/devpython/python/cpython-3.11\\*/bin/python3.11 {work}/devpython/python3.11"]   # the build uv will have put there
+    assert put[4] == f"export CAPTAIN_DEV_PYTHON={work}/devpython/python3.11   # put here by rab devpython: uv's standalone Python 3.11, beside this file   # into {work}/env.sh, in the place of its commented line"
+    assert not (work / "devpython").exists()                                  # said, not put
+    (work / "devpython").mkdir()
+    executable(work / "devpython" / "python3.11", '#!/bin/sh\necho "Python 3.11.18"\n')
+    there = rab("devpython", work=work, dry=False)
+    assert there.returncode == 0 and there.stdout.strip() == f"rab: {work}/devpython/python3.11 is there (Python 3.11.18)"
+    machine = executable(tmp_path / "pbin" / "python3.11", '#!/bin/sh\n[ "$1" = -V ] && echo "Python 3.11.9"\n')
+    plain = work_of(tmp_path / "plain", SETTINGS.replace("export CAPTAIN_DEV_PYTHON=python3.11\n", ""))
+    has = rab("devpython", work=plain, dry=False, env={"PATH": machine + os.pathsep + os.environ["PATH"]})
+    assert has.returncode == 0 and has.stdout.strip() == f"rab: this machine has {machine}/python3.11 (Python 3.11.9): nothing to put beside env.sh"
+
+
+def test_the_restore_runs_as_the_user_a_job_runs_as(tmp_path):
+    """The benchmark's scene server, in a job, serves only the deployment its own user prepared; jobs run as root."""
+    fakes, _ = fake_docker(tmp_path)
+    work = work_of(tmp_path)
+    env = {"PATH": fakes + os.pathsep + os.environ["PATH"]}
+    refused = rab("restore", work=work, dry=False, env=env)
+    assert refused.returncode == 1 and refused.stdout.splitlines() == [
+        "rab: the restore runs as root, the user a job runs as (what another user restores here, no job can use): "
+        f"sudo bash '{CLUSTER}' restore 1"]
+    as_root = rab("restore", work=work, dry=False, env=env | {"FAKE_ROOT": "1"})
+    assert as_root.returncode != 0 and "the restore runs as root" not in as_root.stdout     # on to what it needs: the release here is missing
+
+
+def test_the_asset_archives_are_fetched_again_where_a_connection_stands_still(tmp_path):
+    """scripts/rab_assets.py against a stand-in for the Hub: one archive whose first connection ends early (the next one
+    starts from what is there), one the Hub says 429 to first, one that is in the cache already, beside what the
+    benchmark's own fetch left of another."""
+    payload = bytes(range(256)) * 300
+    asks = []
+
+    class Hub(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asks.append(self.path)
+            first = asks.count(self.path) == 1
+            if self.path.endswith("late.tar.gz") and first:
+                self.send_response(429)                                      # the Hub limits the laboratory's shared address
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path.endswith("early.tar.gz") and not self.headers.get("Range"):
+                self.send_response(200)                                      # this connection ends before the file does
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload[:10000])
+                self.wfile.flush()
+                self.close_connection = True
+            else:
+                start = int(self.headers["Range"][6:-1]) if self.headers.get("Range") else 0
+                self.send_response(206 if start else 200)
+                self.send_header("Content-Length", str(len(payload) - start))
+                self.end_headers()
+                self.wfile.write(payload[start:])
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    manifest = tmp_path / "assets.json"
+    record = {"sha256": "0" * 64, "bytes": len(payload), "members": {}}
+    manifest.write_text(json.dumps({"hosting": {"repository": "demo/assets", "revision": "rev"},
+                                    "archives": {name: record for name in ("early.tar.gz", "late.tar.gz", "kept.tar.gz")}}))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "kept.tar.gz").write_bytes(payload)
+    (cache / "kept.tar.gz.partial").write_bytes(b"")
+    run = subprocess.run([sys.executable, "-I", str(SCRIPTS / "rab_assets.py"), str(manifest), str(cache)],
+                         env=environment(tmp_path, False, {"HF_ENDPOINT": f"http://127.0.0.1:{server.server_port}"}),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    server.shutdown()
+    assert run.returncode == 0, run.stdout
+    assert (cache / "early.tar.gz").read_bytes() == payload and (cache / "late.tar.gz").read_bytes() == payload
+    assert not (cache / "kept.tar.gz.partial").exists() and not list(cache.glob("*.urlpart"))
+    assert "fetched early.tar.gz" in run.stdout and "fetched late.tar.gz" in run.stdout and "kept.tar.gz" not in run.stdout
+    assert sum(path.endswith("/early.tar.gz") for path in asks) == 2 and sum(path.endswith("/late.tar.gz") for path in asks) == 2
 
 
 def test_the_jobs_that_are_submitted_carry_what_every_job_shares(tmp_path):

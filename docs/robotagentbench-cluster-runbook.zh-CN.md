@@ -2,7 +2,7 @@
 
 本文是 [robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md) 的中文翻译。英文版是源文件，改动先落在那里。
 
-下面的一切都在一个脚本里：[`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh)。它保存这次安装的设置，并把每一步都做成 `rab <步骤>`。按小节顺序做即可。这些步骤依照 H 集群的指引（《H集群使用指引》）和 benchmark 自己的部署方式写成，在 CPU 上测过（`RAB_DRY_RUN=1 rab <步骤>` 只打印这一步会执行的命令）；还没有一步在集群上跑过，第 3 节就是节点自己说出缺什么的地方。后端本身的说明见 [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx)。下文用 `<storage>` 代表你的存储卷名。
+下面的一切都在一个脚本里：[`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh)。它保存这次安装的设置，并把每一步都做成 `rab <步骤>`。按小节顺序做即可。这些步骤依照 H 集群的指引（《H集群使用指引》）和 benchmark 自己的部署方式写成，在 CPU 上测过（`RAB_DRY_RUN=1 rab <步骤>` 只打印这一步会执行的命令）；还没有一步在集群上跑过，第 3 节就是节点自己说出缺什么的地方。这次安装的所有东西都在 `<storage>/captain` 下面。后端本身的说明见 [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx)。下文用 `<storage>` 代表你的存储卷名。
 
 ## 0. 先在平台上准备（进 shell 之前）
 
@@ -16,32 +16,36 @@
 
 ## 1. 开发机，做一次
 
-开发机建在 CPU 配额组里，并挂载存储卷（指引「010 workspace开发机」；指引注明“管理员权限不允许挂载 GPFS”）；上面有 `rlaunch`、`rjob` 和 Docker，还需要 3.11 或更新的 Python（机器上的版本更旧的话，在 `env.sh` 里用 `CAPTAIN_DEV_PYTHON` 指定另一个）。
+开发机建在 CPU 配额组里，并挂载存储卷（指引「010 workspace开发机」；指引注明“管理员权限不允许挂载 GPFS”）；上面有 `rlaunch`、`rjob` 和 Docker，没有比 3.10 更新的 Python。这次安装的所有东西都放在存储卷上的一个目录里，也就是代码仓库的上一级（下文的 `<storage>/captain`）：代码、权重和文件。缓存和临时文件放到云盘 `/data`，不放到系统盘（`env.sh` 末尾那几行做的就是这件事）。
 
-没有任何一步需要 `sudo`（指引没有说这台机器的用户有没有它），也没有任何东西以 root 的身份做：指引说过，root 建的东西平台网页版 VS Code 打不开。只有两件事取决于这台机器的 Docker，`rab images` 都会说出来：一是它的 daemon 能不能出这台机器，拉取 benchmark 的三个基础镜像需要它（这是机器级的一次性设置，由管理这台机器的人用 `sudo` 做：指引「011 镜像仓库问题」的《如何在开发机上配置 Docker Daemon 使用 http/https 代理》；指引《如何保存rlaunch的环境为镜像》的方式 2 还给出了不用 Docker、在作业里构建的办法，`rab` 目前没有对应的步骤）；二是它还剩多少空间（三个镜像约 80 GB；数据盘的大小在建开发机时定）。如果 Docker 只响应 root，`rab login` 会说出来：在 `env.sh` 里写上 `CAPTAIN_DOCKER_SUDO=1`，这样只有 `docker` 这一个命令以 sudo 运行。
+有两个步骤按其性质属于 root，其余都以你的用户运行。`rab devpython` 在 `env.sh` 旁边放一个 Python 3.11（uv 的独立构建），并把路径写进去。`dockerd` 给这台机器的 Docker 补上它缺的东西，只做一次，不缺就什么都不动：一是 daemon 出机器要用的代理，取自当前 shell（指引「011 镜像仓库问题」的《如何在开发机上配置 Docker Daemon 使用 http/https 代理》）；二是在 Docker Hub 对实验室共享地址的匿名拉取限额被用光时，往 `daemon.json` 里写一个镜像站（指引的示例；`CAPTAIN_DOCKER_MIRROR` 可以换成别的）。它只在没有容器在跑的时候重启 Docker。restore 也必须是 root：作业以 root 运行，而 benchmark 只认它自己的用户准备好的部署。如果 Docker 只响应 root，`rab login` 会说出来：在 `env.sh` 里写上 `CAPTAIN_DOCKER_SUDO=1`，这样只有 `docker` 这一个命令以 sudo 运行。
+
+慢的是网络。这台机器经一个代理出外网（写这份文档时总共约 2.5 MB/s），Hub 还对实验室的共享地址限流，时不时回 429。所以 `rab setup` 自己去取 benchmark 的资产包，一次一条连接，停了就从断点重来（benchmark 自己的 fetch 之后只做校验）；`rab models` 走 Hub 的 HTTP 路线；`rab images` 在构建 benchmark 镜像之前，先从 ECR 上的 Docker Hub 公共镜像站取基础镜像。本节第一遍要花几个小时。哪一步因为网络失败，就再跑一次：每一步都从已有的地方接着做。
 
 ```bash
 source <(curl -sSL http://deploy.i.h.pjlab.org.cn/infra/scripts/setup_proxy.sh)      # 访问外网，仅对当前 shell 生效
-git clone https://github.com/Tengpaz/CaPtain-Harness.git /mnt/shared-storage-user/<storage>/CaPtain-Harness
-git -C /mnt/shared-storage-user/<storage>/CaPtain-Harness checkout feat/robotagentbench-adapter
-source /mnt/shared-storage-user/<storage>/CaPtain-Harness/scripts/rab_cluster.sh    # 会创建 ../env.sh
+git clone https://github.com/Tengpaz/CaPtain-Harness.git /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness
+git -C /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness checkout feat/robotagentbench-adapter
+source /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh    # 会创建 ../env.sh
 ```
 
-填写 `/mnt/shared-storage-user/<storage>/env.sh` 里三个标着 `yours` 的值（各在哪儿找见第 0 节），并去掉它那行 `OMNI_KIT_ACCEPT_EULA` 前面的注释。从这里开始，每个 shell 里都要执行这一句，开发机和作业里都一样：
+填写 `/mnt/shared-storage-user/<storage>/captain/env.sh` 里三个标着 `yours` 的值（各在哪儿找见第 0 节），并去掉它那行 `OMNI_KIT_ACCEPT_EULA` 前面的注释。从这里开始，每个 shell 里都要执行这一句，开发机和作业里都一样：
 
 ```bash
-source /mnt/shared-storage-user/<storage>/CaPtain-Harness/scripts/rab_cluster.sh
+source /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh
 ```
 
-想让开发机每个新 shell 自带 `rab`：`echo 'source /mnt/shared-storage-user/<storage>/CaPtain-Harness/scripts/rab_cluster.sh' >> ~/.bashrc`。
+想让开发机每个新 shell 自带 `rab`：`echo 'source /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh' >> ~/.bashrc`。
 
 ```bash
 rab settings          # 这些设置推导出的目录布局
+rab devpython         # 在 env.sh 旁边放一个 Python 3.11；做完重新 source 一次脚本
+sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh dockerd    # 以 root 做，一次：这台机器的 Docker
 rab login             # 用户名是 Access Key，密码是它的 Secret Key
 rab setup             # benchmark 的代码仓库、venv、资产、runtime，以及它发布的保存实例
 rab models            # CaPtain-4B、SAM3、Molmo2-8B：约 48 GB；SAM3 来自 ModelScope，其余来自 Hugging Face Hub
 rab images            # benchmark 自己的镜像，然后是本 harness 的两个镜像并推送；第一次很慢
-rab restore 1         # 每个任务的第 1 个 episode，由 benchmark 自己的 restore 完成（每个是一个 CPU 容器）
+sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh restore 1   # 以 root 做：每个任务的第 1 个 episode，由 benchmark 自己的 restore 完成（每个是一个 CPU 容器）
 ```
 
 `rab restore 1` 最后一行会统计实例的数量、点名被排除的实例；它还会写出 `rab/tasks-e1.jsonl`（每个 episode 一行，带着它的 launch 文件）和 `rab/first.json`（第 3 节最先试的那个 episode）。
@@ -93,4 +97,4 @@ rab summarize                      # 加 --json <文件> 可以把报告存下�
 - **更多 episode**：`rab restore 5`，然后 `rab submit-episodes 5 16`。
 - **停作业**：`rab stop <作业名>`，或者 `rab stop all` 停掉从这里提交过的所有作业。
 - **在作业里、benchmark 的路径就位之后运行命令**：`rab native -- <命令>` 会先在作业里做好 benchmark 启动器所映射的路径，再在那里运行命令，每个 episode 的场景服务器就是这样启动的；只加 `--print` 则只是列出这些路径。
-- **目录布局**，全部在 `/mnt/shared-storage-user/<storage>/` 下：`env.sh`；`CaPtain-Harness/`；`RobotAgentBench/`（benchmark 的代码仓库）；`rab/`（它的资产、runtime 和保存的实例，launch 文件，后端配置，任务表，提交过的作业名）；`models/`；`runs/`（`episodes/`、`smoke/`、`node-check/`、`power/`、services 的日志）；`tools/`（Hugging Face 和 ModelScope 的命令行；设了 `CAPTAIN_DOCKER_SUDO=1` 时，还有一个走 sudo 的 `docker`）。
+- **目录布局**，全部在 `/mnt/shared-storage-user/<storage>/captain/` 下：`env.sh`；`CaPtain-Harness/`；`devpython/`（uv 和它装的 Python 3.11）；`RobotAgentBench/`（benchmark 的代码仓库）；`rab/`（它的资产、runtime 和保存的实例，launch 文件，后端配置，任务表，提交过的作业名）；`models/`；`runs/`（`episodes/`、`smoke/`、`node-check/`、`power/`、services 的日志）；`tools/`（Hugging Face 和 ModelScope 的命令行；设了 `CAPTAIN_DOCKER_SUDO=1` 时，还有一个走 sudo 的 `docker`）。另外只在开发机的云盘上有 `/data/captain-cache/`（pip、uv、Hub 的缓存和临时文件）。

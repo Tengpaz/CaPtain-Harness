@@ -2,7 +2,7 @@
 
 A Chinese translation is [robotagentbench-cluster-runbook.zh-CN.md](robotagentbench-cluster-runbook.zh-CN.md); this file is the one edits go to first.
 
-Everything below is one script, [`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh): it holds the settings of the installation and every step as `rab <step>`. Take the sections in order. The steps follow the H cluster's guide (*H集群使用指引*) and the benchmark's own deployment and were tested on a CPU (`RAB_DRY_RUN=1 rab <step>` prints what a step would run); none has run on the cluster yet, and section 3 is where a node says what it lacks. The backend itself is described in [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx). Below, `<storage>` is the name of your storage volume.
+Everything below is one script, [`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh): it holds the settings of the installation and every step as `rab <step>`. Take the sections in order. The steps follow the H cluster's guide (*H集群使用指引*) and the benchmark's own deployment and were tested on a CPU (`RAB_DRY_RUN=1 rab <step>` prints what a step would run); none has run on the cluster yet, and section 3 is where a node says what it lacks. The backend itself is described in [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx). Below, `<storage>` is the name of your storage volume, and everything of the installation is under `<storage>/captain`.
 
 ## 0. On the platform, before any shell
 
@@ -16,32 +16,36 @@ The laboratory's rules, which the steps keep to: `rjob` for runs, `rlaunch` for 
 
 ## 1. The development machine, once
 
-Create it in the CPU quota group with the volume mounted (the guide, *010 workspace开发机*; it notes that with administrator rights a development machine cannot mount GPFS); it has `rlaunch`, `rjob` and Docker, and needs a Python 3.11 or newer (another one is named as `CAPTAIN_DEV_PYTHON` in `env.sh`).
+Create it in the CPU quota group with the volume mounted (the guide, *010 workspace开发机*; it notes that with administrator rights a development machine cannot mount GPFS); it has `rlaunch`, `rjob` and Docker, and no Python newer than 3.10. Everything of the installation is under one directory of the volume, the checkout's parent (`<storage>/captain` below): code, weights and files. Its caches and temporary files go to the cloud disk, `/data`, never to the system disk (`env.sh`'s last lines do that).
 
-No step needs `sudo` (the guide does not say whether the machine's user has it), and nothing is done as root: what is made as root, the platform's VS Code cannot open, as the guide says. Two things are the machine's Docker's own, and `rab images` says both: whether its daemon can leave the machine, which it must to pull the benchmark's three base images from Docker Hub (a setting of the machine, made once by whoever administers it, with `sudo`: the guide, *011 镜像仓库问题*, 如何在开发机上配置 Docker Daemon 使用 http/https 代理; the images can also be built in a job without Docker, the guide's 如何保存rlaunch的环境为镜像, 方式2, for which `rab` has no step yet), and how much room it has (the three images want about 80 GB; the data disk's size is set when the machine is created). Where Docker answers only to root, `rab login` says so: put `CAPTAIN_DOCKER_SUDO=1` in `env.sh`, and the `docker` command alone runs as sudo.
+Two steps are root's by what they are; the others run as the user. `rab devpython` puts a Python 3.11 beside `env.sh` (uv's standalone build) and names it there. `dockerd` gives the machine's Docker what it lacks, once, and nothing where it has it: the shell's proxy for its way out of the machine (the guide, *011 镜像仓库问题*, 如何在开发机上配置 Docker Daemon 使用 http/https 代理), and where Docker Hub's anonymous pull limit is spent for the laboratory's shared address, a registry mirror in `daemon.json` (the guide's example; `CAPTAIN_DOCKER_MIRROR` names another); it restarts Docker where no container runs. The restore is root's as well: jobs run as root, and the benchmark serves only the deployment its own user prepared. Where Docker answers only to root, `rab login` says so: `CAPTAIN_DOCKER_SUDO=1` in `env.sh` makes the `docker` command alone sudo's.
+
+The network is the slow part. The machine reaches the internet through one proxy (about 2.5 MB/s altogether when this was written), and the Hub limits the laboratory's shared address, answering 429 now and then. So `rab setup` fetches the benchmark's archives itself, one connection at a time and starting again where one stands still (the benchmark's own fetch then only verifies them), `rab models` goes by the Hub's HTTP route, and `rab images` takes the base images from ECR's public mirror of Docker Hub before the benchmark's build. The first pass of this section takes hours. Where a step fails on the network, run it again: each goes on from where it is.
 
 ```bash
 source <(curl -sSL http://deploy.i.h.pjlab.org.cn/infra/scripts/setup_proxy.sh)      # outbound network, for this shell
-git clone https://github.com/Tengpaz/CaPtain-Harness.git /mnt/shared-storage-user/<storage>/CaPtain-Harness
-git -C /mnt/shared-storage-user/<storage>/CaPtain-Harness checkout feat/robotagentbench-adapter
-source /mnt/shared-storage-user/<storage>/CaPtain-Harness/scripts/rab_cluster.sh    # creates ../env.sh
+git clone https://github.com/Tengpaz/CaPtain-Harness.git /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness
+git -C /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness checkout feat/robotagentbench-adapter
+source /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh    # creates ../env.sh
 ```
 
-Fill the three values marked `yours` in `/mnt/shared-storage-user/<storage>/env.sh` (section 0 says where each is) and uncomment its `OMNI_KIT_ACCEPT_EULA` line. From here on, in every shell, on the development machine or in a job:
+Fill the three values marked `yours` in `/mnt/shared-storage-user/<storage>/captain/env.sh` (section 0 says where each is) and uncomment its `OMNI_KIT_ACCEPT_EULA` line. From here on, in every shell, on the development machine or in a job:
 
 ```bash
-source /mnt/shared-storage-user/<storage>/CaPtain-Harness/scripts/rab_cluster.sh
+source /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh
 ```
 
-To have `rab` in every new shell of the development machine: `echo 'source /mnt/shared-storage-user/<storage>/CaPtain-Harness/scripts/rab_cluster.sh' >> ~/.bashrc`.
+To have `rab` in every new shell of the development machine: `echo 'source /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh' >> ~/.bashrc`.
 
 ```bash
 rab settings          # the layout the settings give
+rab devpython         # a Python 3.11 beside env.sh; source the script again after it
+sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh dockerd    # as root, once: the machine's Docker
 rab login             # the user is the Access Key, the password its Secret Key
 rab setup             # the benchmark's checkout, venv, assets, runtime and its release of saved instances
 rab models            # CaPtain-4B, SAM3, Molmo2-8B: about 48 GB; SAM3 from ModelScope, the others from the Hugging Face Hub
 rab images            # the benchmark's own image, then the harness's two, pushed; long the first time
-rab restore 1         # episode 1 of every task, by the benchmark's own restore (a CPU container each)
+sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh restore 1   # as root: episode 1 of every task, by the benchmark's own restore (a CPU container each)
 ```
 
 `rab restore 1` ends with one line that counts the instances and names any it left out, and writes `rab/tasks-e1.jsonl` (one line per episode, with its launch file) and `rab/first.json` (the episode section 3 tries first).
@@ -93,4 +97,4 @@ rab summarize                      # --json <file> keeps the report
 - **More episodes**: `rab restore 5`, then `rab submit-episodes 5 16`.
 - **Stop jobs**: `rab stop <job>`, or `rab stop all` for every job submitted from here.
 - **In a job, behind the benchmark's paths**: `rab native -- <command>` makes, in the job, the paths the benchmark's launcher maps and runs the command there, as every episode's scene server starts; `--print` only lists them.
-- **The layout**, all under `/mnt/shared-storage-user/<storage>/`: `env.sh`; `CaPtain-Harness/`; `RobotAgentBench/` (the benchmark's checkout); `rab/` (its assets, runtime and saved instances, the launch files, the backend config, the task lists, the names of the jobs submitted); `models/`; `runs/` (`episodes/`, `smoke/`, `node-check/`, `power/`, the services' logs); `tools/` (the Hugging Face and ModelScope CLIs; with `CAPTAIN_DOCKER_SUDO=1`, the `docker` that is sudo's).
+- **The layout**, all under `/mnt/shared-storage-user/<storage>/captain/`: `env.sh`; `CaPtain-Harness/`; `devpython/` (uv and the Python 3.11 it installed); `RobotAgentBench/` (the benchmark's checkout); `rab/` (its assets, runtime and saved instances, the launch files, the backend config, the task lists, the names of the jobs submitted); `models/`; `runs/` (`episodes/`, `smoke/`, `node-check/`, `power/`, the services' logs); `tools/` (the Hugging Face and ModelScope CLIs; with `CAPTAIN_DOCKER_SUDO=1`, the `docker` that is sudo's). Beside it, on the development machine's cloud disk only, `/data/captain-cache/` (pip's, uv's and the Hub's caches, temporary files).

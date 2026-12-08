@@ -10,8 +10,8 @@
 # where its images are pushed), the rest are the cluster's and are in already; everything else is derived from them.
 # The steps, in the order of docs/robotagentbench-cluster-runbook.md:
 #
-#   development machine   proxy, pull, login, setup, models, images, restore [episodes], submit-services,
-#                        submit-episodes [episodes] [jobs], get <job>, logs [job], stop <job>|all
+#   development machine   devpython, proxy, dockerd, pull, login, setup, models, images, restore [episodes],
+#                        submit-services, submit-episodes [episodes] [jobs], get <job>, logs [job], stop <job>|all
 #   in a job (rab shell)  check, config, smoke, config --from-smoke, calibrate, power -- <command>,
 #                        episode [task.json], native -- <command>
 #   what a job is given   job-services, job-episodes
@@ -19,10 +19,13 @@
 #
 # RAB_DRY_RUN=1 prints the commands a step would give to git, pip, docker, rlaunch and rjob, and runs nothing.
 # No key or token is needed by any step: OMNI_KIT_ACCEPT_EULA is read from the environment, SAM 3 comes from ModelScope
-# and the other models are open on the Hugging Face Hub. No step needs sudo or runs as root: where Docker answers only to
-# root, CAPTAIN_DOCKER_SUDO=1 in env.sh puts a `docker` first on PATH that is sudo's, so that that command alone is root's.
+# and the other models are open on the Hugging Face Hub. Two steps are root's by what they are: dockerd sets the
+# machine's Docker (once; nothing where it is set), and restore runs as the user a job runs as, root (the benchmark
+# serves only the deployment its own user prepared). The others run as the user: where Docker answers only to root,
+# CAPTAIN_DOCKER_SUDO=1 in env.sh puts a `docker` first on PATH that is sudo's, so that that command alone is root's.
 # Optional, beside the settings: CAPTAIN_SERVICE_WAIT (seconds an episode waits for the services [1800]), CAPTAIN_PULL_WAIT
-# (how long rlaunch waits for the image [30m0s]), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY.
+# (how long rlaunch waits for the image [30m0s]), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY,
+# CAPTAIN_DOCKER_MIRROR (what dockerd gives the daemon for Docker Hub [https://docker.1ms.run, the guide's example]).
 CAPTAIN_HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 export CAPTAIN_HARNESS
 CAPTAIN_WORK=${CAPTAIN_WORK:-$(dirname "$CAPTAIN_HARNESS")}
@@ -57,6 +60,7 @@ export ROBOTAGENTBENCH_LOCK_ROOT=$RAB_HOME/locks ROBOTAGENTBENCH_LAUNCH_DIR=$RAB
 export ROBOTAGENTBENCH_RELEASE=$RAB_HOME/SavedConfigurations/release.json
 export RAB_CONFIG=$RAB_HOME/config.json RAB_FIRST_TASK=$RAB_HOME/first.json RAB_JOBS=$RAB_HOME/jobs.txt
 export CAPTAIN_JOB_PREFIX=${CAPTAIN_JOB_PREFIX:-captain-rab-}
+RAB_ETC=${RAB_ETC:-/etc}              # where the machine's Docker is configured (a test's stand-in for /etc)
 CAPTAIN_PYTHON=$CAPTAIN_TRANSFER_PYTHON
 [ -x "$CAPTAIN_PYTHON" ] || CAPTAIN_PYTHON=python3          # outside the images: the development machine's own
 
@@ -112,18 +116,23 @@ rab_dockerfile_bases() {     # the images the benchmark's Dockerfile pins by dig
     esac
   done < "$RAB_ROOT/docker/Dockerfile"
 }
-rab_bases() {          # those, pulled before the benchmark's build: the daemon's own way out of the machine is what fails here
-  local ref line      # (a setting of the machine, not of this user), not a step of the build
+rab_bases() {          # those, pulled before the benchmark's build: what fails here is the machine's Docker (its way out
+  local ref line      # of the machine, its way to Docker Hub), never the build's, and hardly ever this user's
   [ -f "$RAB_ROOT/docker/Dockerfile" ] || { rab_die "no $RAB_ROOT/docker/Dockerfile: rab setup brings the benchmark's checkout"; return 1; }
   while IFS= read -r ref; do
     echo "rab: pulling $ref"
-    line=$(docker pull --platform linux/amd64 --quiet "$ref" 2>&1) && continue
+    if line=$(timeout 7200 docker pull --platform linux/amd64 --quiet "public.ecr.aws/docker/library/$ref" 2>&1); then
+      echo "rab: its layers came from the public mirror of Docker Hub on ECR; the pinned name itself goes by the daemon's own route"
+      line=$(timeout 900 docker pull --platform linux/amd64 --quiet "$ref" 2>&1) || { printf '%s\n' "$line" >&2; rab_die "$ref: the daemon's own route does not know it (as root, rab dockerd sets that route)"; return 1; }
+      continue
+    fi
     printf '%s\n' "$line" >&2
-    case "$line" in
-      *timeout*|*deadline\ exceeded*|*no\ such\ host*|*connection\ refused*|*connection\ reset*|*TLS\ handshake*|*certificate*|*[Pp]roxy*|*\ 403*|*\ 407*|*EOF*)
-        echo "rab: the Docker daemon's own way out of this machine failed, not this user's: it is set once for the machine by whoever administers it (the guide, 011 镜像仓库问题, 如何在开发机上配置 Docker Daemon 使用 http/https 代理), or the images can be built in a job, without Docker (the guide, 如何保存rlaunch的环境为镜像, 方式2; no rab step for that yet)" >&2 ;;
-    esac
-    return 1
+    echo "rab: not from ECR's public mirror of Docker Hub: the daemon's own route, then"
+    line=$(timeout "${CAPTAIN_BASE_PULL_SECONDS:-900}" docker pull --platform linux/amd64 --quiet "$ref" 2>&1) || {
+      printf '%s\n' "$line" >&2
+      rab_die "the daemon gets $ref neither from ECR's mirror of Docker Hub nor by its own route: what it lacks is the machine's (as root, rab dockerd sets it: the daemon's way out of the machine, and a registry mirror where Docker Hub's anonymous pull limit is spent for the laboratory's shared address: the guide, 011 镜像仓库问题, 如何在开发机上配置 Docker Daemon 使用 http/https 代理)"
+      return 1
+    }
   done < <(rab_dockerfile_bases)
 }
 rab_remember_job() {   # what `rab logs` and `rab stop all` work on
@@ -181,7 +190,7 @@ rab_wait_services() {  # the three ports of the services job, until they answer 
 }
 rab_dev_python() {    # a Python 3.11 or newer on the development machine
   local python=${CAPTAIN_DEV_PYTHON:-python3.11}
-  [ -n "${RAB_DRY_RUN:-}" ] || command -v "$python" > /dev/null || { rab_die "no $python here: set CAPTAIN_DEV_PYTHON in $CAPTAIN_WORK/env.sh to a Python 3.11 or newer"; return 1; }
+  [ -n "${RAB_DRY_RUN:-}" ] || command -v "$python" > /dev/null || { rab_die "no $python here: rab devpython puts a 3.11 beside env.sh, or name one in $CAPTAIN_WORK/env.sh as CAPTAIN_DEV_PYTHON"; return 1; }
   echo "$python"
 }
 
@@ -205,6 +214,98 @@ rab_step_login() {     # the registry asks for a user and a password: the Access
   echo "rab: user is the Access Key of the platform (密钥管理), password its Secret Key"
   rab_run docker login "$CAPTAIN_IMAGE_REGISTRY"
 }
+rab_step_devpython() {     # a Python 3.11 beside env.sh, for a development machine that has none of its own (the H cluster's
+  local dir="$CAPTAIN_WORK/devpython" found line    # image has 3.10): uv's standalone builds, uv beside them, neither in a shell's rc
+  if [ -x "$dir/python3.11" ]; then echo "rab: $dir/python3.11 is there ($("$dir/python3.11" -V 2>&1))"; return 0; fi
+  if [ -z "${CAPTAIN_DEV_PYTHON:-}" ] && found=$(command -v python3.11) && "$found" -V > /dev/null 2>&1; then
+    echo "rab: this machine has $found ($("$found" -V 2>&1)): nothing to put beside env.sh"
+    return 0
+  fi
+  rab_step_proxy
+  export UV_INSTALL_DIR="$dir/bin" UV_NO_MODIFY_PATH=1 UV_PYTHON_INSTALL_DIR="$dir/python"
+  rab_run mkdir -p "$dir"
+  rab_run sh -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+  rab_run "$dir/bin/uv" python install 3.11
+  set -- "$dir/python/"cpython-3.11*/bin/python3.11     # the build uv put there (the pattern itself in a dry run)
+  rab_run ln -sfn "$1" "$dir/python3.11"
+  line="export CAPTAIN_DEV_PYTHON=$dir/python3.11   # put here by rab devpython: uv's standalone Python 3.11, beside this file"
+  if [ -n "${RAB_DRY_RUN:-}" ]; then echo "$line   # into $CAPTAIN_WORK/env.sh, in the place of its commented line"
+  elif grep -q -E '^#? *export CAPTAIN_DEV_PYTHON=' "$CAPTAIN_WORK/env.sh"; then
+    sed -i.bak -E "s|^#? *export CAPTAIN_DEV_PYTHON=.*|$line|" "$CAPTAIN_WORK/env.sh" && rm -f "$CAPTAIN_WORK/env.sh.bak"
+    echo "rab: env.sh names it now ($line); source this file again for the steps to see it"
+  else
+    printf '%s\n' "$line" >> "$CAPTAIN_WORK/env.sh"
+    echo "rab: added to env.sh: $line; source this file again for the steps to see it"
+  fi
+}
+rab_dockerd_pulls() {     # whether the daemon gets a tiny image of Docker Hub, by whatever route it was given
+  local out
+  out=$(timeout "${CAPTAIN_BASE_PULL_SECONDS:-120}" docker pull -q hello-world 2>&1) || { printf '%s\n' "${out##*$'\n'}"; return 1; }
+  docker rmi -f hello-world > /dev/null 2>&1 || true
+}
+rab_dockerd_restart() {
+  [ -n "${RAB_DRY_RUN:-}" ] || [ -z "$(docker ps -q)" ] || { rab_die "containers are running (docker ps): stop them, then rab dockerd again"; return 1; }
+  rab_run systemctl daemon-reload
+  rab_run systemctl restart docker
+}
+rab_step_dockerd() {     # the machine's Docker, as root, once: the shell's proxy for its way out of the machine (the guide, 011
+  local http https no config dropin mirror   # 镜像仓库问题, 如何在开发机上配置 Docker Daemon 使用 http/https 代理), and a registry
+  [ -n "${RAB_DRY_RUN:-}" ] || [ "$(id -u)" -eq 0 ] || { rab_die "the machine's Docker is root's to set: sudo bash '$CAPTAIN_HARNESS/scripts/rab_cluster.sh' dockerd"; return 1; }   # mirror of Docker Hub where the laboratory's shared address has spent its anonymous pull limit
+  rab_step_proxy
+  http=${http_proxy:-${HTTP_PROXY:-}}
+  https=${https_proxy:-${HTTPS_PROXY:-}}
+  no=${no_proxy:-${NO_PROXY:-}}
+  config=$RAB_ETC/docker/daemon.json
+  dropin=$RAB_ETC/systemd/system/docker.service.d/http-proxy.conf
+  mirror=${CAPTAIN_DOCKER_MIRROR:-https://docker.1ms.run}
+  [ -n "${RAB_DRY_RUN:-}" ] || { [ -n "$http" ] && [ -n "$https" ]; } || { rab_die "this shell has no proxy to give the daemon (http_proxy, https_proxy): rab proxy first, or CAPTAIN_PROXY_SCRIPT where no proxy is needed"; return 1; }
+  no=${no:-localhost,127.0.0.1,10.0.0.0/8,100.96.0.0/12,.pjlab.org.cn}
+  http=${http:-'<the proxy rab proxy gives this shell>'}
+  https=${https:-$http}
+  if [ -z "${RAB_DRY_RUN:-}" ]; then
+    rab_docker || return $?
+    if rab_dockerd_pulls; then echo "rab: the daemon gets images from Docker Hub: nothing to set"; return 0; fi
+  fi
+  if [ -f "$dropin" ]; then
+    echo "rab: $dropin is there already"
+  else
+    echo "rab: the daemon's proxy is written to $dropin"
+    if [ -n "${RAB_DRY_RUN:-}" ]; then
+      printf 'mkdir -p %q; write [Service] Environment HTTP_PROXY=%s HTTPS_PROXY=%s NO_PROXY=%s to %q\n' "${dropin%/*}" "$http" "$https" "$no" "$dropin"
+      rab_dockerd_restart
+      return 0
+    fi
+    mkdir -p "${dropin%/*}"
+    printf '[Service]\nEnvironment="HTTP_PROXY=%s"\nEnvironment="HTTPS_PROXY=%s"\nEnvironment="NO_PROXY=%s"\n' "$http" "$https" "$no" > "$dropin"
+    rab_dockerd_restart || return $?
+    if rab_dockerd_pulls; then echo "rab: the daemon gets images from Docker Hub now"; return 0; fi
+  fi
+  echo "rab: still not: $mirror goes into $config (registry-mirrors, as the guide's daemon.json has it); the file as it was is kept in $RAB_HOME/docker"
+  if [ -n "${RAB_DRY_RUN:-}" ]; then echo "python3 -I - $config $mirror   # adds registry-mirrors to what is there"; rab_dockerd_restart; return 0; fi
+  mkdir -p "$RAB_HOME/docker" "${config%/*}"
+  [ ! -f "$config" ] || cp -p "$config" "$RAB_HOME/docker/daemon.json.$(date +%Y%m%dT%H%M%S)"
+  "$CAPTAIN_PYTHON" -I - "$config" "$mirror" <<'JSON' || return $?
+import json
+import sys
+
+path, mirror = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as source:
+        config = json.load(source)
+except FileNotFoundError:
+    config = {}
+mirrors = config.get("registry-mirrors") or []
+if mirror not in mirrors:
+    mirrors.insert(0, mirror)
+config["registry-mirrors"] = mirrors
+with open(path, "w") as out:
+    json.dump(config, out, indent=4)
+    out.write("\n")
+JSON
+  rab_dockerd_restart || return $?
+  rab_dockerd_pulls && { echo "rab: the daemon gets images from Docker Hub now"; return 0; }
+  rab_die "not yet: what docker pull hello-world says is what the daemon still lacks (the guide, 011 镜像仓库问题); rab images takes the base images it pins from the public mirror of Docker Hub on ECR either way"
+}
 rab_step_setup() { (
   set -euo pipefail
   rab_step_proxy
@@ -214,8 +315,11 @@ rab_step_setup() { (
   python=$(rab_dev_python) || exit $?             # the benchmark's own tools need Python 3.11
   [ -x "$RAB_PY" ] || rab_run "$python" -m venv "$RAB_ROOT/.venv"
   "$RAB_PY" -m robotagentbench --version > /dev/null 2>&1 || rab_run "$RAB_PY" -m pip install "$RAB_ROOT"
-  [ -d "$RAB_HOME/Assets" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets fetch "resources/$RAB_ASSETS" --cache "$RAB_HOME/downloads"
-  [ -d "$RAB_HOME/Assets" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets install "resources/$RAB_ASSETS" --cache "$RAB_HOME/downloads" --destination "$RAB_HOME/Assets"
+  if [ ! -d "$RAB_HOME/Assets" ]; then     # the benchmark's fetch takes one connection per archive and gives up when one stands
+    rab_run "$python" -I "$CAPTAIN_HARNESS/scripts/rab_assets.py" "$RAB_ROOT/resources/$RAB_ASSETS" "$RAB_HOME/downloads"   # still: they are fetched so that it only verifies them
+    rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets fetch "resources/$RAB_ASSETS" --cache "$RAB_HOME/downloads"
+    rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets install "resources/$RAB_ASSETS" --cache "$RAB_HOME/downloads" --destination "$RAB_HOME/Assets"
+  fi
   [ -f "$ROBOTAGENTBENCH_RUNTIME/runtime.json" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench assets configure "resources/$RAB_ASSETS" \
     --destination "$RAB_HOME/Assets" --runtime "$ROBOTAGENTBENCH_RUNTIME" --profile room
   [ -f "$ROBOTAGENTBENCH_RELEASE" ] || rab_run_in "$RAB_ROOT" "$RAB_PY" -m robotagentbench.simulation.saved_instance_release.download \
@@ -224,6 +328,7 @@ rab_step_setup() { (
 rab_step_models() { (
   set -euo pipefail
   rab_step_proxy
+  export HF_HUB_DISABLE_XET=1                     # the Hub's xet route stands still behind the laboratory's proxy; its HTTP route moves
   local tools="$CAPTAIN_WORK/tools" package created= python
   python=$(rab_dev_python) || exit $?
   for package in "huggingface_hub:$tools/bin/hf" "modelscope:$tools/bin/modelscope"; do    # the Hugging Face Hub (the policy, Molmo2-8B), ModelScope (SAM 3)
@@ -256,6 +361,10 @@ rab_step_restore() { local episodes=${1:-1}; (
   local gen="$CAPTAIN_HARNESS/eval/transfer/robotagentbench/gen_tasks.py"
   local list="$RAB_HOME/release-e$episodes.jsonl" tasks="$RAB_HOME/tasks-e$episodes.jsonl"
   [ -n "${RAB_DRY_RUN:-}" ] || rab_docker       # the restore runs the benchmark's containers
+  [ -n "${RAB_DRY_RUN:-}" ] || [ "$(id -u)" -eq 0 ] || {      # as the user a job runs as: the benchmark serves only the deployment its own user prepared
+    echo "rab: the restore runs as root, the user a job runs as (what another user restores here, no job can use): sudo bash '$CAPTAIN_HARNESS/scripts/rab_cluster.sh' restore $episodes" >&2
+    exit 1
+  }
   if [ -n "${RAB_DRY_RUN:-}" ]; then
     rab_run python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE"                  # every saved instance served natively
   else
@@ -428,6 +537,8 @@ rab_step_settings() {
 rab() {
   case "${1:-}" in
     proxy) rab_step_proxy ;;
+    devpython) rab_step_devpython ;;
+    dockerd) rab_step_dockerd ;;
     pull) rab_step_pull ;;
     login) rab_step_login ;;
     setup) rab_step_setup ;;
