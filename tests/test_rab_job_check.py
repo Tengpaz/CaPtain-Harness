@@ -180,6 +180,8 @@ def test_the_image_puts_the_interpreters_where_the_check_looks_for_them():
     assert "bubblewrap" in dockerfile and "vulkan-tools" in dockerfile
     assert "syntax=" not in dockerfile                                     # built-in frontend: no pull from Docker Hub
     assert "compute,utility,graphics" in dockerfile and "/usr/local/nvidia/bin" in dockerfile and "/usr/local/nvidia/lib64" in dockerfile
+    assert "ENV OPENBLAS_CORETYPE=SkylakeX" in dockerfile                                      # the BLAS kernel of the benchmark's registered geometry
+    assert dockerfile.index("ENV OPENBLAS_CORETYPE=SkylakeX") < dockerfile.index("FROM base AS services")     # in every stage's base
 
 
 def test_the_services_keep_the_gpus_the_scheduler_named():

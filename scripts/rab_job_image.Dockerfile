@@ -33,6 +33,14 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
     PATH=/usr/local/nvidia/bin:${PATH} \
     LD_LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/nvidia/lib
 
+# numpy's BLAS kernel: the one the benchmark's registered geometry was computed with, OpenBLAS's SkylakeX kernels
+# (AVX-512), which it chooses by itself on Xeon Scalable processors up to Cooperlake. On a newer Xeon (Sapphire Rapids
+# was met) it chooses another, whose matrix products differ in the last bit, and the benchmark's own checks then refuse
+# its registered support surfaces ("Registered support geometry changed": six of the long tasks could not be restored)
+# and its recomposed stains (wipe_table). The kernels need AVX-512, which every Xeon Scalable and every Zen 4 has;
+# scripts/rab_cluster.sh puts Haswell's in place of them, for what it starts, where a CPU has none.
+ENV OPENBLAS_CORETYPE=SkylakeX
+
 # ---- the service job: the policy and Molmo2-8B (vLLM) and MoGe-2 depth, in one interpreter
 FROM base AS services
 ARG PIP_INDEX_URL

@@ -2,6 +2,8 @@
 #   CAPTAIN_MODELS_DIR  where weights go                 [<repo>/models]
 #   HF_CLI              Hugging Face CLI executable      [hf, else huggingface-cli]
 #   MODELSCOPE_CLI      ModelScope CLI executable        [modelscope]  (SAM 3 is taken from modelscope.cn: no token)
+#   CAPTAIN_HUB_FETCH   a command that fetches a Hub repository's large files first, e.g. "python3 -I scripts/rab_hub.py":
+#                       set only where a transfer does not finish in one process (hub_fetch below); unset by default
 #   HF_TOKEN            read from the environment by the HF CLI, for a gated repository named through the variables
 #                       below (none of the defaults is gated); never written anywhere
 #   DRY_RUN=1 or --dry-run   print the commands without running them
@@ -38,6 +40,14 @@ modelscope_cli() {
   if [ "$DRY_RUN" = 1 ]; then echo modelscope; return; fi
   echo "error: no ModelScope CLI found; pip install modelscope or set MODELSCOPE_CLI" >&2
   exit 1
+}
+
+# hub_fetch <repo id> <revision or -> <directory>: where CAPTAIN_HUB_FETCH names a command (scripts/rab_hub.py and the
+# interpreter to run it), the Hub's large files of that revision are fetched first, so that the CLI only verifies them
+# (huggingface_hub 2.5 keeps what a download has of a file only for as long as its process lives). Unset: nothing runs,
+# and the CLI downloads as it does.
+hub_fetch() {
+  if [ -n "${CAPTAIN_HUB_FETCH:-}" ]; then run $CAPTAIN_HUB_FETCH "$@"; fi    # shellcheck disable=SC2086
 }
 
 # verify_sha256 <file> <expected>: warn (do not fail) on mismatch; the expected value is the file used for the paper

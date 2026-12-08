@@ -22,6 +22,7 @@ DEST=$MODELS_DIR/$name
 if is_done "$DEST"; then log "already present: $DEST (FORCE=1 to re-download)"; else
   log "downloading $REPO -> $DEST (~10 GB, bf16)"
   run mkdir -p "$DEST"
+  hub_fetch "$REPO" - "$DEST"
   run "$(hf_cli)" download "$REPO" --local-dir "$DEST"
   mark_done "$DEST"
 fi

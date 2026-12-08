@@ -2,7 +2,7 @@
 
 本文是 [robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md) 的中文翻译。英文版是源文件，改动先落在那里。
 
-下面的一切都在一个脚本里：[`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh)。它保存这次安装的设置，并把每一步都做成 `rab <步骤>`。按小节顺序做即可。这些步骤依照 H 集群的指引（《H集群使用指引》）和 benchmark 自己的部署方式写成，在 CPU 上测过（`RAB_DRY_RUN=1 rab <步骤>` 只打印这一步会执行的命令）；还没有一步在集群上跑过，第 3 节就是节点自己说出缺什么的地方。这次安装的所有东西都在 `<storage>/captain` 下面。后端本身的说明见 [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx)。下文用 `<storage>` 代表你的存储卷名。
+下面的一切都在一个脚本里：[`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh)。它保存这次安装的设置，并把每一步都做成 `rab <步骤>`。按小节顺序做即可。这些步骤依照 H 集群的指引（《H集群使用指引》）和 benchmark 自己的部署方式写成。第 1 节已经在这个集群的开发机上跑过（2026 年 12 月：第 1 个 episode 的 37 个保存实例恢复了 30 个，6 个 long 任务和 `wipe_table` 的情况见下文），还没有作业跑过，第 3 节就是节点自己说出缺什么的地方。`RAB_DRY_RUN=1 rab <步骤>` 只打印这一步会执行的命令。这次安装的所有东西都在 `<storage>/captain` 下面。后端本身的说明见 [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx)。下文用 `<storage>` 代表你的存储卷名。
 
 ## 0. 先在平台上准备（进 shell 之前）
 
@@ -20,7 +20,11 @@
 
 有两个步骤按其性质属于 root，其余都以你的用户运行。`rab devpython` 在 `env.sh` 旁边放一个 Python 3.11（uv 的独立构建），并把路径写进去。`dockerd` 给这台机器的 Docker 补上它缺的东西，只做一次，不缺就什么都不动：一是 daemon 出机器要用的代理，取自当前 shell（指引「011 镜像仓库问题」的《如何在开发机上配置 Docker Daemon 使用 http/https 代理》）；二是在 Docker Hub 对实验室共享地址的匿名拉取限额被用光时，往 `daemon.json` 里写一个镜像站（指引的示例；`CAPTAIN_DOCKER_MIRROR` 可以换成别的）。它只在没有容器在跑的时候重启 Docker。restore 也必须是 root：作业以 root 运行，而 benchmark 只认它自己的用户准备好的部署。如果 Docker 只响应 root，`rab login` 会说出来：在 `env.sh` 里写上 `CAPTAIN_DOCKER_SUDO=1`，这样只有 `docker` 这一个命令以 sudo 运行。
 
-慢的是网络。这台机器经一个代理出外网（写这份文档时总共约 2.5 MB/s），Hub 还对实验室的共享地址限流，时不时回 429。所以 `rab setup` 自己去取 benchmark 的资产包，一次一条连接，停了就从断点重来（benchmark 自己的 fetch 之后只做校验）；`rab models` 走 Hub 的 HTTP 路线；`rab images` 在构建 benchmark 镜像之前，先从 ECR 上的 Docker Hub 公共镜像站取基础镜像。本节第一遍要花几个小时。哪一步因为网络失败，就再跑一次：每一步都从已有的地方接着做。
+慢的是网络。这台机器经一个代理出外网（写这份文档时总共约 2.5 MB/s），Hub 还对实验室的共享地址限流，时不时回 429。所以 `rab setup` 自己去取 benchmark 的资产包，一次一条连接，停了就从断点重来（benchmark 自己的 fetch 之后只做校验）；`rab models` 在 Hub 的命令行校验之前，先用同样的办法取每个模型的大文件（那个命令行只在它的进程活着期间保留已下载的部分）；`rab images` 在构建 benchmark 镜像之前，先从 ECR 上的 Docker Hub 公共镜像站取基础镜像。本节第一遍要花几个小时（benchmark 镜像约一小时，本 harness 的两个镜像还要几小时：vLLM 的 CUDA 轮子包有好几 GB；restore 每个实例约两分钟）。哪一步因为网络失败，就再跑一次：每一步都从已有的地方接着做。
+
+benchmark 里有一处精确到最后一位，而机器的 CPU 能改变它：它把支撑面的几何，以及一个任务的桌面变换，固定成用 numpy 的 SkylakeX BLAS 核（AVX-512）算出的值；在更新的 Xeon 上（遇到过 Sapphire Rapids）OpenBLAS 会选别的核，乘积在最后一位上不同，于是 benchmark 自己的 restore 拒绝了六个 long 任务和 `wipe_table`。因此作业镜像里设了 `OPENBLAS_CORETYPE=SkylakeX`，脚本只在 CPU 没有 AVX-512 时才换成 Haswell 的核（它们能复现支撑面，但复现不了 `wipe_table`），`rab restore` 用 episode 作业的镜像来跑 benchmark 的容器。
+
+`rab/downloads/` 保存着安装资产所用的那 7 GB 压缩包；`rab/Assets` 一旦装好就不再需要它们，在它们被移走之前，存储卷的配额一直被它们占着。
 
 ```bash
 source <(curl -sSL http://deploy.i.h.pjlab.org.cn/infra/scripts/setup_proxy.sh)      # 访问外网，仅对当前 shell 生效
@@ -45,10 +49,10 @@ rab login             # 用户名是 Access Key，密码是它的 Secret Key
 rab setup             # benchmark 的代码仓库、venv、资产、runtime，以及它发布的保存实例
 rab models            # CaPtain-4B、SAM3、Molmo2-8B：约 48 GB；SAM3 来自 ModelScope，其余来自 Hugging Face Hub
 rab images            # benchmark 自己的镜像，然后是本 harness 的两个镜像并推送；第一次很慢
-sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh restore 1   # 以 root 做：每个任务的第 1 个 episode，由 benchmark 自己的 restore 完成（每个是一个 CPU 容器）
+sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh restore 1   # 以 root 做：每个任务的第 1 个 episode，由 benchmark 自己的 restore 完成（每个是一个 CPU 容器，用 episode 作业的镜像）
 ```
 
-`rab restore 1` 最后一行会统计实例的数量、点名被排除的实例；它还会写出 `rab/tasks-e1.jsonl`（每个 episode 一行，带着它的 launch 文件）和 `rab/first.json`（第 3 节最先试的那个 episode）。
+`rab restore 1` 最后一行会统计实例的数量、点名被排除的实例（有被排除的时这一步以失败结束，但已恢复的照样可用），它还会写出 `rab/tasks-e1.jsonl`（每个 episode 一行，带着它的 launch 文件）和 `rab/first.json`（第 3 节最先试的那个 episode）。被排除的实例会在下一次 `rab restore` 时再试一次；已经恢复的不会被碰。
 
 ## 2. services 作业，每个镜像版本做一次
 

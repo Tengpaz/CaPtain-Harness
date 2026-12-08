@@ -2,7 +2,7 @@
 
 A Chinese translation is [robotagentbench-cluster-runbook.zh-CN.md](robotagentbench-cluster-runbook.zh-CN.md); this file is the one edits go to first.
 
-Everything below is one script, [`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh): it holds the settings of the installation and every step as `rab <step>`. Take the sections in order. The steps follow the H cluster's guide (*H集群使用指引*) and the benchmark's own deployment and were tested on a CPU (`RAB_DRY_RUN=1 rab <step>` prints what a step would run); none has run on the cluster yet, and section 3 is where a node says what it lacks. The backend itself is described in [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx). Below, `<storage>` is the name of your storage volume, and everything of the installation is under `<storage>/captain`.
+Everything below is one script, [`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh): it holds the settings of the installation and every step as `rab <step>`. Take the sections in order. The steps follow the H cluster's guide (*H集群使用指引*) and the benchmark's own deployment. Section 1 has run on that cluster's development machine (December 2026: the restore of episode 1 restored 30 of 37 saved instances, the six long tasks and `wipe_table` as told below), no job has run yet, and section 3 is where a node says what it lacks. `RAB_DRY_RUN=1 rab <step>` prints what a step would run. The backend itself is described in [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx). Below, `<storage>` is the name of your storage volume, and everything of the installation is under `<storage>/captain`.
 
 ## 0. On the platform, before any shell
 
@@ -20,7 +20,11 @@ Create it in the CPU quota group with the volume mounted (the guide, *010 worksp
 
 Two steps are root's by what they are; the others run as the user. `rab devpython` puts a Python 3.11 beside `env.sh` (uv's standalone build) and names it there. `dockerd` gives the machine's Docker what it lacks, once, and nothing where it has it: the shell's proxy for its way out of the machine (the guide, *011 镜像仓库问题*, 如何在开发机上配置 Docker Daemon 使用 http/https 代理), and where Docker Hub's anonymous pull limit is spent for the laboratory's shared address, a registry mirror in `daemon.json` (the guide's example; `CAPTAIN_DOCKER_MIRROR` names another); it restarts Docker where no container runs. The restore is root's as well: jobs run as root, and the benchmark serves only the deployment its own user prepared. Where Docker answers only to root, `rab login` says so: `CAPTAIN_DOCKER_SUDO=1` in `env.sh` makes the `docker` command alone sudo's.
 
-The network is the slow part. The machine reaches the internet through one proxy (about 2.5 MB/s altogether when this was written), and the Hub limits the laboratory's shared address, answering 429 now and then. So `rab setup` fetches the benchmark's archives itself, one connection at a time and starting again where one stands still (the benchmark's own fetch then only verifies them), `rab models` goes by the Hub's HTTP route, and `rab images` takes the base images from ECR's public mirror of Docker Hub before the benchmark's build. The first pass of this section takes hours. Where a step fails on the network, run it again: each goes on from where it is.
+The network is the slow part. The machine reaches the internet through one proxy (about 2.5 MB/s altogether when this was written), and the Hub limits the laboratory's shared address, answering 429 now and then. So `rab setup` fetches the benchmark's archives itself, one connection at a time and starting again where one stands still (the benchmark's own fetch then only verifies them); `rab models` fetches each model's large files the same way before the Hub's CLI checks them (that CLI keeps what it has of a file only for as long as its process lives); and `rab images` takes the base images from ECR's public mirror of Docker Hub before the benchmark's build. The first pass of this section takes hours (the benchmark's image an hour, the two job images a few more: vLLM's CUDA wheels are gigabytes; the restore about two minutes an instance). Where a step fails on the network, run it again: each goes on from where it is.
+
+One thing in the benchmark is settled to the last bit, and the machine's CPU can change it: it holds the geometry of its support surfaces, and one task's table transform, to values that were computed with numpy's SkylakeX BLAS kernels (AVX-512), and on a newer Xeon (Sapphire Rapids was met) OpenBLAS takes other kernels, whose products differ in the last bit, so the benchmark's own restore refused six of its long tasks and `wipe_table`. The job images therefore set `OPENBLAS_CORETYPE=SkylakeX`, the script puts Haswell's kernels in place of them only where a CPU has no AVX-512 (they reproduce the surfaces, not `wipe_table`), and `rab restore` runs the benchmark's containers from the episode jobs' image.
+
+`rab/downloads/` keeps the 7 GB of archives the assets were installed from; `rab/Assets` needs them no longer once it is there, and the volume's quota is the smaller for them until they go.
 
 ```bash
 source <(curl -sSL http://deploy.i.h.pjlab.org.cn/infra/scripts/setup_proxy.sh)      # outbound network, for this shell
@@ -45,10 +49,10 @@ rab login             # the user is the Access Key, the password its Secret Key
 rab setup             # the benchmark's checkout, venv, assets, runtime and its release of saved instances
 rab models            # CaPtain-4B, SAM3, Molmo2-8B: about 48 GB; SAM3 from ModelScope, the others from the Hugging Face Hub
 rab images            # the benchmark's own image, then the harness's two, pushed; long the first time
-sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh restore 1   # as root: episode 1 of every task, by the benchmark's own restore (a CPU container each)
+sudo bash /mnt/shared-storage-user/<storage>/captain/CaPtain-Harness/scripts/rab_cluster.sh restore 1   # as root: episode 1 of every task, by the benchmark's own restore (a CPU container each, from the episode jobs' image)
 ```
 
-`rab restore 1` ends with one line that counts the instances and names any it left out, and writes `rab/tasks-e1.jsonl` (one line per episode, with its launch file) and `rab/first.json` (the episode section 3 tries first).
+`rab restore 1` ends with one line that counts the instances and names any it left out (the step ends false where there are any, and what was restored is usable all the same), and writes `rab/tasks-e1.jsonl` (one line per episode, with its launch file) and `rab/first.json` (the episode section 3 tries first). An instance it left out is tried again by the next `rab restore`; one already restored is left alone.
 
 ## 2. The services job, once per version of the images
 

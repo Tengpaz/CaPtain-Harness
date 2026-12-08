@@ -6,6 +6,7 @@ only records, with a `docker` (and, where it is root's, a `sudo`) that only reco
 benchmark's asset archives over stand-ins for the machine and for the Hub; the download with a stand-in for ModelScope's CLI. Nothing is cloned, installed, built, launched, submitted or downloaded."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -334,7 +336,8 @@ def test_the_development_machine_steps_in_a_dry_run(tmp_path):
     models = rab("models", work=work)
     assert models.returncode == 0 and f"python3.11 -m venv {work}/tools" in models.stdout and models.stdout.count("-m venv") == 1
     assert f"{work}/tools/bin/pip install huggingface_hub" in models.stdout and f"{work}/tools/bin/pip install modelscope" in models.stdout
-    assert f"env HF_CLI={work}/tools/bin/hf MODELSCOPE_CLI={work}/tools/bin/modelscope CAPTAIN_MODELS_DIR={work}/models {ROOT}/scripts/download_models.sh policy sam3 molmo2" in models.stdout
+    assert f"env HF_CLI={work}/tools/bin/hf MODELSCOPE_CLI={work}/tools/bin/modelscope CAPTAIN_MODELS_DIR={work}/models " \
+           f"CAPTAIN_HUB_FETCH=python3.11\\ -I\\ {ROOT}/scripts/rab_hub.py {ROOT}/scripts/download_models.sh policy sam3 molmo2" in models.stdout
     assert "HF_TOKEN" not in models.stdout                        # no step needs a token: SAM 3 comes from ModelScope
     for name in ("hf", "pip"):                                     # the tools of an earlier run: only what is missing is installed
         executable(work / "tools" / "bin" / name, "#!/bin/sh\n")
@@ -354,7 +357,15 @@ def test_the_development_machine_steps_in_a_dry_run(tmp_path):
     assert f"python3 -I {gen} --release {work}/rab/SavedConfigurations/release.json " in restored.stdout
     assert f"{work}/RobotAgentBench/.venv/bin/python {ROOT}/scripts/rab_scene_launch.py restore --runtime {work}/rab/Runtime" in restored.stdout
     assert f"--tasks {work}/rab/release-e2.jsonl" in restored.stdout and f"--output-root {work}/rab/launches" in restored.stdout
+    assert "--image registry.example/demo/captain-rab:t1 " in restored.stdout            # the episode jobs' image: its BLAS kernel
     assert restored.stdout.count("--launch-of-selection") == 1
+    kernel = subprocess.run(["bash", "-c", "source '" + str(CLUSTER) + "'; echo \"${OPENBLAS_CORETYPE:-unset}\""],
+                            env=environment(work, True, {"OPENBLAS_CORETYPE": "Haswell"}), stdout=subprocess.PIPE, text=True)
+    assert kernel.stdout.strip() == "Haswell"                                      # what the shell has already is left alone
+    avx512 = subprocess.run(["grep", "-q", "-w", "avx512f", "/proc/cpuinfo"]).returncode == 0
+    chosen = subprocess.run(["bash", "-c", "source '" + str(CLUSTER) + "'; echo \"$OPENBLAS_CORETYPE\""],
+                            env=environment(work, True), stdout=subprocess.PIPE, text=True).stdout.strip()
+    assert chosen == ("SkylakeX" if avx512 else "Haswell")                        # the benchmark's registered geometry's kernels, where they run
 
 
 def test_docker_is_the_users_and_where_it_is_roots_only_the_docker_command_is(tmp_path):
@@ -507,6 +518,30 @@ def test_the_restore_runs_as_the_user_a_job_runs_as(tmp_path):
     assert as_root.returncode != 0 and "the restore runs as root" not in as_root.stdout     # on to what it needs: the release here is missing
 
 
+def test_the_restore_ends_with_one_line_of_what_is_there_and_names_what_is_not(tmp_path):
+    """A list of three saved instances, two restored: the last line of `rab restore` counts them and names the third, and
+    the step ends false there (the task list of those restored is written all the same); all three: true."""
+    work = work_of(tmp_path)
+    for name in ("bake_bread_e01", "host_guests_e01", "long_task_16_e01"):
+        (work / "rab" / "launches" / name).mkdir(parents=True)
+    for name in ("bake_bread_e01", "host_guests_e01"):
+        (work / "rab" / "launches" / name / "selection.json").write_text("{}")
+    (work / "rab" / "release-e1.jsonl").write_text("".join(json.dumps({"name": name, "rab_episode": 1}) + "\n" for name in
+                                                      ("bake_bread_e01", "host_guests_e01", "long_task_16_e01")) + "\n")
+    (work / "rab" / "tasks-e1.jsonl").write_text(json.dumps({"name": "bake_bread_e01"}) + "\n")
+    count = lambda: subprocess.run(["bash", "-c", "source '" + str(CLUSTER) + "'; rab_restore_count \"$1\" \"$2\" \"$3\"", "bash",
+                                    str(work / "rab" / "release-e1.jsonl"), str(work / "rab" / "launches"), str(work / "rab" / "tasks-e1.jsonl")],
+                                   env=environment(work, True), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)   # noqa: E731
+    partial = count()
+    assert partial.returncode == 1 and partial.stdout == (
+        f"rab: 2 of 3 instances restored into {work}/rab/launches; {work}/rab/tasks-e1.jsonl has 1 with a launch file in this runtime; "
+        "not restored: long_task_16_e01\n"), partial.stdout
+    (work / "rab" / "launches" / "long_task_16_e01" / "selection.json").write_text("{}")
+    whole = count()
+    assert whole.returncode == 0 and whole.stdout == (
+        f"rab: 3 of 3 instances restored into {work}/rab/launches; {work}/rab/tasks-e1.jsonl has 1 with a launch file in this runtime\n")
+
+
 def test_the_asset_archives_are_fetched_again_where_a_connection_stands_still(tmp_path):
     """scripts/rab_assets.py against a stand-in for the Hub: one archive whose first connection ends early (the next one
     starts from what is there), one the Hub says 429 to first, one that is in the cache already, beside what the
@@ -559,6 +594,112 @@ def test_the_asset_archives_are_fetched_again_where_a_connection_stands_still(tm
     assert not (cache / "kept.tar.gz.partial").exists() and not list(cache.glob("*.urlpart"))
     assert "fetched early.tar.gz" in run.stdout and "fetched late.tar.gz" in run.stdout and "kept.tar.gz" not in run.stdout
     assert sum(path.endswith("/early.tar.gz") for path in asks) == 2 and sum(path.endswith("/late.tar.gz") for path in asks) == 2
+
+
+def test_the_hub_models_are_fetched_again_where_a_connection_stands_still(tmp_path):
+    """scripts/rab_hub.py against a stand-in for the Hub: its tree in two pages; one file whose first connection ends early
+    (the next one starts from what is there), one the Hub says 429 to first and of which an earlier start is gone on with,
+    one that is in the directory already, one there with other content (fetched again); the file without a sha256 is the
+    CLI's; the default branch and a named revision."""
+    payloads = {"kept.bin": bytes(range(256)) * 500, "late.bin": b"late" * 30000, "early.bin": bytes(range(255, -1, -1)) * 400,
+                "sub/wrong.bin": b"wrong" * 20000}
+    digests = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+    tree = [{"type": "directory", "path": "sub"}, {"type": "file", "path": "config.json", "size": 10, "oid": "0" * 40}]
+    tree += [{"type": "file", "path": name, "size": len(data), "lfs": {"oid": digests[name], "size": len(data)}}
+             for name, data in payloads.items()]
+    asks, ranges = [], []
+
+    class Hub(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asks.append(self.path)
+            path, _, query = self.path.partition("?")
+            if path.startswith("/api/"):                                 # what the repository is, then its tree, a page at a time
+                page = 0
+                if "/tree/" in path:
+                    page = int(query.split("cursor=")[1]) if "cursor=" in query else 0
+                    body = json.dumps(tree[page * 3:(page + 1) * 3]).encode()
+                else:
+                    body = json.dumps({"sha": "c0ffee"}).encode()
+                self.send_response(200)
+                if "/tree/" in path and page == 0:
+                    self.send_header("Link", f"<{root}/api/models/demo/model/tree/c0ffee?recursive=true&cursor=1>; rel=\"next\"")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            name = urllib.parse.unquote(path.split("/c0ffee/")[1])
+            payload, first = payloads[name], asks.count(self.path) == 1
+            if name == "late.bin" and first:
+                self.send_response(429)                                      # the Hub limits the laboratory's shared address
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif name == "early.bin" and not self.headers.get("Range"):
+                self.send_response(200)                                      # this connection ends before the file does
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload[:10000])
+                self.wfile.flush()
+                self.close_connection = True
+            else:
+                start = int(self.headers["Range"][6:-1]) if self.headers.get("Range") else 0
+                ranges.append((name, start))
+                self.send_response(206 if start else 200)
+                self.send_header("Content-Length", str(len(payload) - start))
+                self.end_headers()
+                self.wfile.write(payload[start:])
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{server.server_port}"
+    directory = tmp_path / "model"
+    (directory / "sub").mkdir(parents=True)
+    (directory / "kept.bin").write_bytes(payloads["kept.bin"])
+    (directory / "sub" / "wrong.bin").write_bytes(b"other" * 100)            # not what the Hub lists: fetched again
+    (directory / "late.bin.urlpart").write_bytes(payloads["late.bin"][:30000])   # what an earlier start had of it
+    run = subprocess.run([sys.executable, "-I", str(SCRIPTS / "rab_hub.py"), "demo/model", "-", str(directory)],
+                         env=environment(tmp_path, False, {"HF_ENDPOINT": root + "/"}),     # a slash at the end: not doubled
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert run.returncode == 0, run.stdout
+    assert [line for line in run.stdout.splitlines() if line.startswith("fetched ")] == [   # the long ones first
+        "fetched late.bin", "fetched early.bin", "fetched sub/wrong.bin"]
+    assert "late.bin: HTTP Error 429: Too Many Requests; again" in run.stdout
+    assert {name: (directory / name).read_bytes() for name in payloads} == payloads
+    assert not list(directory.rglob("*.urlpart")) and not (directory / "config.json").exists()
+    assert ("late.bin", 30000) in ranges and ("early.bin", 10000) in ranges and ("kept.bin", 0) not in ranges
+    assert "/api/models/demo/model?" not in asks and "/api/models/demo/model/tree/c0ffee?recursive=true" in asks
+    assert any("cursor=1" in path for path in asks)
+    again = subprocess.run([sys.executable, "-I", str(SCRIPTS / "rab_hub.py"), "demo/model", "v1", str(directory)],
+                           env=environment(tmp_path, False, {"HF_ENDPOINT": root}), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert again.returncode == 0 and again.stdout == ""                      # all there: nothing fetched again
+    assert "/api/models/demo/model/revision/v1" in asks
+    server.shutdown()
+
+
+def test_the_model_scripts_fetch_the_hubs_large_files_first_only_where_it_is_named(tmp_path):
+    """scripts/models/download_{policy,molmo2}.sh run CAPTAIN_HUB_FETCH before the Hub's CLI where it is named (the
+    opt-in of a network where a transfer does not finish in one process), and run nothing more where it is not."""
+    models = tmp_path / "models"
+    env = {name: value for name, value in os.environ.items() if not name.startswith("CAPTAIN_")}
+    env |= {"CAPTAIN_MODELS_DIR": str(models), "HF_CLI": "hf"}
+    script = lambda name: [str(SCRIPTS / "models" / name), "--dry-run"]             # noqa: E731
+    run = lambda command: subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)   # noqa: E731
+    molmo = f"+ hf download allenai/Molmo2-8B --revision e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b --local-dir {models}/Molmo2-8B"
+    plain = run(script("download_molmo2.sh"))
+    assert plain.returncode == 0 and plain.stdout.splitlines()[1:-1] == [f"+ mkdir -p {models}/Molmo2-8B", molmo], plain.stdout
+    env["CAPTAIN_HUB_FETCH"] = "python3 -I /tools/rab_hub.py"
+    hooked = run(script("download_molmo2.sh"))
+    assert hooked.stdout.splitlines()[1:-1] == [f"+ mkdir -p {models}/Molmo2-8B",
+                                                f"+ python3 -I /tools/rab_hub.py allenai/Molmo2-8B e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b {models}/Molmo2-8B", molmo]
+    env["CAPTAIN_HUB_FETCH"] = "/tools/rab_hub.py"
+    policy = run(script("download_policy.sh"))
+    assert policy.stdout.splitlines()[1:-1] == [f"+ mkdir -p {models}/CaPtain-4B", f"+ /tools/rab_hub.py YijiaFan/CaPtain-4B - {models}/CaPtain-4B",
+                                                f"+ hf download YijiaFan/CaPtain-4B --local-dir {models}/CaPtain-4B"]
+    env.pop("CAPTAIN_HUB_FETCH")
+    assert "rab_hub" not in run(script("download_policy.sh")).stdout and "rab_hub" not in run(script("download_moge.sh")).stdout
 
 
 def test_the_jobs_that_are_submitted_carry_what_every_job_shares(tmp_path):

@@ -58,6 +58,14 @@ export ROBOTAGENTBENCH_SDK_SITE=${ROBOTAGENTBENCH_SDK_SITE:-/opt/robotagentbench
 export ROBOTAGENTBENCH_PYTHON=${ROBOTAGENTBENCH_PYTHON:-/usr/local/bin/python3.11}
 export ROBOTAGENTBENCH_LOCK_ROOT=$RAB_HOME/locks ROBOTAGENTBENCH_LAUNCH_DIR=$RAB_HOME/launches
 export ROBOTAGENTBENCH_RELEASE=$RAB_HOME/SavedConfigurations/release.json
+# numpy's BLAS kernel, in every process a step or a job starts: the one the benchmark's registered geometry was computed
+# with, OpenBLAS's SkylakeX kernels (the job images set them too, for the containers the benchmark starts itself). On a
+# newer Xeon OpenBLAS chooses another, whose products differ in the last bit, and the benchmark's own checks then refuse
+# its surfaces and its stains. Where a CPU has no AVX-512 for them, Haswell's kernels run (they reproduced the surfaces
+# where this was met, not wipe_table).
+OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-SkylakeX}
+[ "$OPENBLAS_CORETYPE" != SkylakeX ] || grep -q -w avx512f /proc/cpuinfo 2> /dev/null || OPENBLAS_CORETYPE=Haswell
+export OPENBLAS_CORETYPE
 export RAB_CONFIG=$RAB_HOME/config.json RAB_FIRST_TASK=$RAB_HOME/first.json RAB_JOBS=$RAB_HOME/jobs.txt
 export CAPTAIN_JOB_PREFIX=${CAPTAIN_JOB_PREFIX:-captain-rab-}
 RAB_ETC=${RAB_ETC:-/etc}              # where the machine's Docker is configured (a test's stand-in for /etc)
@@ -337,6 +345,7 @@ rab_step_models() { (
     rab_run "$tools/bin/pip" install "${package%%:*}"
   done
   rab_run env HF_CLI="$tools/bin/hf" MODELSCOPE_CLI="$tools/bin/modelscope" CAPTAIN_MODELS_DIR="$CAPTAIN_MODELS_DIR" \
+    CAPTAIN_HUB_FETCH="$python -I $CAPTAIN_HARNESS/scripts/rab_hub.py" \
     "$CAPTAIN_HARNESS/scripts/download_models.sh" policy sam3 molmo2
 ) }
 rab_step_images() { (
@@ -365,6 +374,10 @@ rab_step_restore() { local episodes=${1:-1}; (
     echo "rab: the restore runs as root, the user a job runs as (what another user restores here, no job can use): sudo bash '$CAPTAIN_HARNESS/scripts/rab_cluster.sh' restore $episodes" >&2
     exit 1
   }
+  [ -n "${RAB_DRY_RUN:-}" ] || grep -q -w avx512f /proc/cpuinfo 2> /dev/null || {     # the containers take the image's BLAS kernel
+    echo "rab: the restore's containers run numpy's SkylakeX kernels, which need AVX-512, and this CPU has none: restore on a machine whose CPU has it" >&2
+    exit 1
+  }
   if [ -n "${RAB_DRY_RUN:-}" ]; then
     rab_run python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE"                  # every saved instance served natively
   else
@@ -372,20 +385,34 @@ rab_step_restore() { local episodes=${1:-1}; (
     python3 -I -c 'import json, sys; [print(line, end="") for line in open(sys.argv[1]) if json.loads(line)["rab_episode"] <= int(sys.argv[2])]' \
       "$RAB_HOME/release.jsonl" "$episodes" > "$list"                                # the first N episodes of every task
   fi
-  rab_run "$RAB_PY" "$CAPTAIN_HARNESS/scripts/rab_scene_launch.py" restore --runtime "$ROBOTAGENTBENCH_RUNTIME" \
-    --release "$ROBOTAGENTBENCH_RELEASE" --tasks "$list" --output-root "$ROBOTAGENTBENCH_LAUNCH_DIR" --image "$RAB_IMAGE"
   if [ -n "${RAB_DRY_RUN:-}" ]; then
+    rab_run "$RAB_PY" "$CAPTAIN_HARNESS/scripts/rab_scene_launch.py" restore --runtime "$ROBOTAGENTBENCH_RUNTIME" \
+      --release "$ROBOTAGENTBENCH_RELEASE" --tasks "$list" --output-root "$ROBOTAGENTBENCH_LAUNCH_DIR" --image "$CAPTAIN_IMAGE"
     rab_run env ROBOTAGENTBENCH_LAUNCH_DIR="$ROBOTAGENTBENCH_LAUNCH_DIR" ROBOTAGENTBENCH_RUNTIME="$ROBOTAGENTBENCH_RUNTIME" \
       python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE" --launch-of-selection
-  else
-    ROBOTAGENTBENCH_LAUNCH_DIR="$ROBOTAGENTBENCH_LAUNCH_DIR" ROBOTAGENTBENCH_RUNTIME="$ROBOTAGENTBENCH_RUNTIME" \
-      python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE" --launch-of-selection > "$tasks"
-    [ -s "$tasks" ] || { echo "rab: no task of the list has a launch file: the restore above says which failed" >&2; exit 1; }
-    python3 -I -c 'import json, sys                                                  # the smoke run takes a short task, the lightest
+    return 0
+  fi
+  # the episode jobs' image: it carries the BLAS kernel the benchmark's registered geometry was computed with (below)
+  "$RAB_PY" "$CAPTAIN_HARNESS/scripts/rab_scene_launch.py" restore --runtime "$ROBOTAGENTBENCH_RUNTIME" \
+    --release "$ROBOTAGENTBENCH_RELEASE" --tasks "$list" --output-root "$ROBOTAGENTBENCH_LAUNCH_DIR" --image "$CAPTAIN_IMAGE" \
+    || echo "rab: an instance the restore refused is named in the last line" >&2
+  ROBOTAGENTBENCH_LAUNCH_DIR="$ROBOTAGENTBENCH_LAUNCH_DIR" ROBOTAGENTBENCH_RUNTIME="$ROBOTAGENTBENCH_RUNTIME" \
+    python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE" --launch-of-selection > "$tasks"
+  [ -s "$tasks" ] || { echo "rab: no task of the list has a launch file: the restore above says which failed" >&2; exit 1; }
+  python3 -I -c 'import json, sys                                                  # the smoke run takes a short task, the lightest
 rows = [line for line in open(sys.argv[1]) if line.strip()]
 sys.stdout.write(next((line for line in rows if json.loads(line).get("rab_owner") == "ordinary"), rows[0]))' "$tasks" > "$RAB_FIRST_TASK"
-  fi
+  rab_restore_count "$list" "$ROBOTAGENTBENCH_LAUNCH_DIR" "$tasks"
 ) }
+rab_restore_count() {    # <list> <launch dir> <tasks>: one line of what is restored of a list; false where one is not
+  local name restored=() failed=()
+  while IFS= read -r name; do
+    if [ -f "$2/$name/selection.json" ]; then restored+=("$name"); else failed+=("$name"); fi
+  done < <(python3 -I -c 'import json, sys
+[print(json.loads(line)["name"]) for line in open(sys.argv[1]) if line.strip()]' "$1")
+  echo "rab: ${#restored[@]} of $((${#restored[@]} + ${#failed[@]})) instances restored into $2; $3 has $(grep -c . "$3") with a launch file in this runtime${failed[@]+; not restored: ${failed[*]}}"
+  [ ${#failed[@]} -eq 0 ]
+}
 rab_step_shell() {
   rab_flags rab_submit_flags || return $?
   local flags=("${RAB_FLAGS[@]}")

@@ -631,10 +631,29 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
   standalone 3.11 lands beside `env.sh` and is named there); `scripts/rab_assets.py` before the benchmark's `assets fetch`
   (which takes one connection per archive, gives up when one stands still, and then refuses to go on over what it kept:
   the archives are fetched one connection at a time, started again where one stands still and waiting as the Hub asks on
-  429, so that its fetch only verifies them); `HF_HUB_DISABLE_XET=1` in `rab models` (the Hub's xet route stands still
-  behind the laboratory's proxy, its HTTP route moves); the caches and temporary files on the cloud disk, never the system
-  disk (`env.sh`); and the restore as root, the user a job runs as: the scene server in the job validates the prepared
-  deployment with `native_deployment.validate`, which refuses one owned by another user.
+  429, so that its fetch only verifies them); `scripts/rab_hub.py` before the Hub's CLI in `rab models`
+  (`CAPTAIN_HUB_FETCH` in `scripts/models/`): huggingface_hub 2.5 downloads a file into a temporary file of its own for
+  as long as its process lives and keeps nothing of it when the process ends, so a model of tens of gigabytes began
+  again on every standstill; its large files are fetched one connection at a time, started again where one stands still,
+  and the CLI then only checks their sha256 and writes its record; `HF_HUB_DISABLE_XET=1` in `rab models` (the Hub's xet
+  route stands still behind the laboratory's proxy, its HTTP route moves); the caches and temporary files on the cloud
+  disk, never the system disk (`env.sh`); and the restore as root, the user a job runs as: the scene server in the job
+  validates the prepared deployment with `native_deployment.validate`, which refuses one owned by another user.
+- **A last bit matters: the BLAS kernel.** The benchmark's first restore there (episode 1 of every task, 37 saved
+  instances) restored 30 and refused six long tasks with a room launch, `Registered support geometry changed:
+  …/ConstructorKitchen/MetricScale/RightEnd300/Module/Body/Worktop`, and `wipe_table`, `Recomposed stain geometry or
+  scoring layout differs`. Its composer holds every support surface to a sha256 of its world-space triangles
+  (`surface_registry.geometry_signature`: numpy matrix products against the USD transforms), and that task's transform
+  to what it saved (`table_transform`, from `np.linalg.svd`). Of the 16 registered surfaces of that layout, 13 matched
+  and 3 did not, the same three under every glibc maths variant and thread count; with numpy's Haswell BLAS kernels all
+  16 matched but `wipe_table` still did not; with its SkylakeX kernels both were restored: those are the kernels the
+  registry was computed with. numpy's OpenBLAS picks its kernels by the CPU: on the development machine's (a Sapphire
+  Rapids Xeon) it takes another, and a product differs in the last bit. So the job images set
+  `ENV OPENBLAS_CORETYPE=SkylakeX` (`scripts/rab_job_image.Dockerfile`; those kernels need AVX-512, which every Xeon
+  Scalable and every Zen 4 has), `scripts/rab_cluster.sh` puts Haswell's in place of them where a CPU has none, for what
+  it starts, and `rab restore` runs the benchmark's containers from the episode jobs' image, where they get it too.
+  `rab restore` goes on past a refused instance, writes the task list of those restored, and ends with one line that
+  counts them and names the others (false where there are others).
 
 - **The node check**: `scripts/rab_job_check.py`, run in a worker of that image before the first episode. Each check ends
   `PASS`, `FAIL`, `WARN` or `SKIP`, and `report.json` keeps the details: the GPUs `nvidia-smi` lists and whether other
@@ -667,11 +686,13 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
   documentation says which to avoid); the episode jobs reach them by its node's name (`POLICY_URL`, `SAM3_URL`,
   `MOLMO_URL`, `CAPTAIN_DEPTH_URL`). `services/*.sh` keep a `CUDA_VISIBLE_DEVICES` the scheduler set and move only when
   `POLICY_GPU`, `SAM3_GPU` or `MOLMO_GPU` says so.
-- **What it rests on, and what is not verified**: the image has never been built, Isaac Sim has never run natively in a
-  job, bubblewrap has never run in a job container, the benchmark's paths have never been made inside a job (the tool
-  falls back from bind mounts to a mount namespace to symlinks, and symlinks cannot stand in for the one nested mapping),
-  and the power of these workloads is unmeasured. The node check is the first thing to run on such a cluster, and its
-  `report.json` decides the first three.
+- **What it rests on, and what is not verified**: on that cluster's development machine (December 2026) the first
+  section of the runbook has run: the benchmark's image and the base job image were built there (19 and 19.9 GB), and
+  the restore of episode 1 restored 30 of 37 saved instances (the six long tasks and `wipe_table` as told above). No job
+  has run yet: Isaac Sim has never run natively in a job, bubblewrap has never run in a job container, the benchmark's
+  paths have never been made inside a job (the tool falls back from bind mounts to a mount namespace to symlinks, and
+  symlinks cannot stand in for the one nested mapping), and the power of these workloads is unmeasured. The node check is
+  the first thing to run on such a cluster, and its `report.json` decides the first three.
 
 **Checked on a CPU.**
 
