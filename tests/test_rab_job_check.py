@@ -147,11 +147,15 @@ exit 1
 
 def test_the_image_build_prepares_its_context_and_names_the_benchmark_image(tmp_path):
     done = subprocess.run([str(IMAGE), "--dry-run", "--tag", "example/captain-rab:t", "--base", "benchmark:own"], cwd=ROOT,
-                          env={**os.environ, "PIP_INDEX_URL": "http://mirror/simple", "https_proxy": "http://proxy:3128"},
+                          env={**os.environ, "PIP_INDEX_URL": "http://mirror/simple", "PIP_TRUSTED_HOST": "mirror",
+                               "UV_INDEX_URL": "http://mirror/simple", "UV_INSECURE_HOST": "mirror", "DOCKER_NETWORK": "host",
+                               "https_proxy": "http://proxy:3128"},
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
     assert done.returncode == 0, done.stdout
     assert "./requirements-transfer.txt" in done.stdout and "./requirements-student.txt" in done.stdout and "./capx" not in done.stdout
-    for part in ("docker build --target base", "--build-arg BASE=benchmark:own", "--build-arg PIP_INDEX_URL=http://mirror/simple",
+    for part in ("docker build --target base", "--build-arg BASE=benchmark:own", "--network host",
+                 "--build-arg PIP_INDEX_URL=http://mirror/simple", "--build-arg PIP_TRUSTED_HOST=mirror",
+                 "--build-arg UV_INDEX_URL=http://mirror/simple", "--build-arg UV_INSECURE_HOST=mirror",
                  "--build-arg https_proxy=http://proxy:3128", "-t example/captain-rab:t"):
         assert part in done.stdout, done.stdout
     context = Path(done.stdout.split("context: ", 1)[1].splitlines()[0])
@@ -174,6 +178,7 @@ def test_the_image_puts_the_interpreters_where_the_check_looks_for_them():
     assert "/opt/robotagentbench/native" in check and "robotagentbench:native" in dockerfile and "robotagentbench:native" in script
     assert "requirements-transfer.txt" in dockerfile and "requirements-student.txt" in dockerfile and "pytest" in dockerfile
     assert "bubblewrap" in dockerfile and "vulkan-tools" in dockerfile
+    assert "syntax=" not in dockerfile                                     # built-in frontend: no pull from Docker Hub
     assert "compute,utility,graphics" in dockerfile and "/usr/local/nvidia/bin" in dockerfile and "/usr/local/nvidia/lib64" in dockerfile
 
 

@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # The job image for where jobs are containers and the benchmark's own Docker launch is not available: the benchmark's
 # image (its docker/Dockerfile) plus what the harness needs beside it. Built by scripts/rab_job_image.sh, which prepares
 # this context. Stages: base = episode jobs; services = base + vLLM and depth for the service job; sam3 = services +
@@ -7,6 +6,7 @@ ARG BASE=robotagentbench:native
 FROM ${BASE} AS base
 ARG DEBIAN_FRONTEND=noninteractive
 ARG PIP_INDEX_URL
+ARG PIP_TRUSTED_HOST
 
 # bubblewrap: the agent's sandbox. vulkan-tools: vulkaninfo, for scripts/rab_job_check.py. git: a URL in pip's way
 # below. openssh-server: to get into a job. procps: ps.
@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the path of the checkout it is run from.
 COPY requirements-transfer.txt requirements-student.txt /tmp/captain/
 RUN index=""; [ -n "${PIP_INDEX_URL}" ] && index="--index-url ${PIP_INDEX_URL}"; \
+    for host in ${PIP_TRUSTED_HOST}; do index="${index} --trusted-host ${host}"; done; \
     /usr/local/bin/python3.11 -m venv /opt/captain/transfer \
  && /opt/captain/transfer/bin/pip install --no-cache-dir ${index} -r /tmp/captain/requirements-transfer.txt pytest \
  && /usr/local/bin/python3.11 -m venv /opt/captain/student \
@@ -35,9 +36,11 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
 # ---- the service job: the policy and Molmo2-8B (vLLM) and MoGe-2 depth, in one interpreter
 FROM base AS services
 ARG PIP_INDEX_URL
+ARG PIP_TRUSTED_HOST
 ARG VLLM_VERSION=0.29.0
 ARG TRANSFORMERS_VERSION=5.17
 RUN index=""; [ -n "${PIP_INDEX_URL}" ] && index="--index-url ${PIP_INDEX_URL}"; \
+    for host in ${PIP_TRUSTED_HOST}; do index="${index} --trusted-host ${host}"; done; \
     /usr/local/bin/python3.11 -m venv /opt/captain/services \
  && /opt/captain/services/bin/pip install --no-cache-dir ${index} \
       "vllm==${VLLM_VERSION}" "transformers==${TRANSFORMERS_VERSION}.*" \
@@ -48,11 +51,15 @@ ENV CAPTAIN_SERVICES_PYTHON=/opt/captain/services/bin/python
 # third_party/manifest.json pins both. Untried so far: the last line refuses the image if the service does not import.
 FROM services AS sam3
 ARG PIP_INDEX_URL
+ARG PIP_TRUSTED_HOST
 ARG UV_INDEX_URL
+ARG UV_INSECURE_HOST
 ARG UV_PYTHON_INSTALL_MIRROR
 COPY capx/ /opt/captain/capx/
 RUN index=""; [ -n "${PIP_INDEX_URL}" ] && index="--index-url ${PIP_INDEX_URL}"; \
-    [ -n "${UV_INDEX_URL}" ] && export UV_INDEX_URL; [ -n "${UV_PYTHON_INSTALL_MIRROR}" ] && export UV_PYTHON_INSTALL_MIRROR; \
+    for host in ${PIP_TRUSTED_HOST}; do index="${index} --trusted-host ${host}"; done; \
+    [ -n "${UV_INDEX_URL}" ] && export UV_INDEX_URL; [ -n "${UV_INSECURE_HOST}" ] && export UV_INSECURE_HOST; \
+    [ -n "${UV_PYTHON_INSTALL_MIRROR}" ] && export UV_PYTHON_INSTALL_MIRROR; \
     /usr/local/bin/python3.11 -m pip install --no-cache-dir ${index} uv \
  && cd /opt/captain/capx \
  && uv python install 3.10 --install-dir /opt/captain/uv/python \

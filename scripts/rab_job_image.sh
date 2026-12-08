@@ -8,8 +8,9 @@
 #   scripts/rab_job_image.sh --tag registry.h.pjlab.org.cn/<project>/captain-rab:<tag> --push
 # Options: --base <image> (the benchmark's [robotagentbench:native], built from its checkout as its README says),
 #          --target base|services|sam3 [base], --tag <image[:tag]>, --push, --dry-run (context and commands only)
-# Environment: DOCKER [docker], DOCKER_PLATFORM [] (linux/amd64 when building on another architecture), PIP_INDEX_URL [],
-#          UV_INDEX_URL [], UV_PYTHON_INSTALL_MIRROR [] (the sam3 stage), JOB_IMAGE [] (the tag), RAB_IMAGE_BASE [].
+# Environment: DOCKER [docker], DOCKER_PLATFORM [] (linux/amd64 when building on another architecture), DOCKER_NETWORK []
+#          (e.g. host, to reach an internal mirror), PIP_INDEX_URL [], PIP_TRUSTED_HOST [], UV_INDEX_URL [],
+#          UV_INSECURE_HOST [], UV_PYTHON_INSTALL_MIRROR [] (the sam3 stage), JOB_IMAGE [] (the tag), RAB_IMAGE_BASE [].
 #          HTTP(S)_PROXY / NO_PROXY are passed to the build (Docker keeps them out of the image's history).
 # The benchmark's image comes first, in its checkout:  docker build --platform linux/amd64 -f docker/Dockerfile -t robotagentbench:native .
 set -euo pipefail
@@ -45,7 +46,8 @@ fi
 
 BUILD=("$DOCKER" build --target "$TARGET" --build-arg "BASE=$BASE" -f "$HERE/rab_job_image.Dockerfile" -t "$TAG")
 [ -n "${DOCKER_PLATFORM:-}" ] && BUILD+=(--platform "$DOCKER_PLATFORM")
-for name in PIP_INDEX_URL UV_INDEX_URL UV_PYTHON_INSTALL_MIRROR; do
+[ -n "${DOCKER_NETWORK:-}" ] && BUILD+=(--network "$DOCKER_NETWORK")
+for name in PIP_INDEX_URL PIP_TRUSTED_HOST UV_INDEX_URL UV_INSECURE_HOST UV_PYTHON_INSTALL_MIRROR; do
   [ -n "${!name:-}" ] && BUILD+=(--build-arg "$name=${!name}")
 done
 for name in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
