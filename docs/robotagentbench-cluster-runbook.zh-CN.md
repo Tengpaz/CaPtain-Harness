@@ -2,7 +2,7 @@
 
 本文是 [robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md) 的中文翻译。英文版是源文件，改动先落在那里。
 
-下面的一切都在一个脚本里：[`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh)。它保存这次安装的设置，并把每一步都做成 `rab <步骤>`。按小节顺序做即可。这些步骤依照 H 集群的指引（《H集群使用指引》）和 benchmark 自己的部署方式写成。第 1 节已经在这个集群的开发机上跑过（2026 年 12 月：第 1 个 episode 的 37 个保存实例全部恢复，其中 6 个 long 任务和 `wipe_table` 是在设好下文的 BLAS 核之后才恢复的），还没有作业跑过，第 3 节就是节点自己说出缺什么的地方。`RAB_DRY_RUN=1 rab <步骤>` 只打印这一步会执行的命令。这次安装的所有东西都在 `<storage>/captain` 下面。后端本身的说明见 [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx)。下文用 `<storage>` 代表你的存储卷名。
+下面的一切都在一个脚本里：[`scripts/rab_cluster.sh`](../scripts/rab_cluster.sh)。它保存这次安装的设置，并把每一步都做成 `rab <步骤>`。按小节顺序做即可。这些步骤依照 H 集群的指引（《H集群使用指引》）和 benchmark 自己的部署方式写成。第 1 节已经在这个集群的开发机上跑过（2026 年 12 月：第 1 个 episode 的 37 个保存实例全部恢复，其中 6 个 long 任务和 `wipe_table` 是在设好下文的 BLAS 核之后才恢复的；两个作业镜像也已建成，19.9 GB 和 38.8 GB），还没有作业跑过，第 3 节就是节点自己说出缺什么的地方。`RAB_DRY_RUN=1 rab <步骤>` 只打印这一步会执行的命令。这次安装的所有东西都在 `<storage>/captain` 下面。后端本身的说明见 [docs/harness.md](harness.md#robotagentbench-the-full-stack-robotagentbench_capx)。下文用 `<storage>` 代表你的存储卷名。
 
 ## 0. 先在平台上准备（进 shell 之前）
 

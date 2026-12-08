@@ -62,8 +62,8 @@ ENV CAPTAIN_SERVICES_PYTHON=/opt/captain/services/bin/python
 # ---- and CaP-X with its sam3 submodule (SAM3, /segment), as its README installs it: uv, Python 3.10, its lock file.
 # third_party/manifest.json pins both. The lock is taken as it is (--frozen): an index named for the build (UV_INDEX_URL,
 # a mirror) then serves the locked packages, where resolving the lock again would need every directory that the project's
-# optional groups name (verl, curobo, ...), of which only sam3 is fetched. Untried so far: the last line refuses the image
-# if the service does not import. uv's cache is a cache mount too.
+# optional groups name (verl, curobo, ...), of which only sam3 is fetched. The last line refuses the image where the
+# service does not import. uv's cache is a cache mount too.
 FROM services AS sam3
 ARG PIP_INDEX_URL
 ARG PIP_TRUSTED_HOST

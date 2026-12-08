@@ -700,13 +700,15 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
   at one, it answered that no image was attached, and located the cup by reading the image files with PIL); no `chat_template_kwargs`; 16384 completion tokens
   (`CAPTAIN_POLICY_OUTPUT_TOKENS`), which hold the reasoning tokens it is charged.
 - **What it rests on, and what is not verified**: on that cluster's development machine (December 2026) the first
-  section of the runbook has run: the benchmark's image and the base job image were built there (19 and 19.9 GB), and
-  the restore of episode 1 restored all 37 saved instances (the six long tasks and `wipe_table` only with the BLAS
-  kernel told above); 36 of them have a launch file in the runtime, the other is restored into a runtime of its own. No
-  job has run yet: Isaac Sim has never run natively in a job, bubblewrap has never run in a job container, the
-  benchmark's paths have never been made inside a job (the tool falls back from bind mounts to a mount namespace to
-  symlinks, and symlinks cannot stand in for the one nested mapping), and the power of these workloads is unmeasured.
-  The node check is the first thing to run on such a cluster, and its `report.json` decides the first three.
+  section of the runbook has run: the benchmark's image and both job images were built there (19, 19.9 and 38.8 GB; the
+  services one, with vLLM and CaP-X's SAM 3, once its build took a mirror of PyPI, CaP-X's lock as it is and a C
+  compiler, each of which it asked for in turn); the restore of episode 1 restored all 37 saved instances (the six long
+  tasks and `wipe_table` only with the BLAS kernel told above); 36 of them have a launch file in the runtime, the other
+  is restored into a runtime of its own. No job has run yet: Isaac Sim has never run natively in a job, bubblewrap has
+  never run in a job container, the benchmark's paths have never been made inside a job (the tool falls back from bind
+  mounts to a mount namespace to symlinks, and symlinks cannot stand in for the one nested mapping), and the power of
+  these workloads is unmeasured. The node check is the first thing to run on such a cluster, and its `report.json`
+  decides the first three.
 
 **Checked on a CPU.**
 
