@@ -392,7 +392,7 @@ rab_step_restore() { local episodes=${1:-1}; (
       python3 -I "$gen" --release "$ROBOTAGENTBENCH_RELEASE" --launch-of-selection
     return 0
   fi
-  # the episode jobs' image: it carries the BLAS kernel the benchmark's registered geometry was computed with (below)
+  # the episode jobs' image: it carries the BLAS kernel the benchmark's registered geometry was computed with (the export at the top of this file)
   "$RAB_PY" "$CAPTAIN_HARNESS/scripts/rab_scene_launch.py" restore --runtime "$ROBOTAGENTBENCH_RUNTIME" \
     --release "$ROBOTAGENTBENCH_RELEASE" --tasks "$list" --output-root "$ROBOTAGENTBENCH_LAUNCH_DIR" --image "$CAPTAIN_IMAGE" \
     || echo "rab: an instance the restore refused is named in the last line" >&2
