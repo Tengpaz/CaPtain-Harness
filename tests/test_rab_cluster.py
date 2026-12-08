@@ -888,13 +888,15 @@ def test_the_coding_model_can_be_an_api_elsewhere(tmp_path):
                 skip = False
             elif line == "--hoist-tool-images":
                 pass
-            elif line in ("--api-key-env", "--enable-thinking", "--max-output-tokens", "--model", "--endpoint"):
+            elif line in ("--api-key-env", "--enable-thinking", "--max-output-tokens", "--model", "--endpoint", "--auth"):
                 skip = True
             else:
                 kept.append(line)
         return kept
 
     assert rest(served_model) == rest(asked_api)
+    keyed = driver(POLICY_MODEL="a-model", POLICY_AUTH="bearer")                  # a key and no API (POLICY_AUTH, as eval/run_episode.sh takes it): the key alone
+    assert after(keyed, "--api-key-env") == "CAPTAIN_API_KEY" and rest(keyed) == rest(served_model)
 
     class Api(BaseHTTPRequestHandler):
         def do_GET(self):                                            # any answer says the way there is open

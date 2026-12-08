@@ -116,7 +116,8 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-
 # bearer token; those images in a user message after the tool messages (dropped from a tool message without a word, a
 # model asked at one could not see them and read the image files instead); no chat-template keyword; a completion budget
 # that holds the reasoning tokens it counts as output too. The window, the limits and all the model reads are the same.
-POLICY=(--enable-thinking on --max-output-tokens 4096 --api-key-env none)
+KEY=none; [ "${POLICY_AUTH:-none}" != bearer ] || KEY=CAPTAIN_API_KEY     # the key of an endpoint elsewhere, as eval/run_episode.sh names it
+POLICY=(--enable-thinking on --max-output-tokens 4096 --api-key-env "$KEY")
 if [ -n "${CAPTAIN_POLICY_API:-}" ]; then
   POLICY=(--enable-thinking server --hoist-tool-images --max-output-tokens "${CAPTAIN_POLICY_OUTPUT_TOKENS:-16384}" --api-key-env CAPTAIN_API_KEY)
 fi
