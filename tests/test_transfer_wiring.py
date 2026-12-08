@@ -393,7 +393,8 @@ def test_robotagentbench_jobs_and_summary(tmp_path: Path) -> None:
 
 def _release_world(tmp_path: Path) -> tuple[Path, Path]:
     """A release of saved initial states of the benchmark's shape (its `robotagentbench.compact_initial_states.v1`), one
-    instance per owner its restore knows."""
+    instance per owner its restore knows: each instance's `state` the entry its index has for the saved file, as the
+    benchmark's own reader takes it (`saved_instance_release.restore._member`)."""
     states = tmp_path / "SavedConfigurations" / "states"
     states.mkdir(parents=True)
     recipe = {"layout": {"id": 1}, "plan": {}}
@@ -404,8 +405,8 @@ def _release_world(tmp_path: Path) -> tuple[Path, Path]:
                  "actual_seed": 100 + episode, "launch_options": launch, "task_parameters": {"task_name": launch["task_name"]},
                  "scene_recipe": dict(recipe, task_scene_policy={"task_name": policy} if policy else {})}
         path.write_text(json.dumps(value))
-        return dict({"task_id": task, "episode": episode, "actual_seed": 100 + episode, "state": f"states/{task}_{episode}.json"},
-                    **(row or {}))
+        member = {"path": f"states/{task}_{episode}.json", "bytes": path.stat().st_size, "sha256": _sha(path)}
+        return dict({"task_id": task, "episode": episode, "actual_seed": 100 + episode, "state": member}, **(row or {}))
 
     short = {"schema": "openend.short_task.launch.v1", "task_name": "prepare_coffee"}
     room = {"schema": "openend.coding_room.launch.v1", "task_name": "openend"}     # every OpenEnd scenario launches as 'openend'
@@ -445,10 +446,17 @@ def test_robotagentbench_release_list(tmp_path: Path) -> None:
     assert gen.release_rows(release)[1] == {"cloth": ["spread_tablecloth_e01"], "composition": ["some_policy_task_e01"],
                                             "specialized": ["failure_recovery_coffee_bag_e01"]}
     bank = json.loads(release.read_text())
-    bank["instances"][0]["state"] = "../escape.json"                      # a state outside the release is no member
+    bank["instances"][0]["state"]["path"] = "../escape.json"                # a state outside the release is no member
     (tmp_path / "elsewhere.json").write_text(json.dumps(bank))
     with pytest.raises(SystemExit, match="member of the release"):
         gen.release_rows(tmp_path / "elsewhere.json")
+    bank["instances"][0]["state"] = "states/dinner_1.json"                  # not the entry the benchmark's reader takes
+    (tmp_path / "bare.json").write_text(json.dumps(bank))
+    with pytest.raises(SystemExit, match="member of the release"):
+        gen.release_rows(tmp_path / "bare.json")
+    assert gen.state_member({"path": "states/dinner_1.json", "bytes": 1, "sha256": "0" * 64}) == "states/dinner_1.json"
+    for elsewhere in ("/etc/passwd", "states/../../etc/passwd", "states\\dinner_1.json", "states//dinner_1.json", None, 7):
+        assert gen.state_member({"path": elsewhere} if elsewhere is not None else elsewhere) is None
 
 
 def test_robotagentbench_release_list_by_launch_file(tmp_path: Path, monkeypatch) -> None:
@@ -487,18 +495,21 @@ def test_robotagentbench_release_list_by_launch_file(tmp_path: Path, monkeypatch
 @pytest.mark.skipif(not os.environ.get("ROBOTAGENTBENCH_ROOT"), reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout")
 def test_robotagentbench_release_list_follows_the_benchmarks_own_routing(tmp_path: Path) -> None:
     """With ROBOTAGENTBENCH_ROOT: the generator's classification of a saved instance is the benchmark's own
-    (`saved_instance_release.restore._owner`), owner by owner, and its refusals are the benchmark's."""
+    (`saved_instance_release.restore._owner`), owner by owner; its refusals are the benchmark's, and so is the member of
+    the release it reads each saved state from (`_member`)."""
     root = os.environ["ROBOTAGENTBENCH_ROOT"]
     release, states = _release_world(tmp_path)
     gen = _load("rab_gen_tasks_owner", TRANSFER / "robotagentbench" / "gen_tasks.py")
     sys.path.append(str(Path(root) / "src"))
     try:
-        from robotagentbench.simulation.saved_instance_release.restore import _owner
+        from robotagentbench.simulation.saved_instance_release.restore import _member, _owner
     finally:
         sys.path.remove(str(Path(root) / "src"))
     source = Path("/opt/rab/original/src/robotagentbench")
     for row in json.loads(release.read_text())["instances"]:
-        state = json.loads((tmp_path / "SavedConfigurations" / row["state"]).read_text())
+        member = gen.state_member(row["state"])
+        assert member == row["state"]["path"] and _member(release.parent, row["state"]) == states / Path(member).name
+        state = json.loads((release.parent / member).read_text())
         state.setdefault("source_profile", row.get("source_profile"))      # as the benchmark's `describe` completes it
         state.setdefault("kind", row.get("kind"))
         mine = gen.instance_owner(row, state)
@@ -507,6 +518,11 @@ def test_robotagentbench_release_list_follows_the_benchmarks_own_routing(tmp_pat
                 _owner(source, state)
             continue
         assert _owner(source, state)[2] == mine
+    entry = dict(json.loads(release.read_text())["instances"][0]["state"], path="../escape.json")
+    with pytest.raises(ValueError, match="Canonical relative saved-state member required"):
+        _member(release.parent, entry)
+    with pytest.raises(ValueError, match="differs from its release index"):      # the check the generator leaves to its restore
+        _member(release.parent, dict(entry, path="states/dinner_1.json", sha256="0" * 64))
     bare = {"launch_options": {"schema": "openend.short_task.launch.v1"}}          # no original saved scene recipe
     with pytest.raises(ValueError, match="saved scene recipe"):
         _owner(source, dict(bare, source_profile=None, kind=None))

@@ -222,7 +222,8 @@ episode; a line's `rab_launch` takes the place of `$ROBOTAGENTBENCH_LAUNCH` in t
   add lines with a distinct `name` and the same `rab_task_name`.
 - `gen_tasks.py --release <SavedConfigurations/release.json>`: every instance of the release that the same generic
   native execution serves, one line per task and episode (`dinner_e01`, …): those short tasks, the four OpenEnd
-  household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and Task Discovery. A line's `rab_launch`
+  household scenarios (dinner, visit, outing, tidy_room), the long tasks but the cloth one (`long_task_18`) and Task
+  Discovery. A line's `rab_launch`
   is the `selection.json` the benchmark's own restore writes for it, `$ROBOTAGENTBENCH_LAUNCH_DIR/<name>/selection.json`,
   and it records the instance's seed and the release's hash. The instances on the other owners are counted apart.
 - `gen_tasks.py --release <release.json> --launch-of-selection`: the same instances by the launch file each restored

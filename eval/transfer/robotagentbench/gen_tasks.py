@@ -14,8 +14,8 @@ that go through the benchmark's generic native execution.
 
 `--release` reads the benchmark's release of saved initial states (`robotagentbench.compact_initial_states.v1`: one
 compact state per task and episode, 30 episodes each) and lists every instance the same generic execution serves: the
-short tasks above, the four OpenEnd household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and
-Task Discovery, all through the one hook the harness replaces. Each line names the `selection.json` the benchmark's own
+short tasks above, the four OpenEnd household scenarios (dinner, visit, outing, tidy_room), the long tasks but the cloth
+one (`long_task_18`) and Task Discovery, all through the one hook the harness replaces. Each line names the `selection.json` the benchmark's own
 restore writes for that instance (`scripts/rab_scene_launch.py restore`), which the container launcher then serves.
 `--launch-of-selection` gives the same instances by the launch file each restored selection names instead, for the scene
 server started directly (`launch_of_selections`).
@@ -86,7 +86,8 @@ SERVED = ("ordinary", "context", "task", "long", "room")     # the owners the ge
 
 def instance_owner(row: dict, state: dict) -> str:
     """Where the benchmark's restore routes one saved instance (`saved_instance_release.restore._owner`, read here as the
-    rules it applies to the saved state). `ordinary`, `context` and `task` are short tasks, `long` the eight long tasks,
+    rules it applies to the saved state). `ordinary`, `context` and `task` are short tasks, `long` the long tasks with a
+    room launch (`long_task_15` launches a short task's, and is a `task`; `long_task_18` is cloth),
     `room` the four OpenEnd scenarios and Task Discovery: all go through the generic native execution. `cloth`,
     `specialized` and `composition` are the owners that keep a line loop of their own."""
     options, request = state.get("launch_options") or {}, state.get("task_parameters") or {}
@@ -117,6 +118,17 @@ def instance_owner(row: dict, state: dict) -> str:
     return "composition" if policy else "ordinary"     # any other policy: the benchmark asks for an owner of its own
 
 
+def state_member(entry) -> str | None:
+    """Where a saved state is in its release, from the entry the release's index has for it, as the benchmark's own reader
+    takes it (`saved_instance_release.restore._member`: a `path`, with the `bytes` and `sha256` it holds the file to, which
+    its restore verifies). None where there is no such path, or it leads out of the release."""
+    relative = entry.get("path") if isinstance(entry, dict) else None
+    if (not isinstance(relative, str) or relative.startswith("/") or ".." in Path(relative).parts
+            or "\\" in relative or Path(relative).as_posix() != relative):
+        return None
+    return relative
+
+
 def release_rows(release: Path) -> tuple[list[dict], dict[str, list[str]]]:
     """One row per saved instance the generic native execution serves; and the instances it does not serve, by owner."""
     raw = release.read_bytes()
@@ -131,9 +143,8 @@ def release_rows(release: Path) -> tuple[list[dict], dict[str, list[str]]]:
                 or (task, episode) in seen):
             raise SystemExit(f"{release}: every instance needs one task_id and an episode from 1 through 30, once")
         seen.add((task, episode))
-        relative = row.get("state")
-        if (not isinstance(relative, str) or relative.startswith("/") or ".." in Path(relative).parts
-                or "\\" in relative or Path(relative).as_posix() != relative):
+        relative = state_member(row.get("state"))
+        if relative is None:
             raise SystemExit(f"{release}: {task} episode {episode}: the saved state must be a member of the release")
         state = json.loads((release.parent / relative).read_text(encoding="utf-8"))
         owner = instance_owner(row, state)

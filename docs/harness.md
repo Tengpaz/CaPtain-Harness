@@ -371,11 +371,12 @@ failure-recovery, four atomic-coffee and two cloth tasks), which keep their own 
 | List | Episodes | `rab_launch` is |
 |---|---|---|
 | `eval/transfer/robotagentbench/standalone_23.jsonl` | the 23 standalone tasks that go through the benchmark's generic native execution | a prepared launch of the operator's (`gen_tasks.py $ROBOTAGENTBENCH_ROOT`) |
-| `gen_tasks.py --release <release.json>` | every instance of the release that the same execution serves: those short tasks, the four OpenEnd household scenarios (dinner, visit, outing, tidy_room), the eight long tasks and Task Discovery | the `selection.json` the benchmark's restore writes for it (`$ROBOTAGENTBENCH_LAUNCH_DIR/<task>_e<episode>/selection.json`) |
+| `gen_tasks.py --release <release.json>` | every instance of the release that the same execution serves: those short tasks, the four OpenEnd household scenarios (dinner, visit, outing, tidy_room), the long tasks but the cloth one (`long_task_18`) and Task Discovery | the `selection.json` the benchmark's restore writes for it (`$ROBOTAGENTBENCH_LAUNCH_DIR/<task>_e<episode>/selection.json`) |
 
 The second list is read off the release as text, with the routing of the benchmark's own `saved_instance_release.restore._owner`
 (an opt-in test holds the two against each other); the instances on the cloth, failure-recovery and atomic-coffee
-owners are counted apart on stderr.
+owners are counted apart on stderr. Against the release of `saved-instances-0.2.17` (1470 saved instances, 49 tasks): 1110
+served, 37 of them episode 1; 360 on the other owners.
 
 **Rooms the benchmark ends: OpenEnd, the long tasks, Task Discovery.** These go through the same hook as the short
 tasks, with another result. A short task settles a success flag, and an attempt the agent stops is a scored attempt. A
