@@ -37,8 +37,9 @@ SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class Redirects(urllib.request.HTTPRedirectHandler):
-    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_307     # a 308 is followed under Python 3.10 too: a mirror named
-OPENER = urllib.request.build_opener(Redirects)                            # by HF_ENDPOINT answers with one (the Hub: a 200)
+    def http_error_308(self, req, fp, code, msg, headers):
+        return self.http_error_302(req, fp, 302, msg, headers)      # Python 3.10 neither follows a 308 itself nor lets one through
+OPENER = urllib.request.build_opener(Redirects)                        # redirect_request: a mirror named by HF_ENDPOINT answers with one
 
 
 def again(error: BaseException, wait: int) -> int:
