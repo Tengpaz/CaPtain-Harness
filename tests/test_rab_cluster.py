@@ -326,7 +326,8 @@ def test_the_development_machine_steps_in_a_dry_run(tmp_path):
     assert rab("proxy", work=work).stdout == ""                                  # `none`: nothing to source
     assert rab("pull", work=work).stdout.strip() == "git -C " + str(ROOT) + " pull --ff-only"     # no proxy to source: none
     login = rab("login", work=work).stdout.splitlines()
-    assert login == ["rab: user is the Access Key of the platform (密钥管理), password its Secret Key", "docker login registry.example "]
+    assert login == ["rab: user is the Access Key of the platform (密钥管理), one made with the scope 镜像操作 as its manual asks; password its Secret Key",
+                     "docker login registry.example "]
     setup = rab("setup", work=work)
     assert setup.returncode == 0 and f"git clone --branch main https://github.com/AetherLabsAI/RobotAgentBench.git {work}/RobotAgentBench" in setup.stdout
     assert f"in {work}/RobotAgentBench:\n{work}/RobotAgentBench/.venv/bin/python -m robotagentbench assets fetch resources/assets-0.1.7.json" in setup.stdout

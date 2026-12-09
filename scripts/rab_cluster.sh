@@ -265,7 +265,7 @@ rab_step_pull() {
 }
 rab_step_login() {     # the registry asks for a user and a password: the Access Key, and its Secret Key
   [ -n "${RAB_DRY_RUN:-}" ] || rab_docker || return $?
-  echo "rab: user is the Access Key of the platform (密钥管理), password its Secret Key"
+  echo "rab: user is the Access Key of the platform (密钥管理), one made with the scope 镜像操作 as its manual asks; password its Secret Key"
   rab_run docker login "$CAPTAIN_IMAGE_REGISTRY"
 }
 rab_step_devpython() {     # a Python 3.11 beside env.sh, for a development machine that has none of its own (the H cluster's
