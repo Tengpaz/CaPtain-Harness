@@ -70,9 +70,12 @@ rab logs captain-rab-services      # 直到它打印出自己所在的节点，�
 ## 3. 作业里，每个镜像版本做一次
 
 ```bash
+rab predict         # 配额和节点在不在：对单 GPU 作业做一次预测，不真的启动
 rab shell          # 一个单 GPU 的调试作业，它的 shell 里已经有 `rab`
 rab check          # GPU、Vulkan、agent 的沙箱、各个解释器、Isaac Sim 渲染、功率
 ```
+
+作业找不到配额或节点时会在队列里等，等到有了才启动：`rab shell` 最多等 `CAPTAIN_PULL_WAIT`（30 分钟），超过后 rlaunch 就放弃。`rab predict` 事先告诉你有没有——第一次实跑的那个池子里，配额组的 60 张 GPU 有 68 张被占用，其中 11 张是排队中的任务预扣的——在 launcher 支持 `--predict-only` 的子选项时，还会给出配额组的账本和其中排队的任务。`rab shell` 在等待时打出的第一行 `fail to query worker … not found` 是刚创建那一刻的查询，不是等待的原因。在公共 GPU 池的配额组里，CPU 和内存按 GPU 档位定，`CAPTAIN_JOB_CPU` 和内存设置不起作用（那里 1 张 GPU 对应 20 核和 220 GiB）。
 
 每一项检查都以 PASS 结束（WARN 的细节在 `runs/node-check/report.json`；FAIL 会指出节点缺什么）。接着是第一个场景、手和手腕：
 

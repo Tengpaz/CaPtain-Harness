@@ -11,7 +11,8 @@
 # The steps, in the order of docs/robotagentbench-cluster-runbook.md:
 #
 #   development machine   devpython, proxy, dockerd, pull, login, setup, models, images, restore [episodes],
-#                        submit-services, submit-episodes [episodes] [jobs], get <job>, logs [job], stop <job>|all
+#                        predict [image], submit-services, submit-episodes [episodes] [jobs], get <job>, logs [job],
+#                        stop <job>|all
 #   in a job (rab shell)  check, config, smoke, config --from-smoke, calibrate, power -- <command>,
 #                        episode [task.json], native -- <command>
 #   what a job is given   job-services, job-episodes
@@ -24,8 +25,11 @@
 # benchmark serves only the deployment its own user prepared). The others run as the user: where Docker answers only to
 # root, CAPTAIN_DOCKER_SUDO=1 in env.sh puts a `docker` first on PATH that is sudo's, so that that command alone is root's.
 # Optional, beside the settings: CAPTAIN_SERVICE_WAIT (seconds an episode waits for the services [1800]), CAPTAIN_PULL_WAIT
-# (how long rlaunch waits for the image [30m0s]), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY,
-# CAPTAIN_DOCKER_MIRROR (what dockerd gives the daemon for Docker Hub [https://docker.1ms.run, the guide's example]).
+# (how long rlaunch waits in the queue for quota and a node before it gives up [30m0s]: where the quota group's is spent,
+# a job waits there and starts when some is free), CAPTAIN_JOB_CPU, CAPTAIN_JOB_MEMORY, CAPTAIN_SERVICES_MEMORY (which
+# the public GPU pools' quota groups replace by their GPU tiers: on the one used first, 1 GPU came with 20 CPUs and
+# 220 GiB), CAPTAIN_DOCKER_MIRROR (what dockerd gives the daemon for Docker Hub [https://docker.1ms.run, the guide's
+# example]).
 # CAPTAIN_POLICY_API=1 in env.sh: the coding model is an OpenAI-compatible API elsewhere (POLICY_URL and POLICY_MODEL name
 # it there), so CaPtain-4B is neither fetched nor served, and the services job serves the two perception services only.
 # The API's key is written nowhere. It is CAPTAIN_API_KEY in the environment of the shell that submits, and `rab shell` and
@@ -467,6 +471,15 @@ rab_step_shell() {
     --memory="${CAPTAIN_JOB_MEMORY:-64000}" "--image=${1:-$CAPTAIN_IMAGE}" \
     -- bash -c "source '$CAPTAIN_HARNESS/scripts/rab_cluster.sh'; exec bash"
 }
+rab_step_predict() {     # what the platform says of a job like rab shell's, asked without starting one: whether quota and a node are there
+  rab_flags rab_submit_flags || return $?                           # nothing is started: no key is asked for
+  local extra=()
+  if [ -z "${RAB_DRY_RUN:-}" ] && rlaunch --help 2>&1 | grep -q -e '--precise'; then
+    extra=(--precise --withhold)                                     # the ledger of the quota group, and the tasks waiting in it
+  fi
+  rab_run rlaunch "${RAB_FLAGS[@]}" --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" --memory="${CAPTAIN_JOB_MEMORY:-64000}" \
+    "--image=${1:-$CAPTAIN_IMAGE}" --predict-only ${extra[@]+"${extra[@]}"}
+}
 rab_step_submit_services() {
   local name="${CAPTAIN_JOB_PREFIX}services"
   rab_flags rab_submit_flags || return $?
@@ -631,6 +644,7 @@ rab() {
     images) rab_step_images ;;
     restore) shift; rab_step_restore "$@" ;;
     shell) shift; rab_step_shell "$@" ;;
+    predict) shift; rab_step_predict "$@" ;;
     submit-services) rab_step_submit_services ;;
     submit-episodes) shift; rab_step_submit_episodes "$@" ;;
     get) shift; rab_step_get "$@" ;;

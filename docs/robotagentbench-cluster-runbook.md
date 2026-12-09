@@ -70,9 +70,12 @@ Put that node name in `env.sh` (`CAPTAIN_SERVICE_HOST`) and source the script ag
 ## 3. In a job, once per version of the images
 
 ```bash
+rab predict         # whether quota and a node are there for a job of one GPU, asked without starting one
 rab shell          # a debugging job of one GPU, with `rab` in its shell
 rab check          # the GPU, Vulkan, the agent's sandbox, the interpreters, Isaac Sim rendering, power
 ```
+
+A job that finds no quota, or no node, waits in the queue and starts when some is free: `rab shell` for `CAPTAIN_PULL_WAIT` (30 minutes), after which its launcher gives up. `rab predict` says beforehand what is there — on the pool used first, the quota group's 60 GPUs were 68 spoken for, 11 of them by tasks waiting — and, where the launcher has the sub-options of `--predict-only`, the ledger of the quota group and the tasks waiting in it; the first line of a `rab shell` that waits, `fail to query worker … not found`, is the moment of creation and not the reason. In the public GPU pools' quota groups CPU and memory follow the GPU tier whatever `CAPTAIN_JOB_CPU` and the memory settings say (1 GPU: 20 CPUs and 220 GiB there).
 
 Every check ends PASS (`runs/node-check/report.json` has the details of a WARN; a FAIL names what the node lacks). Then the first scene, the hand and the wrist:
 

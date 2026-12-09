@@ -710,6 +710,27 @@ def test_the_model_scripts_fetch_the_hubs_large_files_first_only_where_it_is_nam
     assert "rab_hub" not in run(script("download_policy.sh")).stdout and "rab_hub" not in run(script("download_moge.sh")).stdout
 
 
+def test_whether_quota_and_a_node_are_there_is_asked_before_a_job_waits_for_them(tmp_path):
+    work = work_of(tmp_path)
+    log = tmp_path / "rlaunch.log"
+    executable(tmp_path / "lbin" / "rlaunch", f'''#!/bin/sh
+case "$1" in --help) echo "    --precise=false: a sub-option of --predict-only"; exit 0;; esac
+printf '%s\\n' "$*" >> "{log}"
+echo "GPU quota insufficient: now 69, limit 60"
+''')
+    env = {"PATH": str(tmp_path / "lbin") + os.pathsep + os.environ["PATH"], "CAPTAIN_API_KEY": "key-of-this-shell"}
+    asked = rab("predict", work=work, dry=False, env=env)
+    assert asked.returncode == 0 and "GPU quota insufficient: now 69, limit 60" in asked.stdout
+    call = log.read_text().strip()
+    assert call.endswith(" --gpu=1 --cpu=8 --memory=64000 --image=registry.example/demo/captain-rab:t1 --predict-only --precise --withhold")
+    assert all(flag in call for flag in ("--charged-group=demo_gpu", "--private-machine=group", "--enable-sshd"))
+    assert "CAPTAIN_API_KEY" not in asked.stdout and "key-of-this-shell" not in asked.stdout     # nothing is started: the key is not asked for
+    printed = rab("predict", work=work, env={"CAPTAIN_API_KEY": "key-of-this-shell"})
+    assert printed.returncode == 0 and "--predict-only" in printed.stdout and "key-of-this-shell" not in printed.stdout
+    other = rab("predict", "registry.example/demo/captain-rab-sam3:t1", work=work)
+    assert other.returncode == 0 and "--image=registry.example/demo/captain-rab-sam3:t1 --predict-only" in other.stdout
+
+
 def test_the_jobs_that_are_submitted_carry_what_every_job_shares(tmp_path):
     work = work_of(tmp_path)
     tasks = work / "rab" / "tasks-e1.jsonl"
