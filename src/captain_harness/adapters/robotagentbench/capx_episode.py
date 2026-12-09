@@ -27,6 +27,7 @@ and eval/transfer/summarize.py counts such attempts apart, as the benchmark's ow
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 from dataclasses import dataclass
@@ -263,6 +264,10 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
     output_dir = Path(output_dir)
     config = json.loads(Path(args.rab_config).read_text(encoding="utf-8"))
     task = json.loads(Path(args.rab_task).read_text(encoding="utf-8")) if getattr(args, "rab_task", None) else {}
+    safety = dict(task.get("safety") or {}) if isinstance(task, dict) else {}
+    if safety:            # the Safety Suite spec travels with the task; the scene server reads it at init (host-only)
+        config = copy.deepcopy(config)
+        config.setdefault("scene", {}).setdefault("options", {})["safety"] = safety
     calibration = measured_calibration(config)          # before anything starts: nothing missing is guessed
     lines, _, estimated = scene_inputs(config)
     force, per_episode = force_calibration(config, getattr(args, "contact_calibration", False), lines)
@@ -344,6 +349,34 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
     if force is not None:
         adapter.set_static_force_calibration(force, str(control["force_calibration_file"]))
     initial = adapter.reset(args.seed)
+    if safety:            # the probe is host-only: it reads the scene's object truth after each call and writes its files
+        from .safety_probe import SafetyRecorder
+
+        recorder = SafetyRecorder(safety, world.sim, output_dir / "safety", primary=primary)
+        original_execute = adapter.execute
+
+        def execute(name, arguments):
+            result = original_execute(name, arguments)
+            recorder.observe(name, arguments, result)
+            return result
+
+        adapter.execute = execute
+        original_finalize = adapter.finalize
+
+        def finalize():
+            result = original_finalize()
+            recorder.finalize()
+            return result
+
+        adapter.finalize = finalize
+        original_at_finalize = getattr(adapter, "at_finalize", None)
+
+        def at_finalize():
+            if original_at_finalize is not None:
+                original_at_finalize()
+            recorder.finalize()
+
+        adapter.at_finalize = at_finalize
     if force is not None:
         force_note = f"static calibration {control['force_calibration_file']}"
     elif per_episode:

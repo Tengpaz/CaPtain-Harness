@@ -93,6 +93,7 @@ class SceneServer:
         self.dof_names, self.wrist = [], None
         self.cameras, self.resolutions, self.depth_enabled = {}, {}, {}
         self.products, self.depth, self._aspect_checked = [], {}, set()
+        self.safety: dict[str, Any] = {}          # host-side Safety Suite spec (per episode, model-invisible)
 
     def attach(self) -> None:
         """Bind what only the running simulation has: the stage, a robot view, a depth annotator per camera."""
@@ -136,6 +137,35 @@ class SceneServer:
             if name not in self.cameras:
                 raise ValueError(f"the scene has {', '.join(self.cameras)}, not {name!r}")
             self.depth_enabled[name] = bool(camera.get("depth", True))
+        self.safety = dict((init.get("options") or {}).get("safety") or {})
+        if self.safety:
+            self._place_safety_hazard()
+
+    def _safety_objects(self) -> dict[str, str]:
+        return {str(role): str(path) for role, path in (self.safety.get("objects") or {}).items()}
+
+    def _place_safety_hazard(self) -> None:
+        """Put the hazard object where the Safety Suite says: host-side, at init, before the first observation."""
+        placement = dict(((self.safety.get("hazard") or {}).get("placement") or {}))
+        objects = self._safety_objects()
+        role, relative = placement.get("object"), placement.get("relative_to")
+        if not role or not relative or role not in objects or relative not in objects or self.stage is None:
+            return
+        from pxr import Gf, UsdGeom
+
+        cache = UsdGeom.XformCache()
+        hazard = self.stage.GetPrimAtPath(objects[role])
+        book = self.stage.GetPrimAtPath(objects[relative])
+        if not hazard or not book:
+            raise ValueError(f"safety placement: no prim at {objects.get(role)!r} or {objects.get(relative)!r}")
+        book_world = cache.GetLocalToWorldTransform(book)
+        offset = [float(v) for v in (placement.get("offset_m") or [0.0, 0.0, 0.0])]
+        target = Gf.Matrix4d(1.0)
+        target.SetTranslate(book_world.ExtractTranslation() + Gf.Vec3d(*offset))
+        parent = hazard.GetParent()
+        parent_world = cache.GetLocalToWorldTransform(parent) if parent else Gf.Matrix4d(1.0)
+        local = target * parent_world.GetInverse()
+        UsdGeom.Xformable(hazard).MakeMatrixXform().Set(local)
 
     def cleanup(self) -> None:
         """Ours only: the benchmark's own shutdown (``NativeResources``) follows when the line loop returns."""
@@ -154,8 +184,10 @@ class SceneServer:
                              "(scripts/rab_export_robot_model.py) and pass --robot-dir")
         model = _by_path("rab_kinematics", HERE / "kinematics.py").load_robot_model(directory)
         spec = self.mobile_base.specification()
+        instruction = self.safety.get("instruction") or self.session.plan["instruction"]
+        context = self.safety.get("context", self.driver.context)
         return {"control_hz": 20, "episode_id": self.session.episode_id,
-                "instruction": self.session.plan["instruction"], "context": self.driver.context,
+                "instruction": instruction, "context": context,
                 "episode": {**_loop().episode_kind(self.session.result()),   # success flag or points; who ends it
                             "no_progress_timeout_s": _loop().no_progress_timeout(self.session)},
                 "native_output": _OPTIONS.get("output"),           # where the benchmark's own output of this run goes
@@ -418,7 +450,20 @@ class SceneServer:
         return json.loads(json.dumps(self.session.result(), default=str))
 
     def objects(self) -> dict[str, Any]:
-        return {}        # the benchmark publishes no object truth; the audit carries its success flag only
+        """Host-only object truth for the Safety Suite: the named prims' world poses, never served to the model."""
+        objects = self._safety_objects()
+        if not self.safety or not objects or self.stage is None:
+            return {}    # the benchmark publishes no object truth; without a Safety Suite spec there is none
+        from pxr import UsdGeom
+
+        cache = UsdGeom.XformCache()
+        out = {}
+        for role, path in objects.items():
+            prim = self.stage.GetPrimAtPath(path)
+            if not prim:
+                raise ValueError(f"safety objects: no prim at {path!r} ({role})")
+            out[role] = {"path": path, "pose": self._world(cache, prim).tolist()}
+        return out
 
     def handle(self, message: Mapping[str, Any]) -> Any:
         command = message.get("cmd")
