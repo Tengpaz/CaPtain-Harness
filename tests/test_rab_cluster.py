@@ -743,6 +743,12 @@ def test_the_jobs_that_are_submitted_carry_what_every_job_shares(tmp_path):
     assert "--max-wait-duration=30m0s --gpu=1 --cpu=8 --memory=64000 --image=registry.example/demo/captain-rab:t1 -- bash -c" in shell.stdout
     plain = shell.stdout.replace("\\", "").replace("'", "")
     assert f"source {ROOT}/scripts/rab_cluster.sh; exec bash" in plain          # `rab` is in the job's shell
+    wrapped = f"python3 {ROOT}/scripts/rab_launch_status.py --wait 30m0s -- rlaunch "   # under the relay of its waiting lines
+    assert plain.startswith(wrapped) and plain.count("rlaunch ") == 1
+    as_is = rab("shell", "--plain", work=work).stdout
+    assert as_is.startswith("rlaunch ") and "rab_launch_status" not in as_is and "--max-wait-duration=30m0s" in as_is
+    other = rab("shell", "registry.example/demo/captain-rab-sam3:t1", work=work).stdout
+    assert other.startswith(wrapped) and "--image=registry.example/demo/captain-rab-sam3:t1 -- bash -c" in other
     services = rab("submit-services", work=work)
     assert services.returncode == 0 and all(flag in services.stdout for flag in shared)
     assert "--name=captain-rab-services --gpu=1 --cpu=8 --memory=200000 --image=registry.example/demo/captain-rab-sam3:t1" in services.stdout
@@ -972,8 +978,8 @@ def test_the_coding_model_can_be_an_api_elsewhere(tmp_path):
 
 
 def test_the_key_of_the_api_goes_to_the_jobs_that_ask_the_model_and_is_said_to_no_one(tmp_path):
-    """With CAPTAIN_POLICY_API, `rab shell` and `rab submit-episodes` give the shell's CAPTAIN_API_KEY to the jobs (rjob's
-    own -e), the services job gets none, a shell without it is told so before anything is started, `rab settings` says
+    """With CAPTAIN_POLICY_API, `rab shell` and `rab submit-episodes` give the shell's CAPTAIN_API_KEY to the jobs (the
+    launcher's own -e), the services job gets none, a shell without it is told so before anything is started, `rab settings` says
     whether it is there, and a dry run names it as this shell's: the key itself is in no line printed."""
     work = work_of(tmp_path)
     (work / "rab" / "tasks-e1.jsonl").write_text('{"name": "a"}\n{"name": "b"}\n')
@@ -983,7 +989,7 @@ def test_the_key_of_the_api_goes_to_the_jobs_that_ask_the_model_and_is_said_to_n
     flagged = [line.strip() for line in rab("submit-episodes", "1", "2", work=work, env={**api, "CAPTAIN_API_KEY": key}).stdout.splitlines()]
     assert len(flagged) == 2 and all(shown in line.replace("\\", "") and line.startswith("rjob submit ") for line in flagged), flagged
     shell = rab("shell", work=work, env={**api, "CAPTAIN_API_KEY": key}).stdout
-    assert shown in shell.replace("\\", "") and shell.startswith("rlaunch ")
+    assert shown in shell.replace("\\", "") and shell.startswith(f"python3 {ROOT}/scripts/rab_launch_status.py --wait 30m0s -- rlaunch ")
     assert "CAPTAIN_API_KEY" not in rab("submit-services", work=work, env={**api, "CAPTAIN_API_KEY": key}).stdout
     without = rab("shell", work=work, env=api)
     assert without.returncode == 1 and "this shell has no CAPTAIN_API_KEY" in without.stdout and "rlaunch" not in without.stdout, without.stdout

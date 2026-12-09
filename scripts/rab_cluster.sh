@@ -33,7 +33,8 @@
 # CAPTAIN_POLICY_API=1 in env.sh: the coding model is an OpenAI-compatible API elsewhere (POLICY_URL and POLICY_MODEL name
 # it there), so CaPtain-4B is neither fetched nor served, and the services job serves the two perception services only.
 # The API's key is written nowhere. It is CAPTAIN_API_KEY in the environment of the shell that submits, and `rab shell` and
-# `rab submit-episodes` give it, with rjob's own -e, to the jobs that ask the model alone (so it is in their description).
+# `rab submit-episodes` give it, with the launcher's own -e (rlaunch's, rjob's), to the jobs that ask the model alone
+# (so it is in their description).
 CAPTAIN_HARNESS=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 export CAPTAIN_HARNESS
 CAPTAIN_WORK=${CAPTAIN_WORK:-$(dirname "$CAPTAIN_HARNESS")}
@@ -464,21 +465,29 @@ rab_restore_count() {    # <list> <launch dir> <tasks>: one line of what is rest
   echo "rab: ${#restored[@]} of $((${#restored[@]} + ${#failed[@]})) instances restored into $2; $3 has $(grep -c . "$3") with a launch file in this runtime${failed[@]+; not restored: ${failed[*]}}"
   [ ${#failed[@]} -eq 0 ]
 }
+rab_launch_flags() {     # what else rlaunch is given for a job of one GPU: of the image named, else of the episode jobs'
+  printf '%s\n' --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" --memory="${CAPTAIN_JOB_MEMORY:-64000}" "--image=${1:-$CAPTAIN_IMAGE}"
+}
 rab_step_shell() {
+  local plain=
+  case "${1:-}" in --plain) plain=1; shift ;; esac             # the launcher as it is, with every line of its waiting
   rab_flags rab_ask_flags || return $?
   local flags=("${RAB_FLAGS[@]}")
-  rab_run rlaunch "${flags[@]}" --max-wait-duration="${CAPTAIN_PULL_WAIT:-30m0s}" --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" \
-    --memory="${CAPTAIN_JOB_MEMORY:-64000}" "--image=${1:-$CAPTAIN_IMAGE}" \
-    -- bash -c "source '$CAPTAIN_HARNESS/scripts/rab_cluster.sh'; exec bash"
+  rab_flags rab_launch_flags "$@" || return $?
+  local launch=(rlaunch "${flags[@]}" --max-wait-duration="${CAPTAIN_PULL_WAIT:-30m0s}" "${RAB_FLAGS[@]}" \
+    -- bash -c "source '$CAPTAIN_HARNESS/scripts/rab_cluster.sh'; exec bash")
+  if [ -n "$plain" ]; then rab_run "${launch[@]}"; return $?; fi
+  [ -n "${RAB_DRY_RUN:-}" ] || echo "rab: a job of one GPU is asked for. It starts once the quota group and a node have one to spare, and this terminal is joined to it then. Until then the launcher's lines are printed once each, with what they mean, and one line says how long the job has been waited for and where it is (at most ${CAPTAIN_PULL_WAIT:-30m0s}; Ctrl-C gives it up; rab predict says what the quota group has; rab shell --plain is the launcher's own output, as it is)."
+  rab_run python3 "$CAPTAIN_HARNESS/scripts/rab_launch_status.py" --wait "${CAPTAIN_PULL_WAIT:-30m0s}" -- "${launch[@]}"
 }
 rab_step_predict() {     # what the platform says of a job like rab shell's, asked without starting one: whether quota and a node are there
   rab_flags rab_submit_flags || return $?                           # nothing is started: no key is asked for
-  local extra=()
+  local flags=("${RAB_FLAGS[@]}") extra=()
   if [ -z "${RAB_DRY_RUN:-}" ] && rlaunch --help 2>&1 | grep -q -e '--precise'; then
-    extra=(--precise --withhold)                                     # the ledger of the quota group, and the tasks waiting in it
+    extra=(--precise --withhold)                                     # by the quota group's real remainder, less what the tasks waiting hold; and that total, the tasks unlisted
   fi
-  rab_run rlaunch "${RAB_FLAGS[@]}" --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" --memory="${CAPTAIN_JOB_MEMORY:-64000}" \
-    "--image=${1:-$CAPTAIN_IMAGE}" --predict-only ${extra[@]+"${extra[@]}"}
+  rab_flags rab_launch_flags "$@" || return $?
+  rab_run rlaunch "${flags[@]}" "${RAB_FLAGS[@]}" --predict-only ${extra[@]+"${extra[@]}"}
 }
 rab_step_submit_services() {
   local name="${CAPTAIN_JOB_PREFIX}services"

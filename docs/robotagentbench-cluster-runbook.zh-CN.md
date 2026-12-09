@@ -75,7 +75,9 @@ rab shell          # 一个单 GPU 的调试作业，它的 shell 里已经有 `
 rab check          # GPU、Vulkan、agent 的沙箱、各个解释器、Isaac Sim 渲染、功率
 ```
 
-作业找不到配额或节点时会在队列里等，等到有了才启动：`rab shell` 最多等 `CAPTAIN_PULL_WAIT`（30 分钟），超过后 rlaunch 就放弃。`rab predict` 事先告诉你有没有——第一次实跑的那个池子里，配额组的 60 张 GPU 有 68 张被占用，其中 11 张是排队中的任务预扣的——在 launcher 支持 `--predict-only` 的子选项时，还会给出配额组的账本和其中排队的任务。`rab shell` 在等待时打出的第一行 `fail to query worker … not found` 是刚创建那一刻的查询，不是等待的原因。在公共 GPU 池的配额组里，CPU 和内存按 GPU 档位定，`CAPTAIN_JOB_CPU` 和内存设置不起作用（那里 1 张 GPU 对应 20 核和 220 GiB）。
+作业找不到配额或节点时会在队列里等，等到有了才启动：`rab shell` 最多等 `CAPTAIN_PULL_WAIT`（30 分钟），超过后 rlaunch 就放弃。`rab predict` 事先告诉你有没有——第一次实跑的那个池子里，配额组的 60 张 GPU 有 68 张被占用，其中 11 张是排队中的任务预扣的——在 launcher 支持 `--predict-only` 的子选项时，还会按配额组的真实余量来算（扣掉排队中的任务已经占住的），并打印这些任务占住的合计。在公共 GPU 池的配额组里，CPU 和内存按 GPU 档位定，`CAPTAIN_JOB_CPU` 和内存设置不起作用（那里 1 张 GPU 对应 20 核和 220 GiB）。
+
+等待期间，`rab shell` 不重复 launcher 的话：它的每一行只打印一次（只有数字不同的行算同一行），意思不在字面上的那一行，下面跟一行 `rab:` 说明它的意思（这些意思取自平台手册的《rlaunch：看懂报错信息》），另有一行原地重绘：作业等了多久、上限是多久、现在在哪里——排队中（配额组或资源池里没有空闲的 GPU）还是启动中（节点正在拉取镜像）——，每五秒按作业名向平台读一次。Ctrl-C 放弃这个作业；`rab shell --plain` 是 launcher 原样的输出。以带密钥、令牌之类名字交给 launcher 的值从不打印。这一层中继 `scripts/rab_launch_status.py` 在 `tests/test_rab_launch_status.py` 里是对着 launcher 的替身测的，还没有对着真的 launcher 测过：真的 launcher 有哪一行它读得不好，就补在那里。
 
 每一项检查都以 PASS 结束（WARN 的细节在 `runs/node-check/report.json`；FAIL 会指出节点缺什么）。接着是第一个场景、手和手腕：
 
