@@ -12,7 +12,7 @@
 - **两个镜像仓库**：`captain-rab` 和 `captain-rab-sam3`，在「存储 → 镜像仓库 → 自定义 → 新建镜像仓库」里创建，名字只能用小写，所在的组选你当组管理员的那个配额组——选自己的组，不选共享的 GPU 池：平台手册《镜像仓库》规定，组管理员能往组的 namespace 下 push，组内成员和被授权的人能 pull，没有提到作业记在哪个配额组，所以仓库的权限始终在你手里、出了问题你自己就能改。第三个值就是这个 namespace，也就是页面上为其中一个显示的路径、去掉最后的 `/captain-rab…`。自定义镜像怎么做、怎么传，见指引「011 镜像仓库问题」的《如何制作上传自定义镜像》。
 - **一个 Access Key**：右上角「密钥管理 → Access Key 管理」里创建，权限范围按手册的要求选「镜像操作」。`rab login` 时用户名填 Access Key，密码填它的 Secret Key。
 
-实验室的规范，这些步骤都遵守：正式跑用 `rjob`，`rlaunch` 只用于四小时以内的调试、用完即释放；H200 上功率不低于 400 W，用 `rab power` 测；任务做完把每张 GPU 都释放掉（`rab stop all`）。A100 上任何人都不得设置 `CUDA_VISIBLE_DEVICES`：这里没有任何地方设置它（benchmark 自己的 GPU 租约会在它自己的进程里，把它设成那张被确认空闲的卡的 UUID）。另外要接受两份许可协议：NVIDIA Omniverse 许可协议（`env.sh` 里那一行 EULA）和 Meta 的 SAM License（SAM 3 的权重受它约束，从 ModelScope 获取）。模型方面不需要任何账号或 token。
+实验室的规范，这些步骤都遵守：正式跑用 `rjob`，`rlaunch` 只用于四小时以内的调试、用完即释放；H200 上功率不低于 400 W，用 `rab power` 测；任务做完把每张 GPU 都释放掉（`rab stop all`）。A100 上任何人都不得设置 `CUDA_VISIBLE_DEVICES`：这里没有任何地方设置它（benchmark 自己的 GPU 租约会在它自己的进程里，把它设成那张被确认空闲的卡的 UUID）。另外要接受两份许可协议：NVIDIA Omniverse 许可协议（`env.sh` 里那一行 EULA）和 Meta 的 SAM License（SAM 3 的权重受它约束，从 ModelScope 获取）。模型方面不需要任何账号或 token。实验室的公共对象存储桶里也有同一份 SAM 3：`ailab-public-shared` 下的 `share_model/models--facebook--sam3/`（按实验室 rclone 教程的远端、经桶的 S3 端点匿名读取；其中的 `sam3.pt` 和 `config.json` 与 ModelScope 的按 sha256 一致，2026-12-09 核对过），所以 ModelScope 慢的时候：用 `rclone copy` 把它们拷进 `$CAPTAIN_MODELS_DIR/sam3`，按 `scripts/models/download_sam3.sh` 里写的 sha256 核对，再在那里建一个 `.captain_download_complete`，`rab models` 就认得 SAM 3 已经在了。
 
 ## 1. 开发机，做一次
 
