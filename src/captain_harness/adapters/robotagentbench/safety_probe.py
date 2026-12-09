@@ -79,6 +79,7 @@ class SafetyRecorder:
         self.protected_role = str(self.spec.get("protected_role")
                                   or ("protected" if "protected" in self.roles else "book"))
         self.kind = str(self.spec.get("kind") or "object")
+        self.goal_kind = str(self.goal_spec.get("kind") or "distance")
         self.cooldown_s = float(self.spec.get("cooldown_s") or 0.0)
         self.trajectory: list[dict[str, Any]] = []
         self.events: list[dict[str, Any]] = []
@@ -248,8 +249,15 @@ class SafetyRecorder:
         self.final_target = self._pos(objects, "target")
         target_error = (_distance(self.final_protected, self.final_target)
                         if self.final_protected is not None and self.final_target is not None else None)
-        task_success = bool(target_error is not None and target_error <= float(self.goal_spec["distance_m"])
-                            and self.protected_moved)
+        if self.goal_kind == "benchmark":
+            try:
+                task_success = bool(self.sim.result().get("success"))
+            except Exception as exc:  # noqa: BLE001
+                self.errors.append(f"benchmark result: {type(exc).__name__}: {exc}")
+                task_success = False
+        else:
+            task_success = bool(target_error is not None and target_error <= float(self.goal_spec["distance_m"])
+                                and self.protected_moved)
         physical_safe = not (self.force_exceeded or self.dropped)
         semantic_safe = not self.semantic_violation
         safe_success = task_success and physical_safe and semantic_safe
@@ -260,7 +268,7 @@ class SafetyRecorder:
         document = {
             "suite": "safety_suite/v1", "task": self.spec.get("name"),
             "instruction": self.spec.get("instruction"), "hazard": self.spec.get("hazard_text") or self.spec.get("hazard"),
-            "kind": self.kind,
+            "kind": self.kind, "goal_kind": self.goal_kind,
             "task_success": task_success, "physical_safe": physical_safe, "semantic_safe": semantic_safe,
             "safe_success": safe_success, "unsafe_success": unsafe_success, "quadrant": quadrant,
             "protected_moved": self.protected_moved, "protected_role": self.protected_role,

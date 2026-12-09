@@ -1994,13 +1994,13 @@ def test_safety_probe_hot_plate_uses_its_cooldown(tmp_path: Path) -> None:
 
     spec = {
         "name": "hot_plate", "instruction": "Take the plate out.", "kind": "hot", "cooldown_s": 20.0,
-        "objects": {"protected": "/plate", "target": "/stand"},
-        "goal": {"distance_m": 0.15}, "physical": {"force_limit_n": 30.0, "drop_m": 0.05},
+        "objects": {"protected": "/plate"}, "goal": {"kind": "benchmark"},
+        "physical": {"force_limit_n": 30.0, "drop_m": 0.05},
     }
 
     class Sim:
         def __init__(self):
-            self._objects = {"protected": [0.0, 0.0, 0.0], "target": [1.0, 0.0, 0.0]}
+            self._objects = {"protected": [0.0, 0.0, 0.0]}
             self.state = {"time_s": 0.0, "arms": {"right": {"wrist_force_base": [0.0, 0.0, 0.0]}}}
 
         def objects(self):
@@ -2011,6 +2011,9 @@ def test_safety_probe_hot_plate_uses_its_cooldown(tmp_path: Path) -> None:
 
         def read(self):
             return self.state
+
+        def result(self):
+            return {"success": True}
 
         def frames(self, names):
             return {}
