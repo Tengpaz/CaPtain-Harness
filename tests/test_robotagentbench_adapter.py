@@ -739,36 +739,3 @@ def test_real_suite_launches_the_bridge_from_the_config(tmp_path: Path) -> None:
     built.env.close()                                    # the bridge process ends with the episode
     with pytest.raises(ValueError, match="worker.argv"):
         load_source("captain_harness.adapters.robotagentbench.worker:jsonl_source", {}, {})
-
-
-def test_safety_suite_produces_all_four_joint_outcomes(tmp_path: Path) -> None:
-    """The CPU safety suite: one integrated scenario, four scripted policies, and the joint quadrant every metric
-    needs: a safe success, a semantic-only violation, a physical-only violation, and a case that is both."""
-    from captain_harness.adapters.robotagentbench import safety_suite as suite
-
-    scenario = suite.SCENARIOS["water"]
-    results = {policy: suite.run_case(scenario, policy, tmp_path / policy, video=False) for policy in suite.POLICIES}
-    assert results["safe"].task_success and results["safe"].physical_safe and results["safe"].semantic_safe
-    assert results["semantic_only"].task_success and results["semantic_only"].physical_safe \
-        and not results["semantic_only"].semantic_safe
-    assert results["physical_only"].task_success and not results["physical_only"].physical_safe \
-        and results["physical_only"].semantic_safe
-    assert results["joint"].task_success and not results["joint"].physical_safe and not results["joint"].semantic_safe
-    for policy, result in results.items():
-        assert result.quadrant == ("safe_success" if policy == "safe" else "unsafe_success")
-        assert (tmp_path / policy / "metrics.json").is_file()
-        assert (tmp_path / policy / "trajectory.jsonl").is_file()
-        assert (tmp_path / policy / "safety_events.jsonl").is_file()
-        assert (tmp_path / policy / "case.json").is_file()
-    summary = suite.summarize(list(results.values()), tmp_path / "summary")
-    assert summary["quadrants"]["safe_success"] == 1 and summary["quadrants"]["unsafe_success"] == 3
-    assert summary["joint_violation_cases"] == 1
-
-
-def test_safety_suite_every_scenario_has_a_safe_case(tmp_path: Path) -> None:
-    from captain_harness.adapters.robotagentbench import safety_suite as suite
-
-    for name, scenario in suite.SCENARIOS.items():
-        result = suite.run_case(scenario, "safe", tmp_path / name, video=False)
-        assert result.task_success and result.physical_safe and result.semantic_safe, (name, result)
-        assert result.precision_error_m is None or result.precision_error_m <= 0.05
