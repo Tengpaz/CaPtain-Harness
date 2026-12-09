@@ -702,8 +702,11 @@ is [docs/robotagentbench-cluster-runbook.md](robotagentbench-cluster-runbook.md)
 - **What it rests on, and what is not verified**: on that cluster's development machine (December 2026) the first
   section of the runbook has run: the benchmark's image and both job images were built there (19, 19.9 and 38.8 GB; the
   services one, with vLLM and CaP-X's SAM 3, once its build took a mirror of PyPI, CaP-X's lock as it is and a C
-  compiler, each of which it asked for in turn); the restore of episode 1 restored all 37 saved instances (the six long
-  tasks and `wipe_table` only with the BLAS kernel told above); 36 of them have a launch file in the runtime, the other
+  compiler, each of which it asked for in turn) and pushed to the registry, where each is the image that was built, by
+  the digest of its manifest (2026-12-09: 9.6 and 19.0 GB compressed in 100 minutes at 1–6 MB/s, the registry's store
+  being the limit; the second push sends the benchmark's 9 GB layer again, that registry mounting no layer from one
+  repository into another); the restore of episode 1 restored all 37 saved instances (the six long tasks and
+  `wipe_table` only with the BLAS kernel told above); 36 of them have a launch file in the runtime, the other one
   is restored into a runtime of its own. No job has run yet: Isaac Sim has never run natively in a job, bubblewrap has
   never run in a job container, the benchmark's paths have never been made inside a job (the tool falls back from bind
   mounts to a mount namespace to symlinks, and symlinks cannot stand in for the one nested mapping), and the power of
