@@ -74,6 +74,10 @@ def main(argv=None) -> int:
     parser.add_argument("--usd", required=True, help="its omni.usd.libs directory, as the benchmark's sdk_paths names it")
     parser.add_argument("--physx", required=True, help="its omni.usd.schema.physx directory")
     parser.add_argument("--steps", type=int, default=8, help="pipeline steps to run before the image is read")
+    parser.add_argument("--kit-arg", action="append", default=[], metavar="/setting=value",
+                        help="one of Kit's own command-line settings for its start (repeatable); scripts/rab_render_debug.py "
+                             "tries starts with")
+    parser.add_argument("--label", default="", help="what this start is called in the result")
     args = parser.parse_args(argv)
     # The same order as the benchmark's handoff: -S left the site out, so it goes in first, by hand.
     sys.path[:0] = [args.usd, args.physx, args.site]
@@ -81,7 +85,7 @@ def main(argv=None) -> int:
     out = Path(args.out).resolve()
     frames = out / "frames"
     frames.mkdir(parents=True, exist_ok=True)
-    result: dict = {"ok": False}
+    result: dict = {"ok": False, "label": args.label, "kit_args": list(args.kit_arg)}
     started = time.monotonic()
     app = None
     try:
@@ -92,7 +96,7 @@ def main(argv=None) -> int:
             result["driver_library"] = f"libcuda.so.1 does not load ({exc})"
         from isaacsim import SimulationApp
 
-        app = SimulationApp({"headless": True})
+        app = SimulationApp({"headless": True, "extra_args": list(args.kit_arg)})
         result["startup_s"] = round(time.monotonic() - started, 1)
 
         import omni.replicator.core as rep

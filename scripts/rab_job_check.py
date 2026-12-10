@@ -49,6 +49,7 @@ import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Callable, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -696,6 +697,34 @@ def render_environment(found: dict, out: Path) -> dict[str, str]:
     return env
 
 
+def run_render_probe(paths: dict[str, str], found: dict, directory: Path, timeout: int, *,
+                     kit_args: Sequence[str] = (), env_extra: Mapping[str, str] | None = None,
+                     wrapper: Callable[[list[str]], list[str]] | None = None) -> tuple[int | None, str, float]:
+    """Isaac Sim's render probe once, started as the benchmark's own handoff starts its worker: its exit code (None when
+    it was given up on), what it printed, and the seconds it took. ``kit_args`` are Kit's own settings for its start and
+    ``env_extra`` what else its process is given (scripts/rab_render_debug.py tries starts with them; ``wrapper`` is
+    how it puts the probe's command into a mount namespace)."""
+    command = [paths["benchmark"], "-I", "-S", "-B", "-u", str(ROOT / "scripts" / "rab_isaac_render.py"),
+               "--out", str(directory), "--site", found["site"], "--usd", found["usd"], "--physx", found["physx"]]
+    for argument in kit_args:
+        command += ["--kit-arg", argument]
+    if wrapper is not None:
+        command = wrapper(command)
+    directory.mkdir(parents=True, exist_ok=True)
+    env = render_environment(found, directory)
+    env.update(env_extra or {})
+    started = time.monotonic()
+    with (directory / "render.log").open("w", encoding="utf-8") as handle:
+        process = subprocess.Popen(command, env=env, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            code = None
+    return code, (directory / "render.log").read_text(encoding="utf-8", errors="replace"), time.monotonic() - started
+
+
 def check_render(report: Report, paths: dict[str, str], found: dict | None, smi: str | None, args: argparse.Namespace) -> None:
     check = Check("render")
     if found is None:
@@ -705,27 +734,14 @@ def check_render(report: Report, paths: dict[str, str], found: dict | None, smi:
         check.summary = "OMNI_KIT_ACCEPT_EULA is not YES: NVIDIA's license is accepted in the job's environment, as the benchmark's own README asks"
     else:
         directory = report.out / "render"
-        directory.mkdir(parents=True, exist_ok=True)
-        site, usd, physx = found["site"], found["usd"], found["physx"]
-        command = [paths["benchmark"], "-I", "-S", "-B", "-u", str(ROOT / "scripts" / "rab_isaac_render.py"),
-                   "--out", str(directory), "--site", site, "--usd", usd, "--physx", physx]
         power = PowerLog(directory, smi, args.interval, args.min_watts) if smi else None
         if power:
             power.start()
-        started = time.monotonic()
-        try:
-            with (directory / "render.log").open("w", encoding="utf-8") as handle:
-                process = subprocess.Popen(command, env=render_environment(found, directory), stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
-                code = process.wait(timeout=args.render_timeout)
-            text = (directory / "render.log").read_text(encoding="utf-8", errors="replace")
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            code, text = None, (directory / "render.log").read_text(encoding="utf-8", errors="replace")
+        code, text, seconds = run_render_probe(paths, found, directory, args.render_timeout)
         if power:
             measured = power.stop()
             check.details["power"] = {"summary": measured.summary, **measured.details}
-        check.details.update(exit=code, seconds=round(time.monotonic() - started, 1), log=str(directory / "render.log"))
+        check.details.update(exit=code, seconds=round(seconds, 1), log=str(directory / "render.log"))
         result = json_line(text, "RENDER_RESULT")
         if result is None:
             check.status, check.summary = "FAIL", (f"Isaac Sim did not finish within {args.render_timeout} s; " if code is None else f"Isaac Sim exited {code} without a result; ") + tail(text, 300)
