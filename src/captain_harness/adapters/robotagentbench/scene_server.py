@@ -32,11 +32,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import importlib.util
 import io
 import json
 import math
 import os
+import shutil
+import socket
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -44,6 +47,9 @@ from typing import Any, Mapping, Sequence
 HERE = Path(__file__).resolve().parent
 HANDOFF_MARKER = "ROBOTAGENTBENCH_MODEL_EXAMPLE_NATIVE_HANDOFF"
 ROBOT_DIR_ENV = "CAPTAIN_SCENE_ROBOT_DIR"
+RUN_PREFIX = "capx-native-"      # the name of every output of this server (scene.NATIVE_OUTPUT_PREFIX, for the harness)
+RUN_LOCKS = "capx-runs"           # below the benchmark's lock root: one lock file for each run of this server
+_RUN_LOCK = None                  # this process's run lock, held until the process ends
 BASE_LINK = "/World/Robot/base_link"
 # the benchmark's own finger-pad meshes (its grasp evidence and its pad-contact reader use the same links)
 PAD_MESH = "/World/Robot/gripper_{side}_{part}_link4/collisions/{part}_link4/mesh"
@@ -593,7 +599,89 @@ def _native_output(runtime: Path, launch: Path) -> Path:
 
     _, source, _ = configured(runtime)
     owner = output_root(source, json.loads(launch.read_text(encoding="utf-8")))
-    return owner / f"capx-native-{uuid4().hex[:12]}"
+    return owner / f"{RUN_PREFIX}{uuid4().hex[:12]}"
+
+
+def prune_run_cache(run) -> int:
+    """The simulator's caches of a run whose process has ended; returns the bytes removed.
+
+    The benchmark's GPU lease names ``<run>/cache`` the cache home (``XDG_CACHE_HOME``): decoded textures, cooked meshes,
+    CUDA kernels. Every run regenerates them in its own fresh output, about 1.1 GB on the first full episodes, and nothing
+    reads them once its process has gone. Left there, they filled the box's 26 GB runtime disk on 2026-12-10, and the
+    episodes after the third failed to start with "No space left on device". The run's other files stay: the benchmark's
+    report, its own frames, its log. Only a run directory of this server is touched, never a link."""
+    run = Path(run)
+    cache = run / "cache"
+    if (not run.name.startswith(RUN_PREFIX) or run.is_symlink() or not run.is_dir()
+            or cache.is_symlink() or not cache.is_dir()):
+        return 0
+    size = 0
+    for root, _directories, files in os.walk(cache):
+        for name in files:
+            path = Path(root, name)
+            if not path.is_symlink():
+                size += path.lstat().st_size
+    shutil.rmtree(cache)
+    return size
+
+
+def _sweep_run(lock: Path) -> None:
+    """One run lock file of this host. A run that still holds it is alive and keeps everything; one whose process is
+    gone has its caches pruned, and its lock file removed. A lock file that says nothing sensible is left where it is."""
+    descriptor = -1
+    try:
+        descriptor = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return                                      # held, or no locks here: the run is taken for alive
+        with os.fdopen(descriptor, "r+", encoding="utf-8") as handle:
+            descriptor = -1
+            handle.seek(0)
+            run = Path(json.loads(handle.read())["run"])
+            if run.is_absolute():
+                prune_run_cache(run)
+        lock.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001 - one lock file that cannot be read or removed
+        pass
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _claim_run(lock_root: Path, run: Path) -> None:
+    """Hold this run's lock for the life of the process, and prune the caches of this host's runs whose process is
+    gone (a harness killed before it closed its episode). The lock is a file below the benchmark's lock root, locked
+    with ``flock`` as the benchmark's own GPU lease is, and the kernel drops it when the process ends, however it
+    ended. Only this host's lock files are swept: on a shared volume another host's ``flock`` need not be visible
+    here, and its runs are alive. Best effort: nothing here stops an episode."""
+    global _RUN_LOCK
+    host = socket.gethostname().split(".")[0]
+    locks = Path(lock_root) / RUN_LOCKS
+    try:
+        locks.mkdir(exist_ok=True)
+        for stale in sorted(locks.glob(f"{host}-{RUN_PREFIX}*.lock")):
+            _sweep_run(stale)
+    except Exception as exc:  # noqa: BLE001 - the runs that ended before are left as they are
+        sys.stderr.write(f"scene_server: the caches of earlier runs were not pruned ({type(exc).__name__}: {exc})\n")
+    try:
+        path = locks / f"{host}-{Path(run).name}.lock"
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(descriptor)
+            path.unlink(missing_ok=True)                # no lock is held: a file that said otherwise gets this run swept
+            raise
+        lock = os.fdopen(descriptor, "r+", encoding="utf-8")
+        lock.seek(0)
+        lock.truncate()
+        lock.write(json.dumps({"run": str(Path(run).resolve())}) + "\n")
+        lock.flush()
+        _RUN_LOCK = lock
+    except Exception as exc:  # noqa: BLE001 - bookkeeping of the caches is never a reason to refuse an episode
+        _RUN_LOCK = None
+        sys.stderr.write(f"scene_server: the caches of this run will not be pruned automatically ({type(exc).__name__}: {exc})\n")
 
 
 def _check_deployment(args) -> None:
@@ -707,6 +795,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.deployment is None or args.image_id is None:
             raise ValueError("--deployment and --image-id go together")
         _check_deployment(args)
+    _claim_run(args.lock_root, args.output)     # this run's caches are pruned once its process has gone
     import robotagentbench.runtime.action_host as action_host
 
     action_host.serve = scene_serve

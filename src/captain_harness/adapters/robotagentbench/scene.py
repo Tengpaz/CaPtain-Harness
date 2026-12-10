@@ -293,6 +293,21 @@ class RabScene:
             pass
         if self._process is not None:
             _await_exit(self._process)
+            self._prune_cache()
+
+    def _prune_cache(self) -> None:
+        """The simulator's caches of the run this episode's server wrote (about 1.1 GB): its process has exited, and the
+        next run regenerates its own. An operator-started server (`scene.connect`) is not this episode's to touch."""
+        from .scene_server import prune_run_cache
+
+        try:
+            freed = prune_run_cache(self.native_output or "")
+        except Exception as exc:  # noqa: BLE001 - the caches are left in place, and said
+            sys.stderr.write(f"robotagentbench scene: the caches of this run were left in place "
+                             f"({type(exc).__name__}: {exc})\n")
+            return
+        if freed:
+            sys.stderr.write(f"robotagentbench scene: removed {freed / 2 ** 30:.2f} GiB of simulator caches of this run\n")
 
 
 def keep_result(result_path: Path | None, stage: str, episode_id: str, result: Mapping[str, Any]) -> None:

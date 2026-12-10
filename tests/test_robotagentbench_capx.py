@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import time
 from pathlib import Path
 
@@ -330,6 +331,64 @@ def test_the_scene_server_refuses_an_init_for_another_launch() -> None:
         else:
             scene_server._OPTIONS["launch"] = saved
     assert scene_server._OPTIONS.get("launch") == saved
+
+
+def test_the_caches_of_a_finished_run_are_pruned_and_a_live_run_keeps_its_own(tmp_path: Path) -> None:
+    """Each scene run leaves about 1.1 GB of simulator caches in its output, on the benchmark's runtime disk (a run whose
+    process has ended lost nothing else: its report, frames and log stay). They go when its episode is closed, and
+    otherwise when the next run starts, told by a lock the kernel drops when the process ends. A run that is alive, a
+    directory that is not a run of this server, and another host's runs keep theirs."""
+    import socket
+
+    from captain_harness.adapters.robotagentbench import scene_server
+
+    def run(name: str) -> Path:
+        directory = tmp_path / "model_runs" / name
+        (directory / "cache" / "ov").mkdir(parents=True)
+        (directory / "cache" / "ov" / "texture.ovtex.0").write_bytes(b"x" * 4096)
+        (directory / "native_report.json").write_text("{}")
+        return directory
+
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    host = socket.gethostname().split(".")[0]
+    live = run("capx-native-live")
+    scene_server._claim_run(locks, live)
+    held = scene_server._RUN_LOCK                 # stays referenced: the first run is alive while the others start
+    try:
+        assert held is not None
+        elsewhere = run("capx-native-elsewhere")
+        (locks / "capx-runs" / f"otherhost-{elsewhere.name}.lock").write_text(json.dumps({"run": str(elsewhere)}))
+        second = run("capx-native-second")
+        scene_server._claim_run(locks, second)
+        assert (live / "cache").is_dir()          # its lock is held
+        assert (elsewhere / "cache").is_dir()     # another host's run: not this host's to judge
+        held.close()                              # the first run's process ended without its episode being closed
+        third = run("capx-native-third")
+        scene_server._claim_run(locks, third)
+        assert not (live / "cache").exists() and (live / "native_report.json").is_file()
+        assert not (locks / "capx-runs" / f"{host}-{live.name}.lock").exists()
+        assert (elsewhere / "cache").is_dir() and (second / "cache").is_dir() and (third / "cache").is_dir()
+
+        unrelated = tmp_path / "model_runs" / "unrelated"
+        (unrelated / "cache").mkdir(parents=True)
+        (unrelated / "cache" / "kernel").write_bytes(b"y" * 100)
+        assert scene_server.prune_run_cache(unrelated) == 0           # not a run of this server
+        link = tmp_path / "model_runs" / "capx-native-link"
+        link.symlink_to(unrelated, target_is_directory=True)
+        assert scene_server.prune_run_cache(link) == 0 and (unrelated / "cache" / "kernel").is_file()
+        linked_cache = run("capx-native-linked-cache")
+        shutil.rmtree(linked_cache / "cache")
+        (linked_cache / "cache").symlink_to(unrelated / "cache", target_is_directory=True)
+        assert scene_server.prune_run_cache(linked_cache) == 0 and (unrelated / "cache" / "kernel").is_file()
+        size = sum(path.stat().st_size for path in (second / "cache").rglob("*") if path.is_file())
+        assert scene_server.prune_run_cache(second) == size
+        assert not (second / "cache").exists() and (second / "native_report.json").is_file()
+        assert scene_server.prune_run_cache(second) == 0               # nothing left to remove
+    finally:
+        if scene_server._RUN_LOCK is not None:
+            scene_server._RUN_LOCK.close()
+        scene_server._RUN_LOCK = None
 
 
 @pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its routing")
