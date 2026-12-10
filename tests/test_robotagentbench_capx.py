@@ -391,6 +391,39 @@ def test_the_caches_of_a_finished_run_are_pruned_and_a_live_run_keeps_its_own(tm
         scene_server._RUN_LOCK = None
 
 
+def test_the_simulator_waits_for_a_card_somebody_else_holds() -> None:
+    """The benchmark admits a GPU only when nobody else holds it. Where the card is shared with work that is not the
+    harness's, the client waits (CAPTAIN_WAIT_FREE_GPU) until nvidia-smi lists no process on it, and says so when the
+    wait runs out; without the variable it asks nothing."""
+    from captain_harness.adapters.robotagentbench import scene
+
+    readings = iter([" 4092004\n", "", ""])
+    waits, now = [], [0.0]
+
+    def run(argv, **keywords):
+        assert argv[0] == "nvidia-smi" and argv[-2:] == ["--query-compute-apps=pid", "--format=csv,noheader"]
+        assert argv[1:3] == ["--id", "0"] if "--id" in argv else len(argv) == 3
+        return subprocess.CompletedProcess(argv, 0, stdout=next(readings, ""))
+
+    assert scene.wait_free_gpu(0, 600, sleep=waits.append, clock=lambda: now[0], run=run)      # somebody's, then free
+    assert waits == [15]
+    assert scene.wait_free_gpu(None, 600, sleep=waits.append, clock=lambda: now[0], run=run)   # free at once
+    assert len(waits) == 1 and scene.wait_free_gpu(0, 0, run=lambda *a, **k: pytest.fail("asked"))
+
+    def failing(argv, **keywords):
+        return subprocess.CompletedProcess(argv, 1, stdout="")
+
+    assert not scene.wait_free_gpu(0, 60, sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+                                  clock=lambda: now[0], run=failing)                        # no reading: held, to the end
+    monkey = pytest.MonkeyPatch()
+    monkey.setenv("CAPTAIN_WAIT_FREE_GPU", "1")
+    monkey.setattr(scene, "wait_free_gpu", lambda index, seconds: False)
+    config = {"control": {"control_frequency_hz": 20}, "scene": {"launch_argv": [sys.executable, "-m", "no.such.module"]}}
+    with pytest.raises(RuntimeError, match="another process still holds the GPU after 1 s"):
+        scene.RabScene(config, {}, seed=0, log_path=None)
+    monkey.undo()
+
+
 def test_the_explored_map_rides_on_every_observation_when_asked(tmp_path: Path) -> None:
     """The benchmark's own explored map is part of its official policy observation. Where the backend config asks for
     it, every observation carries its picture as one more image (role ``map``) and its numbers as ``value["navigation"]``;

@@ -76,6 +76,36 @@ EPISODE_VARIABLES = {LAUNCH_ENV: "the episode's prepared launch (give the task a
 SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")   # as the benchmark's own client filters a worker's environment
 
 
+GPU_WAIT_ENV = "CAPTAIN_WAIT_FREE_GPU"   # seconds: where the card is shared with work that is not the harness's, the
+                                         # simulator is started once nobody else holds it [0: the benchmark's refusal stands]
+
+
+def wait_free_gpu(index: int | None, seconds: float, sleep=time.sleep, clock=time.monotonic, run=subprocess.run) -> bool:
+    """Whether no other process holds the GPU, waited for up to ``seconds``.
+
+    The benchmark admits a GPU only when nobody else holds it (more than 32 MiB in its memory, a kernel running).
+    Where the card is shared with work that is not the harness's, that refusal costs episodes: on the RTX 4090 box
+    (2026-12-11) another job took the card while an episode ran, and the six episodes queued after it each failed to
+    start in 26 s. ``nvidia-smi --query-compute-apps`` lists what holds the card; the simulator of a closed episode
+    is gone by then (the client waited for its exit), so a process listed is somebody else's. A reading that could not
+    be taken counts as held."""
+    if seconds <= 0:
+        return True
+    deadline = clock() + seconds
+    while True:
+        try:
+            done = run(["nvidia-smi", *(["--id", str(index)] if index is not None else []),
+                        "--query-compute-apps=pid", "--format=csv,noheader"], capture_output=True, text=True, timeout=30)
+            held = done.returncode != 0 or any(line.strip() for line in done.stdout.splitlines())
+        except (OSError, subprocess.TimeoutExpired):
+            held = True
+        if not held:
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(15)
+
+
 def _without_credentials(env: Mapping[str, str]) -> dict[str, str]:
     """The harness's environment without its credentials: they belong to the harness and the policy, never to the
     process that drives the robot, which here runs the benchmark's own code."""
@@ -194,6 +224,12 @@ class RabScene:
                     env.pop(name, None)
                 process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env)
                 return Pipe(process.stdout, process.stdin), process
+            wait = float(os.environ.get(GPU_WAIT_ENV) or 0)
+            if wait > 0:
+                asked = os.environ.get("ROBOTAGENTBENCH_GPU")     # the nvidia-smi index of this job's GPU, as rab_in_job sets it
+                if not wait_free_gpu(int(asked) if asked and asked.isdigit() else None, wait):
+                    raise RuntimeError(f"another process still holds the GPU after {wait:.0f} s ({GPU_WAIT_ENV}): the "
+                                       "benchmark admits a GPU only when nobody else does")
             process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env)
         stream = _await("127.0.0.1", port, process, log_path)
         _authenticate(stream, token)
