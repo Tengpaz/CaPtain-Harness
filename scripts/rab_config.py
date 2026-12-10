@@ -2,7 +2,7 @@
 """The backend config of one installation whose jobs are containers: rendered from the template, then completed.
 
     <any Python 3> scripts/rab_config.py --template configs/benchmarks/robotagentbench_g1_capx_job.json \
-        --config <config.json> [--from-smoke <report.json>] [--force-file <file>]
+        --config <config.json> [--from-smoke <report.json>] [--force-file <file>] [--navigation-map]
 
 `--config` is rendered from `--template` once, by eval/transfer/render_config.py, with the environment's values; a
 config that is there already is kept as it is. What is then set, in this order:
@@ -10,6 +10,9 @@ config that is there already is kept as it is. What is then set, in this order:
                  gripper.max_width_m and gripper.fingertip_depth_m go into `calibration`, which the episode builder
                  refuses to start without
   --force-file   control.force_calibration_file: what `rab_scene_smoke.py --calibrate` wrote, loaded by every episode
+  --navigation-map
+                 scene.options.navigation_map = true: with every observation the benchmark's own explored map, part of
+                 its official policy observation (capx_episode.attach_navigation_map); an addition of this backend
 The config is rewritten as JSON, atomically, and what was set is printed. `rab config` in scripts/rab_cluster.sh is
 this; nothing here imports the harness.
 """
@@ -95,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, required=True, help="the backend config of this installation")
     parser.add_argument("--from-smoke", type=Path, help="report.json of scripts/rab_scene_smoke.py")
     parser.add_argument("--force-file", type=Path, help="the static wrist-force calibration every episode is to load")
+    parser.add_argument("--navigation-map", action="store_true",
+                        help="give the agent the benchmark's explored map with every observation")
     args = parser.parse_args(argv)
     if not args.config.is_file() or args.config.stat().st_size == 0:
         subprocess.run([sys.executable, str(ROOT / "eval/transfer/render_config.py"), str(args.template), str(args.config)],
@@ -112,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.force_file is not None:
         document.setdefault("control", {})["force_calibration_file"] = str(force_file(args.force_file))
         print(f"control.force_calibration_file = {json.dumps(document['control']['force_calibration_file'])}")
+        changed = True
+    if args.navigation_map:
+        document.setdefault("scene", {}).setdefault("options", {})["navigation_map"] = True
+        print("scene.options.navigation_map = true     (the benchmark's explored map with every observation)")
         changed = True
     if changed:
         write(args.config, document)

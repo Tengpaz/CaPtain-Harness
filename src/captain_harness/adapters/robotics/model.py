@@ -121,7 +121,8 @@ class RobotCollisionModel:
         # joints above the arm that it hangs from and nobody commands here (a robot's trunk), at the position the
         # backend measured: set with every state, because nothing else in this model moves them. None on every backend
         # whose arm starts at the base.
-        self._fixed_qadr = np.asarray([m.jnt_qposadr[m.joint(name).id] for name in (fixed_joints or {})], int)
+        self._fixed_names = list(fixed_joints or {})
+        self._fixed_qadr = np.asarray([m.jnt_qposadr[m.joint(name).id] for name in self._fixed_names], int)
         self._fixed_values = np.asarray([float(value) for value in (fixed_joints or {}).values()], float)
         self.gripper = [m.joint(name).id for name in gripper_joints]
         self.limits = m.jnt_range[self.joints].copy()
@@ -323,6 +324,17 @@ class RobotCollisionModel:
 
     def _base(self):
         return (self.data.xpos[self.base_id], self.data.xmat[self.base_id].reshape(3, 3))
+
+    def set_fixed_joints(self, values: Mapping[str, float]) -> None:
+        """Move the joints above the arm that nothing commands in this model (a robot's trunk) to where the backend
+        measures them now: the joints of the construction, each at its last value where not given."""
+        if not self._fixed_names:
+            raise ValueError("this model's arm starts at the base: there are no joints above it to move")
+        unknown = [name for name in values if name not in self._fixed_names]
+        if unknown:
+            raise ValueError(f"not joints above this arm: {', '.join(unknown)}")
+        self._fixed_values = np.asarray([float(values.get(name, current)) for name, current in
+                                         zip(self._fixed_names, self._fixed_values)], float)
 
     def eef_pose(self, joints=None, aperture=1.):
         if joints is not None:

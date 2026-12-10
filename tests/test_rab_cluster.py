@@ -1031,6 +1031,8 @@ def test_the_config_is_rendered_once_and_completed_from_the_smoke_run(tmp_path):
     done = rab("config", "--from-smoke", str(runs / "smoke" / "report.json"), "--force-file", str(home / "force_calibration.json"),
                work=work, dry=False, env=given)
     assert done.returncode == 0 and json.loads(config.read_text())["control"]["force_calibration_file"] == str((home / "force_calibration.json").resolve())
+    mapped = rab("config", "--navigation-map", work=work, dry=False, env=given)
+    assert mapped.returncode == 0 and json.loads(config.read_text())["scene"]["options"]["navigation_map"] is True
 
 
 def test_the_config_script_refuses_what_it_cannot_read(tmp_path):

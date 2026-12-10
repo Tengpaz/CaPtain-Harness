@@ -102,6 +102,7 @@ class SceneServer:
         self.cameras, self.resolutions, self.depth_enabled = {}, {}, {}
         self.products, self.depth, self._aspect_checked = [], {}, set()
         self.safety: dict[str, Any] = {}          # host-side Safety Suite spec (per episode, model-invisible)
+        self.navigation_map = False               # whether `navigation` is asked for (scene.options.navigation_map)
 
     def attach(self) -> None:
         """Bind what only the running simulation has: the stage, a robot view, a depth annotator per camera."""
@@ -146,6 +147,7 @@ class SceneServer:
                 raise ValueError(f"the scene has {', '.join(self.cameras)}, not {name!r}")
             self.depth_enabled[name] = bool(camera.get("depth", True))
         self.safety = dict((init.get("options") or {}).get("safety") or {})
+        self.navigation_map = bool((init.get("options") or {}).get("navigation_map"))
         if self.safety:
             self._place_safety_hazard()
 
@@ -387,6 +389,28 @@ class SceneServer:
                          **self._calibration(self.cameras[name], self.resolutions[name])}
         return out
 
+    def navigation(self) -> dict[str, Any] | None:
+        """The benchmark's own read-only explored map for the control step the scene rests on, as its worker hands it to
+        its agents: the top-down picture (PNG) and its metric metadata. It is the static geometry the head camera has
+        revealed so far, with the robot's own position, heading and trajectory; no object, label or target. None where
+        the scene has no map provider, or where the provider refuses this frame: it keeps one frame per control step
+        and never rewinds, so a second read of the first step's frame is not answered."""
+        provider = getattr(self.driver, "navigation", None)
+        if provider is None or not callable(provider):
+            return None
+        now, step = self.session.clock.current_time, self.session.control_index
+        row = {"episode_id": self.session.episode_id, "step": step, "time_s": float(now),
+               "joints": {name: float(value) for name, value in self.driver.read_joints().items()},
+               "base_state": self.driver.base_state()}
+        try:
+            packet = dict(provider(row))
+        except ValueError as exc:                 # the provider's own rule, said as it is: the map is simply not given
+            return {"unavailable": str(exc), "step": step}
+        png = base64.b64decode(packet.pop("map_png"))
+        packet["png"] = self.np.frombuffer(png, self.np.uint8)
+        packet["step"] = step
+        return packet
+
     def _render_depth(self, names: Sequence[str]) -> dict[str, Any]:
         """A second render pass at the frozen control boundary, as the benchmark's own capture does it."""
         np = self.np
@@ -543,6 +567,8 @@ class SceneServer:
             return self.navigate(message.get("rows") or [])
         if command == "frames":
             return self.frames(message.get("names") or [])
+        if command == "navigation":
+            return self.navigation()
         if command == "result":
             return self.result()
         if command == "objects":

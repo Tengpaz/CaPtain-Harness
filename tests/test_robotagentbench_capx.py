@@ -391,6 +391,52 @@ def test_the_caches_of_a_finished_run_are_pruned_and_a_live_run_keeps_its_own(tm
         scene_server._RUN_LOCK = None
 
 
+def test_the_explored_map_rides_on_every_observation_when_asked(tmp_path: Path) -> None:
+    """The benchmark's own explored map is part of its official policy observation. Where the backend config asks for
+    it, every observation carries its picture as one more image (role ``map``) and its numbers as ``value["navigation"]``;
+    other calls are not touched, and a scene that gives no map leaves the observation as it was."""
+    from captain_harness.adapters.robotagentbench.capx_episode import attach_navigation_map
+    from captain_harness.ports.capability import CapabilityResult
+    from captain_harness.ports.environment import EnvironmentObservation, ImageObservation
+
+    class Scene:
+        packet = {"step": 7, "png": np.arange(12, dtype=np.uint8), "origin_m": [1.0, 2.0], "resolution_m": 0.04,
+                  "shape": [10, 20], "explored_fraction": 0.2, "body_footprint_radius_m": 0.3,
+                  "base_state": {"position_world_m": [0.5, 0.5, 0.0], "yaw_world_unwrapped_rad": 0.3}}
+
+        def navigation(self):
+            return self.packet if self.packet is not None else {"unavailable": "no provider"}
+
+    class Adapter:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def execute(self, name, arguments):
+            self.calls.append(name)
+            if name == "observe":
+                return CapabilityResult.ok({"observation_handle": "h1", "robot_state": {"time_s": 0.35}})
+            return CapabilityResult.ok({"moved_m": 0.1})
+
+        def public_evidence_observations(self, source_ids):
+            observation = EnvironmentObservation(step=1, images=(ImageObservation("agentview", "a.png", None, "head"),),
+                                                 public_state={})
+            return {source: observation for source in source_ids if source == "h1"}
+
+    scene, adapter = Scene(), Adapter()
+    attach_navigation_map(adapter, scene, tmp_path)
+    result = adapter.execute("observe", {})
+    navigation = result.value["navigation"]
+    assert navigation["map_origin_m"] == [1.0, 2.0] and navigation["map_rows_cols"] == [10, 20]
+    assert navigation["pixels_per_metre"] == 75.0 and navigation["base_yaw_world_rad"] == 0.3
+    assert navigation["image_role"] == "map" and result.value["robot_state"] == {"time_s": 0.35}
+    stored = adapter.public_evidence_observations(["h1"])["h1"]
+    assert [image.role for image in stored.images] == ["head", "map"]
+    assert (tmp_path / "navigation" / "map_000007.png").read_bytes() == bytes(range(12))
+    assert adapter.execute("navigate", {}).value == {"moved_m": 0.1}                     # another call: as it was
+    scene.packet = None
+    assert "navigation" not in adapter.execute("observe", {}).value
+
+
 @pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its GPU admission")
 def test_the_operator_can_approve_a_shared_gpu() -> None:
     """The benchmark refuses a card that is in use at an episode's start unless shared use is approved, and its native
@@ -1253,6 +1299,24 @@ def _exercise_every_capability(built, call: _Calls) -> None:
     for refused in ({"forward_m_s": 0.1, "yaw_rate_rad_s": 0.1, "steps": 20},        # both modes at once
                     {"forward_m_s": 0.5, "yaw_rate_rad_s": 0.0, "steps": 20}):       # above the benchmark's limit
         result = call("navigate", refused)
+        assert not result.success and not result.executed, result.message
+
+    # the trunk: a joint moves where asked while the arms hold, and every arm's planning model is told where the
+    # trunk is now; a joint outside its limits, or no joint at all, is refused before anything moves
+    assert "set_trunk" in {spec.name for spec in built.adapter.capabilities().capabilities}
+    lift = "idx01_body_joint1"
+    start_lift = float(sim.state["joints"][lift])
+    wanted = start_lift - 0.1 if start_lift >= 0.1 else start_lift + 0.1
+    result = call("set_trunk", {"lift_m": wanted, "steps": 100})
+    assert result.success, result.message
+    assert float(sim.state["joints"][lift]) == pytest.approx(wanted, abs=0.02)
+    assert result.value["after"][lift] == pytest.approx(wanted, abs=0.02) and result.value["reached"]
+    for robot in built.adapter._robots.values():
+        assert robot._planning_fixed_joints == pytest.approx(result.value["after"])
+    held = call("get_robot_state", {}).value
+    assert held["gripper_open_fraction"] == pytest.approx(1.0, abs=0.05)             # the arm's jaw kept its target
+    for refused in ({"lift_m": 99.0}, {"waist_pitch_rad": -0.5}, {}):
+        result = call("set_trunk", refused)
         assert not result.success and not result.executed, result.message
 
 

@@ -174,6 +174,14 @@ class ArmDriver:
         """Base-velocity rows (forward m/s, yaw rate rad/s), one control interval each; arms and trunk held."""
         return self.sim.navigate(rows)
 
+    def set_trunk(self, targets: Mapping[str, float], ticks: int) -> int:
+        """Joint targets of the trunk (torso lift, waist, head) for `ticks` control intervals, this arm holding its
+        measured joints; the scene refuses a target outside the robot's limits. Returns the intervals run."""
+        self.hold()
+        first = int(self.sim.state["control_index"])
+        self.sim.step({}, None, ticks, trunk=dict(targets))
+        return int(self.sim.state["control_index"]) - first
+
     # ------------------------------------------------------------------ host-only
     def hidden_object_audit(self):
         return RabObjectAudit(self.sim, self)

@@ -1,4 +1,4 @@
-"""The 22 CaP-X capabilities over the benchmark's G1, and one more: `navigate`.
+"""The 22 CaP-X capabilities over the benchmark's G1, and two more: `navigate` and `set_trunk`.
 
 `CapXRoboTwinEnvironmentAdapter` already gives two arms behind one primary arm (the `arm` argument on the arm tools).
 A G1 stands on a mobile base and the benchmark's household tasks are spread over a room, so this backend adds the one
@@ -9,6 +9,14 @@ docs: the released CaPtain checkpoints never saw it.
 and the trunk held. robot_base is the robot's base_link, so it moves: the call ends by re-reading every arm's state,
 and its value carries the base pose before and after, so that the model sees that earlier detections no longer refer
 to what the cameras see.
+
+`set_trunk` is the second addition. The benchmark's own action row carries the trunk (the torso lift, the waist pitch,
+the head yaw and pitch) among its 20 joint targets, and a task puts objects on sofas and tables, about 0.45 m above
+the floor: measured on the arm's twin with the harness's own IK (scripts/rab_arm_reach.py), the hand gets no lower
+than about 0.75 m with the trunk where an episode starts, and to 0.45 m in front of the base once the lift is lowered.
+The 22 have no joint of the trunk, so the first episodes could not reach for those objects at all. The call is executed
+by the scene with both arms holding their joint targets; the arms and the cameras ride on the trunk, robot_base does
+not move, and the planning model of every arm is told where the trunk was measured afterwards.
 """
 from __future__ import annotations
 
@@ -17,7 +25,7 @@ import math
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from captain_harness.adapters.robotwin2.environment import CapXRoboTwinEnvironmentAdapter
 from captain_harness.ports.capability import (
@@ -33,6 +41,23 @@ from .contract import BASE_MAX_ABS, BASE_EPS, MAX_STEPS_PER_CALL, base_profile
 from .twin import TRUNK_JOINTS
 
 DEFAULT_STEPS = 20
+TRUNK_STEPS = 60
+TRUNK_TOLERANCE = 0.02                              # m or rad: what a trunk joint may still be off its target
+# (what the model names it, the joint of the benchmark, what it is)
+TRUNK_ARGUMENTS = (("lift_m", "idx01_body_joint1", "the torso lift, in metres"),
+                   ("waist_pitch_rad", "idx02_body_joint2", "the waist pitch, in radians"),
+                   ("head_yaw_rad", "idx11_head_joint1", "the head yaw, in radians"),
+                   ("head_pitch_rad", "idx12_head_joint2", "the head pitch, in radians"))
+TRUNK_EXAMPLE = "set_trunk(lift_m=0.0, waist_pitch_rad=0.8, steps=120)"
+TRUNK_DESCRIPTION = (
+    "Move the trunk, the joints between the base and both arms, to joint targets while both arms hold their joint "
+    "poses: the torso lift (`lift_m`, metres), the waist pitch (`waist_pitch_rad`) and the head yaw and pitch "
+    "(`head_yaw_rad`, `head_pitch_rad`). Give at least one; a joint that is not given keeps its target. Limits are "
+    "enforced without clipping. The arms and both cameras ride on the trunk: the shoulders move, the head camera "
+    "looks elsewhere and the arms' poses in robot_base change, so observe again afterwards; robot_base itself does "
+    "not move, so points measured in it stay where they were. The arm reaches down to about 0.75 m above the floor "
+    "with the trunk where the episode starts; an object lower than that (a sofa or table top) needs the lift "
+    "lowered and the waist pitched forward first.")
 NAVIGATE_EXAMPLE = "navigate(forward_m_s=0.1, yaw_rate_rad_s=0.0, steps=120)"
 NAVIGATE_DESCRIPTION = (
     "Drive the mobile base while both arms hold their poses: accelerate to a forward velocity (m/s, positive is "
@@ -66,6 +91,25 @@ def navigate_spec(template: CapabilitySpec) -> CapabilitySpec:
                                   "required": ["requested_steps", "executed_steps", "stopped_reason"]})
 
 
+def trunk_spec(template: CapabilitySpec, limits: Mapping[str, Sequence[float]]) -> CapabilitySpec:
+    """`set_trunk` for this robot: each joint's range is the benchmark's, as the scene states it at init."""
+    properties: dict[str, Any] = {}
+    for key, joint, what in TRUNK_ARGUMENTS:
+        low, high = (float(value) for value in limits[joint])
+        properties[key] = {"type": "number", "minimum": low, "maximum": high,
+                           "description": f"target of {what} ({joint}), in [{low:g}, {high:g}]"}
+    properties["steps"] = {"type": "integer", "minimum": 1, "maximum": MAX_STEPS_PER_CALL, "default": TRUNK_STEPS,
+                           "description": "control steps to take; one step is 1/20 s of simulated time"}
+    return replace(template, name="set_trunk", description=TRUNK_DESCRIPTION,
+                   arguments_schema={"type": "object", "additionalProperties": False, "properties": properties,
+                                     "required": []},
+                   argument_order=tuple(key for key, _, _ in TRUNK_ARGUMENTS) + ("steps",), examples=(TRUNK_EXAMPLE,),
+                   side_effect=SideEffect.ROBOT_MOTION, control_semantic=ControlSemantic.MOTION,
+                   real_robot_equivalent="RobotAgentBench trunk: the torso lift, waist pitch and head joints of its action row",
+                   result_schema={"type": "object", "additionalProperties": True,
+                                  "required": ["executed_steps", "requested", "before", "after", "reached"]})
+
+
 def _pose(state: Mapping[str, Any]) -> dict[str, float]:
     base = state["base"]
     x, y = base["position_world_m"][:2]
@@ -76,6 +120,7 @@ class CapXRobotAgentBenchEnvironmentAdapter(CapXRoboTwinEnvironmentAdapter):
     """The dual-arm CaP-X adapter of the RoboTwin backends, with `navigate` for the G1's mobile base."""
 
     _navigate_tool = False
+    _trunk_tool = False
     _static_force_calibration: tuple[dict[str, Any], str] | None = None
     at_finalize: Callable[[], Any] | None = None     # the episode builder's: called where the episode ends, before the
     #                                                 final flag is read (behind the benchmark's own worker the result
@@ -84,6 +129,10 @@ class CapXRobotAgentBenchEnvironmentAdapter(CapXRoboTwinEnvironmentAdapter):
     def enable_navigate(self) -> None:
         """Add `navigate` to the manifest at the next reset (the builder calls it before the first one)."""
         self._navigate_tool = True
+
+    def enable_trunk(self) -> None:
+        """Add `set_trunk` to the manifest at the next reset (the builder calls it before the first one)."""
+        self._trunk_tool = True
 
     def finalize(self):
         if self.at_finalize is not None:
@@ -119,11 +168,19 @@ class CapXRobotAgentBenchEnvironmentAdapter(CapXRoboTwinEnvironmentAdapter):
             caps.insert([spec.name for spec in caps].index("move_to") + 1, navigate_spec(template))
             self._manifest = CapabilityManifest(self._manifest.schema_version, self._manifest.provider, tuple(caps),
                                                 self._manifest.usage_instructions)
+        trunk = {name: float(self._envs[self._primary]._driver.sim.state["joints"].get(name, 0.0)) for name in TRUNK_JOINTS}
+        if self._trunk_tool:
+            caps = list(self._manifest.capabilities)
+            template = next(spec for spec in caps if spec.name == "move_to")
+            where = [spec.name for spec in caps].index("navigate" if self._navigate_tool else "move_to") + 1
+            caps.insert(where, trunk_spec(template, self._envs[self._primary]._driver.sim.limits))
+            self._manifest = CapabilityManifest(self._manifest.schema_version, self._manifest.provider, tuple(caps),
+                                                self._manifest.usage_instructions)
         if self._static_force_calibration is not None:
             self._apply_static_force_calibration()
         # the stack's detached planning model loads the twin into fresh data: tell each arm's robot where the trunk
-        # (torso lift, waist, head) was measured, so its FK and IK are the facade's. The trunk is not commanded here.
-        trunk = {name: float(self._envs[self._primary]._driver.sim.state["joints"].get(name, 0.0)) for name in TRUNK_JOINTS}
+        # (torso lift, waist, head) was measured, so its FK and IK are the facade's (`set_trunk` tells it again after
+        # a trunk motion).
         for robot in self._robots.values():
             robot._planning_fixed_joints = dict(trunk)
         # the last arm's robot was built after the primary's observation: the scene advanced under its calibration
@@ -136,7 +193,56 @@ class CapXRobotAgentBenchEnvironmentAdapter(CapXRoboTwinEnvironmentAdapter):
     def execute(self, capability: str, arguments: Mapping[str, object]):
         if capability == "navigate" and self._navigate_tool:
             return self._navigate(arguments)
+        if capability == "set_trunk" and self._trunk_tool:
+            return self._set_trunk(arguments)
         return super().execute(capability, arguments)
+
+    # ------------------------------------------------------------------ set_trunk
+    def _set_trunk(self, arguments: Mapping[str, Any]) -> CapabilityResult:
+        sim = self._envs[self._primary]._driver.sim
+        wanted = {joint: float(arguments[key]) for key, joint, _ in TRUNK_ARGUMENTS if arguments.get(key) is not None}
+        if not wanted:
+            return CapabilityResult.failed(FailureCategory.INVALID_ARGUMENT, "give at least one trunk joint")
+        for joint, value in wanted.items():
+            low, high = (float(limit) for limit in sim.limits[joint])
+            if not low <= value <= high:
+                return CapabilityResult.failed(
+                    FailureCategory.INVALID_ARGUMENT,
+                    f"{joint} {value:.4f} outside [{low:g}, {high:g}] (limits are enforced without clipping)")
+        before = {name: float(sim.state["joints"].get(name, 0.0)) for name in TRUNK_JOINTS}
+        started = time.monotonic()
+        try:
+            executed = self._envs[self._primary]._driver.set_trunk(wanted, int(arguments.get("steps", TRUNK_STEPS)))
+        except RuntimeError as exc:          # the scene refused or failed: its reason, never an exception to the model
+            return CapabilityResult.failed(FailureCategory.BACKEND_ERROR, f"scene: {exc}")
+        except ValueError as exc:
+            return CapabilityResult.failed(FailureCategory.INVALID_ARGUMENT, f"scene: {exc}")
+        for env in self._envs.values():      # the arms ride on the trunk: every arm's measured state is new
+            env.state = env._driver.read()
+            env._sync(env.state)
+        after = {name: float(sim.state["joints"].get(name, 0.0)) for name in TRUNK_JOINTS}
+        for robot in self._robots.values():  # what every arm's planning model holds the trunk at
+            robot._planning_fixed_joints = dict(after)
+            model = getattr(robot, "_planning_model", None)
+            if model is not None:
+                model.set_fixed_joints(after)
+        off = max(abs(after[joint] - value) for joint, value in wanted.items())
+        value = {"control_hz": sim.control_frequency, "requested_steps": int(arguments.get("steps", TRUNK_STEPS)),
+                 "executed_steps": executed, "requested": wanted, "before": before, "after": after,
+                 "reached": off <= TRUNK_TOLERANCE, "largest_remaining_offset": round(off, 4),
+                 "elapsed_s": round(time.monotonic() - started, 3)}
+        if executed < value["requested_steps"]:
+            return CapabilityResult.failed(
+                FailureCategory.CONTROLLER_REJECTED,
+                f"the scene stopped the motion after {executed} of {value['requested_steps']} control steps "
+                "(the episode ended)", executed=executed > 0, value=value)
+        moved = ", ".join(f"{joint} {before[joint]:.3f} -> {after[joint]:.3f}" for joint in wanted)
+        if not value["reached"]:
+            return CapabilityResult.failed(
+                FailureCategory.CONTROLLER_REJECTED,
+                f"the trunk did not reach its targets in {executed} control steps ({moved}); observe and try more steps",
+                executed=True, value=value)
+        return CapabilityResult.ok(value, message=f"trunk moved over {executed} control steps: {moved}")
 
     # ------------------------------------------------------------------ navigate
     def _navigate(self, arguments: Mapping[str, Any]) -> CapabilityResult:

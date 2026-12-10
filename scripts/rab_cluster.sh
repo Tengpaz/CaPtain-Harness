@@ -549,12 +549,13 @@ rab_step_power() {     # nvidia-smi's log around a command (a step, or any comma
   )
 }
 rab_step_config() {
-  local from= force=
+  local from= force= map=
   while [ $# -gt 0 ]; do
     case "$1" in
       --from-smoke)
         if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then from=$2; shift; else from=$CAPTAIN_RUNS/smoke/report.json; fi ;;
       --force-file) force=$2; shift ;;
+      --navigation-map) map=1 ;;
       *) break ;;
     esac
     shift
@@ -562,6 +563,7 @@ rab_step_config() {
   local edit=()
   [ -z "$from" ] || edit+=(--from-smoke "$from")
   [ -z "$force" ] || edit+=(--force-file "$force")
+  [ -z "$map" ] || edit+=(--navigation-map)
   rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_config.py" --template "$CAPTAIN_HARNESS/configs/benchmarks/$RAB_TEMPLATE" \
     --config "$RAB_CONFIG" "${edit[@]+"${edit[@]}"}"
 }

@@ -30,7 +30,7 @@ from __future__ import annotations
 import copy
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -54,7 +54,39 @@ physics) through a small Python API. There is no other way to act. The right arm
 and moves with the base: after `navigate(...)` earlier detections no longer match the cameras, so observe again."""
 RELATION = ("base_link: front = +x (the direction the robot faces), left = +y, within about 0.10 m of the reference "
             "object.")
-PHYSICAL_ACTION_TOOLS = "`move_to`, `navigate`, `hold`, `recover`, `release`"
+PHYSICAL_ACTION_TOOLS = "`move_to`, `navigate`, `set_trunk`, `hold`, `recover`, `release`"
+# The benchmark guide of this backend (as the RoboTwin and RoboDojo backends have theirs): what the first full
+# episodes of 2026-12-10 showed the model could not know about this robot. Three tasks ended with no move of the base,
+# and every move_to aimed 0.6-1.0 m in front of the base in the hand's ready orientation; the tidy_room tasks keep their
+# objects about 0.45 m above the floor. The numbers are measured on the arm's twin with the harness's own IK
+# (scripts/rab_arm_reach.py), never from a task: this text changes what the model reads on this backend.
+MOBILE_GUIDE = """## This robot's arms, and how to get to an object (generic)
+
+- The arm is short. With the trunk where the episode starts, the hand reaches about 0.55-0.75 m in front of the base
+  at counter height (1.1-1.3 m above the floor) and gets no lower than about 0.75 m. A `move_to` that ends with
+  `requested_cartesian_path_ik_unavailable` is out of the arm's reach in that orientation: repeating it changes
+  nothing.
+- An object farther than that, or not in front of the robot, is reached by driving first: `navigate(...)` in short
+  moves (its value says how far the base moved and turned), until the object is about 0.4-0.6 m in front of the
+  base. robot_base moves with the base, so observe again after every drive: earlier images and detections no longer
+  show what is in front of the cameras.
+- An object lower than about 0.75 m above the floor (a sofa or table top) cannot be reached where the trunk starts:
+  lower it first, e.g. `set_trunk(lift_m=0.0, waist_pitch_rad=0.8)`, then observe again and reach 0.4-0.7 m in
+  front of the base. The head camera is on the trunk: `set_trunk(head_yaw_rad=...)` turns it without driving.
+- A motion has to fit its budget: the distance must be at most `max_speed_m_s * max_duration_s`. A move rejected
+  with `insufficient_command_duration` was too slow for how far it had to go: raise the speed (0.1 m/s is normal
+  for a free-space move) or split the motion, and keep the duration for the distance.
+- The head camera shows only what is in front of it. An object that is not in the image has not been seen: turn
+  until it is, instead of measuring where it should be.
+"""
+# The paragraph of the guide for an episode that gives the explored map (scene.options.navigation_map).
+NAVIGATION_MAP_GUIDE = """- With every observation comes a read-only top-down map of the static scene that the head camera has revealed so
+  far (`images/obs_<n>_map.png`, the image of role `map`, and `value["navigation"]` for its numbers): white is known
+  free floor, dark a known static obstacle, grey unknown; the red circle and line are your measured position and
+  heading, the blue line where you have driven. Grid lines are world metres. It shows no objects and no targets, it
+  can be stale around movable objects, and it is no proof that the arm clears what it passes: plan the route with the
+  map and the cameras, and drive it yourself with `navigate(...)`.
+"""
 # Appended to the task of an episode the benchmark ends by its own rules (an OpenEnd room, a long task, Task
 # Discovery). The benchmark's release does not tell an agent what its own stop does to such a room; its control
 # session settles no score for an attempt ended before the benchmark ended it.
@@ -77,6 +109,67 @@ BENCHMARK_LINES_NOTE = (
 MONO_DEPTH_NOTE = (" Depth comes from a monocular estimate of each image, not from a depth sensor: it is less exact "
                    "than a depth image, and a measurement far from a surface is less to be trusted.")
 NO_DEPTH_NOTE = " No depth is available, so tools that need it (3-D points, object geometry) are unavailable."
+
+
+def attach_navigation_map(adapter, sim, output_dir: Path) -> None:
+    """The benchmark's own explored map with every observation (``scene.options.navigation_map``): its picture as one
+    more image of the observation (role ``map``) and its metric numbers as ``value["navigation"]``. The map is part of
+    the benchmark's official policy observation - the static geometry the head camera has revealed, with the robot's
+    own position and heading; without it the agent has no map and no place in the room. A scene without a map provider,
+    or one that does not answer for this control step, gives none, and the observation is what it was."""
+    from captain_harness.ports.environment import ImageObservation
+
+    maps: dict[str, Any] = {}
+    directory = output_dir / "navigation"
+    directory.mkdir(parents=True, exist_ok=True)
+    original_execute = adapter.execute
+
+    def execute(name, arguments):
+        result = original_execute(name, arguments)
+        value = getattr(result, "value", None)
+        if name != "observe" or not getattr(result, "success", False) or not isinstance(value, dict):
+            return result
+        try:
+            packet = sim.navigation()
+        except Exception:  # noqa: BLE001 - the map is an addition: an episode goes on without it
+            return result
+        png = (packet or {}).get("png")
+        if png is None:
+            return result
+        step = int(packet.get("step") or 0)
+        path = directory / f"map_{step:06d}.png"
+        path.write_bytes(png.tobytes() if hasattr(png, "tobytes") else bytes(png))
+        maps[value.get("observation_handle")] = ImageObservation(camera="navigation_map", rgb_path=str(path),
+                                                                depth_path=None, role="map")
+        base = packet.get("base_state") or {}
+        resolution = float(packet.get("resolution_m") or 0.0)
+        rows, columns = (int(number) for number in packet.get("shape") or (0, 0))
+        origin = [float(number) for number in packet.get("origin_m") or (0.0, 0.0)]
+        return replace(result, value={**value, "navigation": {
+            "image_role": "map",                                   # images/obs_<n>_map.png, listed last in value["images"]
+            "map_origin_m": origin, "map_resolution_m": resolution, "map_rows_cols": [rows, columns],
+            "pixels_per_metre": round(3.0 / resolution, 3) if resolution else None,
+            "pixel_to_world_xy": ("x = origin_x + (u + 0.5) / pixels_per_metre; "
+                                  "y = origin_y + rows * resolution_m - (v + 0.5) / pixels_per_metre"),
+            "explored_fraction": packet.get("explored_fraction"),
+            "body_footprint_radius_m": packet.get("body_footprint_radius_m"),
+            "base_position_world_m": base.get("position_world_m"), "base_yaw_world_rad": base.get("yaw_world_unwrapped_rad"),
+            "robot_base_in_world": ("robot_base has its origin at base_position_world_m; its +x (the robot's front) "
+                                    "points base_yaw_world_rad around world z from the world's +x"),
+            "source": "static scene geometry revealed so far by the head camera; no objects, labels or targets",
+        }})
+
+    adapter.execute = execute
+    original_public = adapter.public_evidence_observations
+
+    def public_evidence_observations(source_ids, *rest, **keywords):
+        stored = dict(original_public(source_ids, *rest, **keywords))
+        for source in list(stored):
+            if source in maps:
+                stored[source] = replace(stored[source], images=tuple(stored[source].images) + (maps[source],))
+        return stored
+
+    adapter.public_evidence_observations = public_evidence_observations
 
 
 @dataclass
@@ -301,6 +394,7 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
     # a room (an OpenEnd scenario, a long task, Task Discovery): the benchmark ends it by its own rules, and an attempt
     # ended before that settles no score
     room = bool(world.sim.episode.get("benchmark_ends_it"))
+    navigation_map = bool((config.get("scene") or {}).get("options", {}).get("navigation_map"))
 
     def success_flag() -> bool:
         # the benchmark's private result, read from the scene: after a physical action (the hidden audit latches `ever`)
@@ -349,8 +443,11 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
                          "control_frequency": int(control["control_frequency_hz"])},
         calibration_profile=profile_path,
         task_markdown_overrides={"intro": INTRO, "standards_replace": {RELATION_LIBERO: RELATION},
-                                 "physical_action_tools": PHYSICAL_ACTION_TOOLS})
+                                 "physical_action_tools": PHYSICAL_ACTION_TOOLS,
+                                 "guide": MOBILE_GUIDE + (NAVIGATION_MAP_GUIDE if navigation_map else "")})
     adapter.enable_navigate()
+    if lines == HARNESS_LINES:   # the trunk is commanded through the harness's own scene server only
+        adapter.enable_trunk()
     # the benchmark's result, kept host-side where the attempt ends and before the final flag is read: behind the
     # benchmark's own worker that read is the close (worker_scene.py), on the harness's lines the session stays open
     adapter.at_finalize = lambda: world.sim.record_result("at_finish")
@@ -392,6 +489,8 @@ def build_robotagentbench_capx_episode(args, output_dir: Path, log, *, services=
             recorder.finalize()
 
         adapter.at_finalize = at_finalize
+    if navigation_map:   # the benchmark's explored map with every observation: an addition of this backend, opt-in
+        attach_navigation_map(adapter, world.sim, output_dir)
     if force is not None:
         force_note = f"static calibration {control['force_calibration_file']}"
     elif per_episode:

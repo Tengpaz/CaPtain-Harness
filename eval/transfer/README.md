@@ -66,7 +66,7 @@ and the second gives the agent less than the first.
 | SimplerEnv | one RGB camera (with the real-image overlay in visual matching) | rendered depth and the intrinsics/extrinsics of the same camera, an added simulated wrist camera on the gripper (512x512, fovy 75 deg, RGB-D; not part of the official protocol), a wrist contact-force signal (contact impulses on the gripper links), SAM3 + Molmo2-8B |
 | CaP-Bench | one RGB-D camera (`robot0_robotview`) and, depending on the tier, privileged poses or perception APIs | the LIBERO harness inputs: head RGB-D at CaP-Gym's camera pose, the robosuite wrist camera, calibrated wrist force; no privileged poses |
 | RobotAgentBench (`robotagentbench`) | RGB from one head and two wrist cameras, the explored navigation map, measured robot state, instruction and public context | nothing beyond it: no depth, no camera calibration, no contact or force signal, no perception services. Contacts and force peaks go to a host-side safety probe only |
-| RobotAgentBench (`robotagentbench_capx`, `scene.lines: harness`) | the same | rendered depth (head and the primary arm's wrist), camera intrinsics/extrinsics read off the stage, a wrist force read through the joint that carries each gripper, SAM3 + Molmo2-8B. Not given: the navigation map and the second wrist camera; the two frames are each camera's central square at 512x512 |
+| RobotAgentBench (`robotagentbench_capx`, `scene.lines: harness`) | the same | rendered depth (head and the primary arm's wrist), camera intrinsics/extrinsics read off the stage, a wrist force read through the joint that carries each gripper, SAM3 + Molmo2-8B, and two capabilities of this backend: `navigate` (the base) and `set_trunk` (the torso lift, the waist pitch, the head), both of the benchmark's own action row. Given where `scene.options.navigation_map` is set (`rab config --navigation-map`): the benchmark's explored map with every observation, as its own agents get it. Not given: the second wrist camera; the two frames are each camera's central square at 512x512 |
 | RobotAgentBench (`robotagentbench_capx`, `scene.lines: benchmark`) | the same, on the benchmark's own lines and nothing else | no simulator depth, no simulator calibration, no force: depth (if any) is a monocular estimate of the official RGB (MoGe-2, a perception service like SAM3 + Molmo2-8B), the camera calibration is a file the operator measured once with the other connection, and the camera pose follows the measured joints through the benchmark's public robot model. Not given: the navigation map and the second wrist camera; the two frames are each camera's central square at 512x512 |
 
 ## RoboTwin 2.0
@@ -204,10 +204,25 @@ a sustained press into the table, which the guarded motion primitives do not pro
 ## RobotAgentBench (the 22 CaP-X capabilities)
 
 The backend, its two connections, its inputs beyond the official observation and the first run on a GPU machine are
-in [docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx). **Nothing on the GPU side
-has been run yet**: the task lists, the container launcher and the scorer are wired and tested against the benchmark's
-own catalog, routing, saved-instance routing and deployment helpers, and the whole stack is tested over a CPU double of
-the scene, but no episode has run in Isaac Sim or in the benchmark's container.
+in [docs/harness.md](../../docs/harness.md#robotagentbench-the-full-stack-robotagentbench_capx). The stack is tested over a
+CPU double of the scene; on the GPU side the first episodes with a model ran on 2026-12-10 (ten Safety Suite tasks,
+`robotagentbench/safety_suite.jsonl`, Isaac Sim on an RTX 4090 and CaPtain-4B served on an H200), not in the
+benchmark's container.
+
+**Harness behaviour on this backend.** A G1 on a mobile base in a room is not the fixed-base arm of the LIBERO tasks
+the released checkpoints were trained on, and the first ten episodes showed what the model could not know
+(`scripts/rab_arm_reach.py` measures it on the arm's twin with the harness's own IK):
+- The arm is short: with the trunk where an episode starts, the hand reaches 0.55-0.75 m in front of the base at
+  counter height and no lower than about 0.75 m above the floor. An object farther away needs the base driven
+  (`navigate`); one lower needs the trunk moved (`set_trunk`: the benchmark's own action row carries the torso lift and
+  the waist pitch; its household tasks put objects on sofas and tables, about 0.45 m up).
+- TASK.md of this backend therefore carries a short guide (as the RoboTwin and RoboDojo backends carry theirs) with
+  those numbers and with the motion budget rule; it is model-visible text that changed on 2026-12-10, after the first
+  ten episodes, which ran without it. `navigate`, `set_trunk` and the guide are additions of this backend: the released
+  checkpoints never saw them.
+- The explored map of the benchmark's official observation is given where `scene.options.navigation_map` is set: with
+  every observation a third image (`images/obs_<n>_map.png`, role `map`) and `value["navigation"]`, its metric numbers
+  and the base's measured pose in the world.
 
 **Protocol.** The benchmark's unit of evaluation is one saved initial configuration (30 per task in its release of
 compact initial states), and it is not resampled: an episode is one *prepared instance*. The task list has one line per

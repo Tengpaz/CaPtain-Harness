@@ -258,6 +258,11 @@ class RabScene:
         self._frames_cache = (key, raw)
         return raw
 
+    def navigation(self) -> dict[str, Any] | None:
+        """The benchmark's read-only explored map of the control step the scene rests on (scene_server.navigation); None
+        where there is none. What of it the agent gets is the adapter's business."""
+        return self.rpc("navigation")
+
     # ------------------------------------------------------------------ host-only
     def result(self) -> dict[str, Any]:
         """The benchmark's private result (host side only)."""
