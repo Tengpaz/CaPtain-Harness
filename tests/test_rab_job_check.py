@@ -1,5 +1,6 @@
 """The node check and the job image of the RobotAgentBench backend, on any machine: the checks that need no GPU run here,
 with a fake nvidia-smi and a fake vulkaninfo standing in for the node; the image is built nowhere, only prepared."""
+import ctypes
 import importlib.util
 import json
 import os
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "scripts" / "rab_job_check.py"
@@ -256,6 +259,16 @@ def test_the_render_verdict_tells_the_cube_from_a_blank_image(tmp_path):
     scene.save(image)
     cube = render.verdict(image, 0.0)
     assert cube["ok"] is True and cube["middle_rgb"] == [240.0, 70.0, 24.0] and cube["corner_max"] == 0.0 and cube["size"] == [256, 256], cube
+    # the cube as Kit's tone mapper renders the emissive orange on an RTX GPU (measured 2026-12-10, a GeForce RTX 4090: Isaac Sim 4.5 and
+    # 5.1 gave these numbers alike), then a white square: lit and dark around it both, but the material never reached the image
+    scene.paste((250, 229, 176), (64, 64, 192, 192))
+    scene.save(image)
+    toned = render.verdict(image, 0.0)
+    assert toned["ok"] is True and toned["middle_rgb"] == [250.0, 229.0, 176.0] and toned["corner_max"] == 0.0, toned
+    scene.paste((250, 250, 250), (64, 64, 192, 192))
+    scene.save(image)
+    white = render.verdict(image, 0.0)
+    assert white["ok"] is False and white["middle_rgb"] == [250.0, 250.0, 250.0] and white["corner_max"] == 0.0, white
     assert list(image.parent.glob("*.png")) == [image]
 
 
@@ -273,13 +286,40 @@ exec "$@"
     assert checks["student"]["status"] == "PASS" and "(unisolated)" not in checks["student"]["summary"], checks["student"]
 
 
+@pytest.mark.skipif(os.geteuid() != 0, reason="the permission sandbox gives the workspace to a uid and drops to it: root's to set up")
+def test_the_permission_sandbox_isolates_where_bubblewrap_cannot(tmp_path):
+    """A job container mounts /proc hidepid=invisible, so bubblewrap cannot mount a fresh one there: with
+    CAPTAIN_SANDBOX=user the model runs as a uid of its own, and the same two checks pass without a mount namespace."""
+    fake = executable(tmp_path / "bin" / "bwrap", """#!/bin/sh
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+""")
+    env = {"PATH": fake + os.pathsep + os.environ["PATH"], "CAPTAIN_TRANSFER_PYTHON": sys.executable, "STUDENT_PYTHON": sys.executable,
+           "CAPTAIN_SANDBOX": "user"}
+    for directory in (tmp_path, *tmp_path.parents):   # pytest keeps its temporary directories to root: a run's are reachable by every uid, and
+        if directory.name.startswith("pytest") or directory == tmp_path:   # the sandbox uid reaches its workspace through them
+            directory.chmod(0o755)
+    run_check(["node", "--out", str(tmp_path / "node")], env=env, timeout=900)
+    checks = statuses(tmp_path / "node")
+    inside = checks["bwrap"]
+    assert inside["status"] == "PASS" and inside["summary"].startswith("user uid ") and "workspace writable, output hidden, root read-only" in inside["summary"], inside
+    assert inside["details"]["workspace_writable"] is True and inside["details"]["hidden_file_visible"] is False and inside["details"]["root_writable"] is False, inside
+    assert checks["student"]["status"] == "PASS" and "(unisolated)" not in checks["student"]["summary"], checks["student"]
+
+
 def test_the_render_worker_starts_under_the_handoff_flags_and_reports_rather_than_crashing(tmp_path):
     done = subprocess.run([sys.executable, "-I", "-S", "-B", str(ROOT / "scripts" / "rab_isaac_render.py"), "--out", str(tmp_path),
                            "--site", "/no/site", "--usd", "/no/usd", "--physx", "/no/physx"], cwd=tmp_path,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
     result = json.loads(done.stdout.strip().splitlines()[-1].removeprefix("RENDER_RESULT "))
     assert done.returncode == 1 and result["ok"] is False and result["error"].startswith("ModuleNotFoundError: No module named 'isaacsim'"), (done.stdout, done.stderr[-500:])
-    assert result["driver_library"].startswith("libcuda.so.1 does not load") and tmp_path.joinpath("frames").is_dir()
+    try:                                              # what this machine's loader does with the driver's library, read the same way
+        ctypes.CDLL("libcuda.so.1")
+        driver_library = "libcuda.so.1 loads"
+    except OSError:
+        driver_library = "libcuda.so.1 does not load"
+    assert result["driver_library"].startswith(driver_library) and tmp_path.joinpath("frames").is_dir()
 
 
 SMI_IDLE = """#!/bin/sh

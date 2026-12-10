@@ -148,7 +148,18 @@ def test_rendering_of_a_restart_and_rejection(tmp_path):
     assert _text(render_cell(result, router=router, workspace=tmp_path)).startswith("Python call rejected\nOutput: (none)")
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None or shutil.which("python3") is None, reason="bwrap/python3 not available")
+def bwrap_isolates() -> bool:
+    """Whether bubblewrap can make its sandbox here: a job container mounts /proc hidepid=invisible, and the kernel then
+    refuses it a fresh /proc however privileged the job is (a run uses the permission sandbox there: CAPTAIN_SANDBOX=user)."""
+    bwrap, python3 = shutil.which("bwrap"), shutil.which("python3")
+    if bwrap is None or python3 is None:
+        return False
+    probe = subprocess.run([bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-all", "--share-net",
+                            "--die-with-parent", "--", python3, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return probe.returncode == 0
+
+
+@pytest.mark.skipif(not bwrap_isolates(), reason="bubblewrap does not isolate here: not installed, or /proc is mounted hidepid=invisible as in a job container")
 def test_the_real_sandbox_hides_the_episode_directory(tmp_path):
     repl, router, workspace = _setup(tmp_path, bwrap=True)
     try:

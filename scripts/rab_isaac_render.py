@@ -6,9 +6,11 @@ Run by scripts/rab_job_check.py under the benchmark's interpreter, as the benchm
 --site, --usd and --physx, first on sys.path. The handoff's environment is what makes Isaac Sim load its own libraries,
 so this file is not meant to be started by hand.
 
-The cube emits its own light, so the verdict does not depend on a light's units: the middle of the image must be red and
-the corner dark. Written against Isaac Sim 5.1's standalone workflow; the first start of a job compiles shaders for
-minutes. The result is the last line printed: ``RENDER_RESULT {...}``.
+The cube emits its own light, so the verdict does not depend on a light's units: the middle of the image must be the lit
+cube and the corner dark. Kit's tone mapper renders the emissive orange as a pale yellow, (250, 229, 176) on an RTX GPU
+under Isaac Sim 4.5 and 5.1 alike, so what is told apart is a lit, warm middle from an unlit, a white or an all-over one.
+Written against Isaac Sim 5.1's standalone workflow; the first start of a job compiles shaders for minutes. The result is
+the last line printed: ``RENDER_RESULT {...}``.
 """
 from __future__ import annotations
 
@@ -47,7 +49,7 @@ def build_scene() -> str:
 
 
 def verdict(image_path: Path, started: float) -> dict:
-    """What the rendered image shows: red middle, dark corner."""
+    """What the rendered image shows: a lit, warm middle (the cube) and a dark corner."""
     from PIL import Image, ImageStat
 
     with Image.open(image_path) as image:
@@ -60,7 +62,9 @@ def verdict(image_path: Path, started: float) -> dict:
     spread = ImageStat.Stat(red).stddev[0]
     return {"image": str(image_path), "size": [width, height], "middle_rgb": [round(value, 1) for value in center],
             "corner_max": round(edge, 1), "red_std": round(spread, 2), "first_image_s": round(time.monotonic() - started, 1),
-            "ok": center[0] > 40.0 and center[0] > 1.5 * center[1] and edge < 24.0}
+            # lit (the emission reaches the camera), warm (the emissive orange: red above blue, as the tone mapper keeps it,
+            # a white image has not), and dark around it (a cube, not a flooded image)
+            "ok": center[0] > 40.0 and center[0] >= center[2] + 16.0 and edge < 24.0}
 
 
 def main(argv=None) -> int:

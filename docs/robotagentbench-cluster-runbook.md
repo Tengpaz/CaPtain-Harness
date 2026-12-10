@@ -81,7 +81,7 @@ While it waits, `rab shell` does not repeat what the launcher says: each of its 
 
 Every check ends PASS (`runs/node-check/report.json` has the details of a WARN; a FAIL names what the node lacks).
 
-Two node properties this installation has met are worth checking before a long queue: Isaac Sim 5.1 was validated against the NVIDIA R580 driver branch, and on the H200 pool's 595.71.05 (R590) its RTX renderer segfaults in `librtx.scenedb.plugin.so` during start-up; use a node with 580.65.06 (or another R580 build), since a container inherits the host driver. And the public GPU pool admits a privileged container only at the 8-GPU tier, so a one-GPU job cannot let bwrap mount a fresh `/proc`; set `CAPTAIN_SANDBOX=user` (see `Sandbox.detect`) to run the model as a per-episode uid with the run's hidden directories root-only.
+Two node properties this installation has met are worth checking before a long queue: Isaac Sim 5.1 was validated against the NVIDIA R580 driver branch, and on the H200 pool's 595.71.05 (R590) its RTX renderer segfaults in `librtx.scenedb.plugin.so` during start-up; use a node with 580.65.06 (or another R580 build), since a container inherits the host driver. And a job container's `/proc` is mounted `hidepid=invisible`, which the kernel counts as not fully visible, so bwrap cannot mount a fresh `/proc` in a user namespace there whatever the job's capabilities are (met again in a fully privileged container without lxcfs; without `--unshare-user` too): the public GPU pool's 8-GPU-only privileged tier is not what stands in the way. Set `CAPTAIN_SANDBOX=user` (see `Sandbox.detect`) to run the model as a per-episode uid with the run's hidden directories root-only.
 
 Then the first scene, the hand and the wrist:
 
