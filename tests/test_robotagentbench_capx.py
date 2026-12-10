@@ -391,6 +391,27 @@ def test_the_caches_of_a_finished_run_are_pruned_and_a_live_run_keeps_its_own(tm
         scene_server._RUN_LOCK = None
 
 
+@pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its GPU admission")
+def test_the_operator_can_approve_a_shared_gpu() -> None:
+    """The benchmark refuses a card that is in use at an episode's start unless shared use is approved, and its native
+    worker never approves it. A card with a keep-alive kernel stream on it (gpu-keepalive/burn.py) needs that approval:
+    the options the worker then asks for by name carry it, and stay the benchmark's own."""
+    sys.path.append(str(Path(RAB_ROOT) / "src"))
+    from captain_harness.adapters.robotagentbench import scene_server
+
+    import robotagentbench.simulation.worker as worker
+
+    saved = worker.NativeRunOptions
+    try:
+        assert saved(0).allow_shared_gpu is False
+        scene_server.approve_shared_gpu()
+        options = worker.NativeRunOptions(3)
+        assert isinstance(options, saved) and options.gpu == 3
+        assert options.allow_shared_gpu is True and options.allow_idle_utilization is False
+    finally:
+        worker.NativeRunOptions = saved
+
+
 @pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its routing")
 def test_the_scene_server_refuses_task_specific_tasks_before_the_handoff(tmp_path: Path, monkeypatch, capsys) -> None:
     """Eleven standalone tasks go to owners of their own. Said from the benchmark's routing, in the interpreter the

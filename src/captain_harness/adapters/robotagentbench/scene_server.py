@@ -49,6 +49,7 @@ HANDOFF_MARKER = "ROBOTAGENTBENCH_MODEL_EXAMPLE_NATIVE_HANDOFF"
 ROBOT_DIR_ENV = "CAPTAIN_SCENE_ROBOT_DIR"
 RUN_PREFIX = "capx-native-"      # the name of every output of this server (scene.NATIVE_OUTPUT_PREFIX, for the harness)
 RUN_LOCKS = "capx-runs"           # below the benchmark's lock root: one lock file for each run of this server
+SHARED_GPU_ENV = "ROBOTAGENTBENCH_ALLOW_SHARED_GPU"   # YES: the operator approves a card another process keeps busy
 _RUN_LOCK = None                  # this process's run lock, held until the process ends
 BASE_LINK = "/World/Robot/base_link"
 # the benchmark's own finger-pad meshes (its grasp evidence and its pad-contact reader use the same links)
@@ -649,6 +650,21 @@ def _sweep_run(lock: Path) -> None:
             os.close(descriptor)
 
 
+def approve_shared_gpu() -> None:
+    """The benchmark admits a GPU only when it is free at an episode's start (no process, nothing in its memory), unless
+    the operator approves a shared card: its own option, ``allow_shared_gpu``, which its native worker never sets. It is
+    set here when the environment names ``ROBOTAGENTBENCH_ALLOW_SHARED_GPU=YES``: for a card that keeps a light kernel
+    stream on it between two episodes (gpu-keepalive/burn.py), so that the platform does not read it as idle. What Isaac
+    Sim then shares the card with is the operator's responsibility; the benchmark records the other processes."""
+    import robotagentbench.simulation.worker as worker
+
+    class SharedGpuOptions(worker.NativeRunOptions):
+        def __init__(self, gpu: int, **rest) -> None:
+            super().__init__(gpu, allow_shared_gpu=True, **rest)
+
+    worker.NativeRunOptions = SharedGpuOptions     # what the native worker asks for its options by name
+
+
 def _claim_run(lock_root: Path, run: Path) -> None:
     """Hold this run's lock for the life of the process, and prune the caches of this host's runs whose process is
     gone (a harness killed before it closed its episode). The lock is a file below the benchmark's lock root, locked
@@ -796,6 +812,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--deployment and --image-id go together")
         _check_deployment(args)
     _claim_run(args.lock_root, args.output)     # this run's caches are pruned once its process has gone
+    if os.environ.get(SHARED_GPU_ENV) == "YES":
+        approve_shared_gpu()
     import robotagentbench.runtime.action_host as action_host
 
     action_host.serve = scene_serve
