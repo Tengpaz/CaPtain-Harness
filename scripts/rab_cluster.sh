@@ -580,7 +580,7 @@ rab_step_episode() { local task=${1:-$RAB_FIRST_TASK}; (     # the first task of
 ) }
 rab_step_native() { rab_run "$CAPTAIN_PYTHON" "$CAPTAIN_HARNESS/scripts/rab_job_namespace.py" "$@"; }
 rab_step_job_services() {
-  local pids=() pid molmo_util=0.25
+  local pids=() pid molmo_util=0.50
   if [ -n "${RAB_DRY_RUN:-}" ]; then
     rab_policy_api || rab_run "$CAPTAIN_HARNESS/services/serve_policy.sh" "$CAPTAIN_MODELS_DIR/CaPtain-4B" 8600
     rab_run "$CAPTAIN_HARNESS/services/start_perception.sh" all
@@ -591,7 +591,7 @@ rab_step_job_services() {
   (
     set -euo pipefail
     export HOST=0.0.0.0 LOG_DIR="$CAPTAIN_RUNS/services" VLLM_BIN=/opt/captain/services/bin/vllm TOOLS_PYTHON="${CAPTAIN_CAPX_PYTHON:-/opt/captain/capx/.venv/bin/python}"
-    export POLICY_GPU_UTIL=${CAPTAIN_POLICY_GPU_UTIL:-0.45} MOLMO_GPU_UTIL=${CAPTAIN_MOLMO_GPU_UTIL:-$molmo_util}     # both vLLMs on one card, or Molmo2 alone
+    export POLICY_GPU_UTIL=${CAPTAIN_POLICY_GPU_UTIL:-0.40} MOLMO_GPU_UTIL=${CAPTAIN_MOLMO_GPU_UTIL:-$molmo_util}     # both vLLMs on one card, or Molmo2 alone
     export SAM3_CHECKPOINT="$CAPTAIN_MODELS_DIR/sam3/sam3.pt" MOLMO_MODEL="${CAPTAIN_MOLMO_MODEL:-$CAPTAIN_MODELS_DIR/Molmo2-8B}"
     if [ "${MOLMO_MODEL#s3://}" != "$MOLMO_MODEL" ]; then
       # An s3:// Molmo streams its safetensors; only the metadata is cached. The services image does not carry the

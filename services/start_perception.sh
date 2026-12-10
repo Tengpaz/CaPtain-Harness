@@ -11,7 +11,7 @@
 #                    [allenai/Molmo2-8B]. An s3:// path streams the safetensors with Run:ai Model Streamer, so only
 #                    metadata is cached locally; vLLM needs runai-model-streamer[s3] installed (rab's services job does it).
 #   SAM3_GPU / MOLMO_GPU  CUDA device indices [the scheduler's CUDA_VISIBLE_DEVICES, else 0 / the same]
-#   MOLMO_GPU_UTIL   vLLM --gpu-memory-utilization for Molmo                             [0.45]
+#   MOLMO_GPU_UTIL   vLLM --gpu-memory-utilization for Molmo                             [0.50]
 #   HOST             bind address (keep 127.0.0.1 unless env servers run on other hosts)  [127.0.0.1]
 #   LOG_DIR          [./logs/services]
 # On a cluster whose jobs are containers, the scheduler names the job's GPUs in CUDA_VISIBLE_DEVICES: it is kept then.
@@ -50,7 +50,7 @@ fi
 if [ "$what" = molmo ] || [ "$what" = all ]; then
   CUDA_VISIBLE_DEVICES=${MOLMO_GPU:-${CUDA_VISIBLE_DEVICES:-0}} setsid nohup "${VLLM_BIN:-vllm}" serve "$MOLMO_MODEL" \
     --served-model-name allenai/Molmo2-8B Molmo2-8B molmo --host "${HOST:-127.0.0.1}" --port 8122 --trust-remote-code \
-    --max-model-len 16384 --max-num-batched-tokens 16384 --gpu-memory-utilization "${MOLMO_GPU_UTIL:-0.45}" \
+    --max-model-len 16384 --max-num-batched-tokens 16384 --gpu-memory-utilization "${MOLMO_GPU_UTIL:-0.50}" \
     --limit-mm-per-prompt '{"image":2}' ${MOLMO_ARGS[@]+"${MOLMO_ARGS[@]}"} > "$LOG_DIR/molmo_vllm.log" 2>&1 < /dev/null &
   echo "molmo pid=$!  (log $LOG_DIR/molmo_vllm.log)"
 fi
