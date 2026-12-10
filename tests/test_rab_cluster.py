@@ -1040,6 +1040,19 @@ def test_the_config_script_refuses_what_it_cannot_read(tmp_path):
     assert script.from_smoke(config, {"hand": {"suggested": {"right": good}}}, "right") == {
         "tcp_offset_local_m": [0.01, 0.0, 0.09], "gripper.max_width_m": 0.08, "gripper.fingertip_depth_m": 0.02}
     assert config == {"primary_arm": "right", "calibration": {"tcp_offset_local_m": [0.01, 0.0, 0.09], "gripper": {"max_width_m": 0.08, "fingertip_depth_m": 0.02}}}
+    g1 = {"tcp_offset_local_m": [0.0, 0.0, -0.0309], "gripper.max_width_m": 0.0824, "gripper.fingertip_depth_m": -0.0027,   # the hand as the first
+          "gripper.behind_tcp_m": 0.0588, "gripper.finger_thickness_m": 0.0276, "gripper.pad_height_m": 0.0561,             # GPU run measured it
+          "closing_axis_tcp": [-1.0, 0.0, 0.0], "note": "read, and left out: not a length"}
+    config = {"primary_arm": "right"}
+    set_ = script.from_smoke(config, {"hand": {"suggested": {"right": g1}}}, "right")
+    assert set_["gripper.fingertip_depth_m"] == -0.0027 and set_["gripper.behind_tcp_m"] == 0.0588      # the tips behind the TCP: as measured
+    assert config["calibration"]["gripper"] == {"max_width_m": 0.0824, "fingertip_depth_m": -0.0027, "behind_tcp_m": 0.0588,
+                                               "finger_thickness_m": 0.0276, "pad_height_m": 0.0561}
+    with pytest.raises(SystemExit, match="gripper.pad_height_m is not positive"):
+        script.from_smoke({}, {"hand": {"suggested": {"right": {**g1, "gripper.pad_height_m": 0.0}}}}, "right")
+    without = {key: value for key, value in g1.items() if key != "gripper.behind_tcp_m"}
+    with pytest.raises(SystemExit, match="no gripper.behind_tcp_m"):
+        script.from_smoke({}, {"hand": {"suggested": {"right": without}}}, "right")
     for broken, why in (({"hand": {}}, "no reading of the right hand"),
                         ({"hand": {"suggested": {"left": good}}}, "no reading of the right hand"),
                         ({"hand": {"suggested": {"right": {"tcp_offset_local_m": [0, 0]}}}}, "has no gripper.max_width_m"),

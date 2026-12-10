@@ -125,11 +125,20 @@ class MeasuredCalibration:
     profile_id: str = "robotagentbench-g1-v0"
     finger_height_m: float | None = None              # the calibration profile's optional number, passed on
 
+    @property
+    def pad_reach_m(self) -> float:
+        """How far the finger pads reach from the grasp contact centre along the approach axis: the shorter of their
+        distance to the tips and to their root. The stack's tools take a finger's depth to be this (a slab of the target
+        about the centre, and `fingertip_depth_m` of the public gripper profile, which has to be positive); the twin
+        takes it for where the tips are, which for this hand is behind its TCP."""
+        along = self.tcp_offset_local_m[2]
+        return min(self.hand.fingertip_depth_m - along, self.hand.behind_m + along)
+
     def profile(self, model: RobotModel) -> dict[str, Any]:
         """captain-calibration/v1 for the G1: the hand-to-EEF transform is the benchmark's own (its robot contract puts
         the TCP at the gripper's centre link); everything else is measured."""
         gripper: dict[str, Any] = {"profile_id": "agibot-g1-hand-v0", "max_width_m": self.hand.max_width_m,
-                                   "fingertip_depth_m": self.hand.fingertip_depth_m}
+                                   "fingertip_depth_m": self.pad_reach_m}
         if self.finger_height_m is not None:
             gripper["finger_height_m"] = self.finger_height_m
         return {
@@ -152,16 +161,22 @@ def measured_calibration(config: Mapping[str, Any]) -> MeasuredCalibration:
     missing = [] if isinstance(offset, (list, tuple)) and len(offset) == 3 and all(_number(v) for v in offset) else [
         "tcp_offset_local_m"]
     missing += [f"gripper.{name}" for name in ("max_width_m", "fingertip_depth_m")
-                if not (_number(gripper.get(name)) and gripper[name] > 0)]
+                if not _number(gripper.get(name))]
+    if gripper.get("max_width_m") is not None and not missing and not gripper["max_width_m"] > 0:
+        missing.append("gripper.max_width_m")          # the opening is a width; where the tips are may be behind the TCP
     if missing:
         raise ValueError("this backend needs measurements the benchmark does not publish: " + ", ".join(missing)
                          + ". Put them under \"calibration\" in the backend config (see docs/harness.md);"
                          " nothing is guessed.")
     height = gripper.get("finger_height_m")
     hand = HandGeometry.from_config({name: value for name, value in gripper.items() if name != "finger_height_m"})
-    return MeasuredCalibration(tcp_offset_local_m=(float(offset[0]), float(offset[1]), float(offset[2])), hand=hand,
-                                profile_id=str(stated.get("profile_id", "robotagentbench-g1-v0")),
-                                finger_height_m=float(height) if _number(height) and height > 0 else None)
+    measured = MeasuredCalibration(tcp_offset_local_m=(float(offset[0]), float(offset[1]), float(offset[2])), hand=hand,
+                                    profile_id=str(stated.get("profile_id", "robotagentbench-g1-v0")),
+                                    finger_height_m=float(height) if _number(height) and height > 0 else None)
+    if measured.pad_reach_m <= 0:
+        raise ValueError("tcp_offset_local_m is not between the finger pads along the approach axis: the grasp contact "
+                         f"centre is {measured.pad_reach_m:.4f} m from them")
+    return measured
 
 
 def scene_inputs(config: Mapping[str, Any]) -> tuple[str, list[str], list[str]]:

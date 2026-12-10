@@ -61,11 +61,17 @@ def from_smoke(config: dict, report: dict, arm: str) -> dict[str, object]:
     set_: dict[str, object] = {"tcp_offset_local_m": [number(value, "tcp_offset_local_m") for value in offset]}
     for key in HAND[1:]:
         value = number(suggested[key], key)
-        if value <= 0:
-            raise SystemExit(f"{key} is not positive: {value}")
+        if key != "gripper.fingertip_depth_m" and value <= 0:     # the opening is a width; where the tips are is a
+            raise SystemExit(f"{key} is not positive: {value}")   # position: behind the TCP for the benchmark's G1 hand
         set_[key] = value
-    if "gripper.behind_tcp_m" in suggested:          # measured since the first GPU run; the twin's default is 1.5 tip depths
-        set_["gripper.behind_tcp_m"] = number(suggested["gripper.behind_tcp_m"], "gripper.behind_tcp_m")
+    for key, value in suggested.items():             # the pads' other lengths, measured since the first GPU run; the twin
+        if key.startswith("gripper.") and key not in HAND:   # has a default for each, and none for a tip behind the TCP
+            set_[key] = number(value, key)
+            if set_[key] <= 0:
+                raise SystemExit(f"{key} is not positive: {set_[key]}")
+    if set_["gripper.fingertip_depth_m"] <= 0 and "gripper.behind_tcp_m" not in set_:
+        raise SystemExit("the finger tips stop short of the TCP, and the reading has no gripper.behind_tcp_m: where the "
+                         "fingers start behind it")
     calibration = config.setdefault("calibration", {})
     calibration["tcp_offset_local_m"] = set_["tcp_offset_local_m"]
     calibration.setdefault("gripper", {}).update(

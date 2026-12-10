@@ -198,19 +198,26 @@ def smoke(config: dict, task: dict, out: Path, *, seed: int, camera_file: Path |
         for arm in ARMS:
             if opened and shut and opened.get(arm) and shut.get(arm):
                 pad = opened[arm]["pads"]["outer"]
+                both = list(opened[arm]["pads"].values())
                 inner = opened[arm]["pads"]["inner"]                           # the two faces that meet when the jaw shuts
                 width = inner["min_tcp_m"][0] - pad["max_tcp_m"][0] if inner["centre_tcp_m"][0] > pad["centre_tcp_m"][0] \
                     else pad["min_tcp_m"][0] - inner["max_tcp_m"][0]
                 report["hand"].setdefault("suggested", {})[arm] = {
                     "tcp_offset_local_m": _grasp_centre(opened[arm]["pads"]),
                     "gripper.max_width_m": round(float(width), 4),
-                    "gripper.fingertip_depth_m": round(max(p["max_tcp_m"][2] for p in opened[arm]["pads"].values()), 4),
-                    "gripper.behind_tcp_m": round(-min(p["min_tcp_m"][2] for p in opened[arm]["pads"].values()), 4),
+                    "gripper.fingertip_depth_m": round(max(p["max_tcp_m"][2] for p in both), 4),
+                    "gripper.behind_tcp_m": round(-min(p["min_tcp_m"][2] for p in both), 4),
+                    # the twin's shape, as the pads are: thick across the closing axis, wide along its normal (the larger
+                    # pad: the outer one carries more of the finger), long along the approach axis where both pads are
+                    "gripper.finger_thickness_m": round(max(p["max_tcp_m"][0] - p["min_tcp_m"][0] for p in both), 4),
+                    "gripper.finger_width_m": round(max(p["max_tcp_m"][1] - p["min_tcp_m"][1] for p in both), 4),
+                    "gripper.pad_height_m": round(min(p["max_tcp_m"][2] for p in both) - max(p["min_tcp_m"][2] for p in both), 4),
                     "closing_axis_tcp": opened[arm]["closing_axis_tcp"],
                     "note": "for the backend config's calibration: the grasp centre in the TCP frame; the opening between "
                             "the pads' facing surfaces with the jaw open; how far the pads reach beyond the TCP along the "
-                            "approach axis, and behind it. The closing axis should be the TCP's x (the twin's assumption), "
-                            "the sign does not matter"}
+                            "approach axis, and behind it (negative: the benchmark's TCP sits ahead of the finger tips); "
+                            "and the pads' own three lengths, for the twin's stand-in. The closing axis should be the "
+                            "TCP's x (the twin's assumption), the sign does not matter"}
         _show("hand", report["hand"])
 
         # base: a short straight move

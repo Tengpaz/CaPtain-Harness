@@ -912,6 +912,54 @@ def test_arm_twin_fingers_follow_the_stacks_convention_and_never_collide_with_ea
         HandGeometry.from_config({"max_width_m": 0.08, "fingertip_depth_m": 0.05, "tentacles": 6})
 
 
+def test_a_hand_whose_tips_stop_short_of_its_tcp_is_stood_in_for_as_it_is(tmp_path: Path) -> None:
+    """The benchmark's G1 hand as measured on the first GPU run (every pad vertex in the TCP frame, both hands alike):
+    the pads end 2.7 mm behind a TCP that sits ahead of the finger tips, start 58.8 mm behind it, are 27.6 mm thick and
+    82 mm apart when the jaw is open, with the grasp centre midway between them. The twin's fingers are where the pads
+    are, and what the stack reads as the finger's depth is the pads' reach from that centre, not their distance from the
+    TCP (which would be negative, and is not what its tools mean by it)."""
+    import xml.etree.ElementTree as ET
+
+    from captain_harness.adapters.robotagentbench.capx_episode import measured_calibration
+    from captain_harness.adapters.robotagentbench.twin import HandGeometry
+
+    measured = {"max_width_m": 0.0824, "fingertip_depth_m": -0.0027, "behind_tcp_m": 0.0588,
+                "finger_thickness_m": 0.0276, "finger_width_m": 0.0604, "pad_height_m": 0.0561}
+    hand = HandGeometry.from_config(measured)
+    model = _synthetic_model(tmp_path)
+    xml = ET.fromstring(build_arm_twin(model, "right", hand=hand))
+    mujoco.MjModel.from_xml_string(ET.tostring(xml, encoding="unicode"))       # a model MuJoCo takes: positive sizes
+    geoms = {geom.get("name"): geom for geom in xml.iter("geom")}
+    finger, pad = geoms["gripper0_finger1_collision"], geoms["gripper0_finger1_pad_collision"]
+    def box(node) -> tuple[np.ndarray, np.ndarray]:
+        return np.array(node.get("size").split(), float), np.array(node.get("pos").split(), float)   # half-size, centre
+    size_f, pos_f = box(finger)
+    assert pos_f[2] - size_f[2] == pytest.approx(-0.0588) and pos_f[2] + size_f[2] == pytest.approx(-0.0027)   # where the pads are
+    assert abs(pos_f[0]) - size_f[0] == pytest.approx(0.0) and abs(pos_f[0]) + size_f[0] == pytest.approx(0.0276)   # the inner face on the centre line
+    size_p, pos_p = box(pad)
+    assert pos_p[2] - size_p[2] == pytest.approx(-0.0588) and pos_p[2] + size_p[2] == pytest.approx(-0.0027)   # the whole pad face
+    assert xml.find(".//joint[@name='gripper0_finger_joint1']").get("range").split()[1] == pytest.approx(str(0.0412))
+    with pytest.raises(ValueError, match="states behind_tcp_m"):
+        HandGeometry(max_width_m=0.0824, fingertip_depth_m=-0.0027)
+    with pytest.raises(ValueError, match="a length along the approach axis"):
+        HandGeometry(max_width_m=0.0824, fingertip_depth_m=-0.06, behind_tcp_m=0.0588)
+    with pytest.raises(ValueError, match="has to measure"):
+        HandGeometry.from_config({"max_width_m": 0.0824, "behind_tcp_m": 0.0588})
+    with pytest.raises(ValueError, match="max_width_m"):
+        measured_calibration({"calibration": {"tcp_offset_local_m": [0.0, 0.0, -0.031],
+                                              "gripper": {**measured, "max_width_m": 0.0}}})
+    with pytest.raises(ValueError, match="not between the finger pads"):
+        measured_calibration({"calibration": {"tcp_offset_local_m": [0.0, 0.0, 0.0], "gripper": measured}})
+    calibration = measured_calibration({"calibration": {"tcp_offset_local_m": [0.0, 0.0, -0.031], "gripper": measured}})
+    assert calibration.pad_reach_m == pytest.approx(0.0278)                       # the root's side: 58.8 - 31 mm
+    profile = calibration.profile(model)
+    gripper = profile["gripper"]
+    assert gripper["fingertip_depth_m"] == pytest.approx(0.0278) and gripper["max_width_m"] == pytest.approx(0.0824)
+    ahead = measured_calibration({"calibration": {"tcp_offset_local_m": [0.0, 0.0, 0.0],           # a hand like the default one
+                                                  "gripper": {"max_width_m": 0.08, "fingertip_depth_m": 0.05}}})
+    assert ahead.pad_reach_m == pytest.approx(0.05)                                # the tips' reach beyond the TCP, as before
+
+
 # --------------------------------------------------------------------------- the full stack over the CPU double
 CA_PX_22 = {
     "observe", "segment", "select_detection", "point", "mark_point", "get_robot_state", "gripper_state",

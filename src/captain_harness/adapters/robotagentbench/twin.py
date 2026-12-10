@@ -19,6 +19,7 @@ centre line, so that a closed jaw touches and never interpenetrates, and a pad b
 """
 from __future__ import annotations
 
+import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -38,37 +39,48 @@ def _positive(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
 
 
+def _finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 @dataclass(frozen=True)
 class HandGeometry:
-    """The hand as the twin stands in for it (metres). `max_width_m` and `fingertip_depth_m` are the calibration's own
-    numbers: the opening between the fingers when the jaw is fully open, and how far the finger tips reach beyond the
-    TCP along the approach axis. The rest is the twin's shape: the operator's if the config states it, else a default."""
+    """The hand as the twin stands in for it (metres), in the TCP frame: x the closing axis, +z towards the finger tips.
+    `max_width_m` and `fingertip_depth_m` are the calibration's own numbers: the opening between the fingers when the
+    jaw is fully open, and where the finger tips are along the approach axis: how far they reach beyond the TCP, or
+    negative when they stop short of it. The benchmark's G1 hand is of that kind (measured on the first GPU run: its
+    pads end 2.7 mm behind a TCP that sits ahead of the finger tips), so such a hand states `behind_tcp_m` too. The rest
+    is the twin's shape: the operator's if the config states it, else a default."""
 
     max_width_m: float
-    fingertip_depth_m: float
-    finger_thickness_m: float = 0.02       # across the closing axis, from the inner face outwards
-    finger_width_m: float = 0.04           # across the closing axis's normal
+    fingertip_depth_m: float                # beyond the TCP; negative when the tips stop short of it
+    finger_thickness_m: float = 0.02        # across the closing axis, from the inner face outwards
+    finger_width_m: float = 0.04            # across the closing axis's normal
     pad_thickness_m: float = 0.004
-    pad_height_m: float = 0.024            # along the approach axis
-    behind_tcp_m: float | None = None      # where the fingers start behind the TCP; None: 1.5 x the tip depth
+    pad_height_m: float = 0.024             # along the approach axis, from the tip backwards
+    behind_tcp_m: float | None = None       # where the fingers start behind the TCP; None: 1.5 x the tip depth
 
     def __post_init__(self) -> None:
-        values = (self.max_width_m, self.fingertip_depth_m, self.finger_thickness_m, self.finger_width_m,
-                  self.pad_thickness_m, self.pad_height_m, 1.0 if self.behind_tcp_m is None else self.behind_tcp_m)
-        if not all(_positive(v) for v in values):
-            raise ValueError("the hand geometry needs positive, finite lengths in metres")
+        lengths = (self.max_width_m, self.finger_thickness_m, self.finger_width_m, self.pad_thickness_m, self.pad_height_m,
+                   1.0 if self.behind_tcp_m is None else self.behind_tcp_m)
+        if not all(_positive(v) for v in lengths) or not _finite(self.fingertip_depth_m):
+            raise ValueError("the hand geometry needs finite lengths in metres, its widths positive")
+        if self.behind_tcp_m is None and self.fingertip_depth_m <= 0:
+            raise ValueError("a hand whose finger tips do not reach past its TCP states behind_tcp_m: where its fingers "
+                             "start behind it")
+        if self.fingertip_depth_m + self.behind_m <= 0:
+            raise ValueError("the fingers need a length along the approach axis: fingertip_depth_m + behind_tcp_m")
         if 2 * self.pad_thickness_m > self.finger_thickness_m or self.pad_height_m > self.fingertip_depth_m + self.behind_m:
             raise ValueError("the pad must fit in its finger")
 
     @classmethod
     def from_config(cls, gripper: Mapping[str, Any]) -> "HandGeometry":
         """The calibration's `gripper` block: the two measured lengths are required, every shape number is optional."""
-        fields = {f for f in cls.__dataclass_fields__ if f != "behind_tcp_m"}
-        unknown = set(gripper) - fields - {"profile_id"}
-        if unknown:
+        unknown = set(gripper) - set(cls.__dataclass_fields__) - {"profile_id"}     # behind_tcp_m among them: it was
+        if unknown:                                                               # refused as unknown before its first use
             raise ValueError(f"unknown hand geometry in the backend config: {', '.join(sorted(unknown))}")
-        values = {name: gripper[name] for name in fields | {"behind_tcp_m"} if gripper.get(name) is not None}
-        if not all(_positive(values.get(name)) for name in ("max_width_m", "fingertip_depth_m")):
+        values = {name: gripper[name] for name in cls.__dataclass_fields__ if gripper.get(name) is not None}
+        if not _positive(values.get("max_width_m")) or not _finite(values.get("fingertip_depth_m")):
             raise ValueError("the backend config has to measure gripper.max_width_m and gripper.fingertip_depth_m")
         return cls(**values)
 
@@ -140,7 +152,8 @@ def build_arm_twin(model: RobotModel, arm: str, *, hand: HandGeometry | None = N
         raise ValueError("the model has no gripper centre link where the contract puts the TCP")
     grip.set("name", GRIP_BODY)
     ET.SubElement(grip, "site", {"name": GRIP_SITE, "size": "0.001", "pos": "0 0 0"})
-    tip, behind = hand.fingertip_depth_m, hand.behind_m     # in the TCP frame: x closing, +z towards the finger tips
+    tip, behind = hand.fingertip_depth_m, hand.behind_m     # in the TCP frame: x closing, +z towards the finger tips;
+    # the tips at +z: beyond the TCP for most hands, short of it for one whose TCP sits ahead of them
     number = lambda value: f"{value:.6g}"  # noqa: E731
     for index, sign in ((1, "-"), (2, "")):       # two jaws sliding apart along the TCP's x, its closing axis
         body = ET.SubElement(grip, "body", {"name": FINGER_BODIES[index - 1], "pos": "0 0 0"})
