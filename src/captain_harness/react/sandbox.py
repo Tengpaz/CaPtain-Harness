@@ -38,7 +38,7 @@ def _prepare_user_sandbox(workspace: Path, hidden_dirs: Sequence[Path], uid: int
     for hidden in hidden_dirs:
         if not hidden.exists():
             continue
-        if hidden == workspace or workspace in hidden.parents:
+        if hidden in workspace.parents:
             hidden.chmod(0o711)           # traverse to the workspace, but do not list the run
         else:
             hidden.chmod(0o700)           # unreachable to the model's uid
