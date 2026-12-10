@@ -79,7 +79,11 @@ A job that finds no quota, or no node, waits in the queue and starts when some i
 
 While it waits, `rab shell` does not repeat what the launcher says: each of its lines is printed once (lines that differ in their numbers only are one line), a line whose meaning is not in it has a `rab:` line under it that says the meaning (they are the platform manual's, *rlaunch: 看懂报错信息*), and one line is drawn again in place: how long the job has been waited for, of the limit, and where it is — queued (no GPU free in the quota group or the pool) or starting (its node is pulling the image) —, read of the platform by the job's name every five seconds. Ctrl-C gives the job up; `rab shell --plain` is the launcher's output as it is. A value the launcher is given under a name that holds a key is never printed. The relay, `scripts/rab_launch_status.py`, is exercised against a stand-in for the launcher in `tests/test_rab_launch_status.py`, not yet against the launcher itself: a line of the real one that it reads badly is to be added there.
 
-Every check ends PASS (`runs/node-check/report.json` has the details of a WARN; a FAIL names what the node lacks). Then the first scene, the hand and the wrist:
+Every check ends PASS (`runs/node-check/report.json` has the details of a WARN; a FAIL names what the node lacks).
+
+Two node properties this installation has met are worth checking before a long queue: Isaac Sim 5.1 was validated against the NVIDIA R580 driver branch, and on the H200 pool's 595.71.05 (R590) its RTX renderer segfaults in `librtx.scenedb.plugin.so` during start-up; use a node with 580.65.06 (or another R580 build), since a container inherits the host driver. And the public GPU pool admits a privileged container only at the 8-GPU tier, so a one-GPU job cannot let bwrap mount a fresh `/proc`; set `CAPTAIN_SANDBOX=user` (see `Sandbox.detect`) to run the model as a per-episode uid with the run's hidden directories root-only.
+
+Then the first scene, the hand and the wrist:
 
 ```bash
 rab config                         # the backend config, from configs/benchmarks/robotagentbench_g1_capx_job.json
