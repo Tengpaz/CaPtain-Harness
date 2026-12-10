@@ -14,7 +14,8 @@ LOG_DIR=${LOG_DIR:-$PWD/logs/services}; mkdir -p "$LOG_DIR"
 export VLLM_USE_FLASHINFER_SAMPLER=${VLLM_USE_FLASHINFER_SAMPLER:-0}
 CUDA_VISIBLE_DEVICES=${POLICY_GPU:-${CUDA_VISIBLE_DEVICES:-0}} setsid nohup "${VLLM_BIN:-vllm}" serve "$MODEL" --served-model-name "${SERVED_NAME:-captain-4b}" \
   --host "${HOST:-127.0.0.1}" --port "$PORT" --dtype bfloat16 --gpu-memory-utilization "${POLICY_GPU_UTIL:-0.60}" \
-  --max-model-len 81920 --enable-prefix-caching --limit-mm-per-prompt '{"image":12}' --max-num-seqs 16 \
+  --max-model-len "${POLICY_MAX_MODEL_LEN:-81920}" --enable-prefix-caching --limit-mm-per-prompt '{"image":12}' \
+  --max-num-seqs "${POLICY_MAX_NUM_SEQS:-16}" \
   --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml --gdn-prefill-backend triton \
   > "$LOG_DIR/policy_$PORT.log" 2>&1 < /dev/null &
 echo "policy pid=$!  (log $LOG_DIR/policy_$PORT.log); wait for: curl -s http://127.0.0.1:$PORT/v1/models"
