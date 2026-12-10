@@ -72,12 +72,15 @@ MOBILE_GUIDE = """## This robot's arms, and how to get to an object (generic)
   show what is in front of the cameras.
 - An object lower than about 0.75 m above the floor (a sofa or table top) cannot be reached where the trunk starts:
   lower it first, e.g. `set_trunk(lift_m=0.0, waist_pitch_rad=0.8)`, then observe again and reach 0.4-0.7 m in
-  front of the base. The head camera is on the trunk: `set_trunk(head_yaw_rad=...)` turns it without driving.
+  front of the base.
 - A motion has to fit its budget: the distance must be at most `max_speed_m_s * max_duration_s`. A move rejected
   with `insufficient_command_duration` was too slow for how far it had to go: raise the speed (0.1 m/s is normal
   for a free-space move) or split the motion, and keep the duration for the distance.
-- The head camera shows only what is in front of it. An object that is not in the image has not been seen: turn
-  until it is, instead of measuring where it should be.
+- The head camera starts pointed down at what is right in front of the robot (in the kitchen tasks: the counter top).
+  To see the room, look up and around first: `set_trunk(head_pitch_rad=-0.3)` raises the view (about -0.35 is its
+  limit), `head_yaw_rad` between -1.57 and 1.57 turns it left and right; observe again after each.
+- An object that is not in an image has not been seen: turn, or drive and look, until it is, instead of measuring
+  where it should be.
 """
 # The paragraph of the guide for an episode that gives the explored map (scene.options.navigation_map).
 NAVIGATION_MAP_GUIDE = """- With every observation comes a read-only top-down map of the static scene that the head camera has revealed so
