@@ -391,19 +391,21 @@ def test_the_caches_of_a_finished_run_are_pruned_and_a_live_run_keeps_its_own(tm
         scene_server._RUN_LOCK = None
 
 
-def test_the_simulator_waits_for_a_card_somebody_else_holds() -> None:
+def test_the_simulator_waits_for_a_card_somebody_else_holds(monkeypatch) -> None:
     """The benchmark admits a GPU only when nobody else holds it. Where the card is shared with work that is not the
     harness's, the client waits (CAPTAIN_WAIT_FREE_GPU) until nvidia-smi lists no process on it, and says so when the
-    wait runs out; without the variable it asks nothing."""
+    wait runs out; without the variable it asks nothing. A job whose scene was approved for a shared card and names a
+    margin (CAPTAIN_GPU_MIN_FREE_MB) starts beside what leaves that much memory, and not beside what leaves less."""
     from captain_harness.adapters.robotagentbench import scene
 
-    readings = iter([" 4092004\n", "", ""])
+    monkeypatch.delenv("ROBOTAGENTBENCH_ALLOW_SHARED_GPU", raising=False)
+    monkeypatch.delenv(scene.GPU_MIN_FREE_ENV, raising=False)
+    readings = iter([("4092004, 6212 MiB\n", ""), ("", ""), ("", ""), ("", "")])
     waits, now = [], [0.0]
 
     def run(argv, **keywords):
-        assert argv[0] == "nvidia-smi" and argv[-2:] == ["--query-compute-apps=pid", "--format=csv,noheader"]
-        assert argv[1:3] == ["--id", "0"] if "--id" in argv else len(argv) == 3
-        return subprocess.CompletedProcess(argv, 0, stdout=next(readings, ""))
+        assert argv[0] == "nvidia-smi" and argv[1:3] == ["--id", "0"] if "--id" in argv else argv[0] == "nvidia-smi"
+        return subprocess.CompletedProcess(argv, 0, stdout=next(readings, ("", ""))[0])
 
     assert scene.wait_free_gpu(0, 600, sleep=waits.append, clock=lambda: now[0], run=run)      # somebody's, then free
     assert waits == [15]
@@ -415,13 +417,28 @@ def test_the_simulator_waits_for_a_card_somebody_else_holds() -> None:
 
     assert not scene.wait_free_gpu(0, 60, sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
                                   clock=lambda: now[0], run=failing)                        # no reading: held, to the end
-    monkey = pytest.MonkeyPatch()
-    monkey.setenv("CAPTAIN_WAIT_FREE_GPU", "1")
-    monkey.setattr(scene, "wait_free_gpu", lambda index, seconds: False)
+
+    def shared(argv, **keywords):                 # a 24564 MiB card with a 14546 MiB job on it
+        if "--query-compute-apps=pid,used_memory" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="1497495, 14546 MiB\n")
+        return subprocess.CompletedProcess(argv, 0, stdout="24564, 20620\n")
+
+    free, others, left = scene.card_free(0, run=shared)
+    assert not free and others == 1 and left == -1                                   # nobody approved a shared card
+    monkeypatch.setenv("ROBOTAGENTBENCH_ALLOW_SHARED_GPU", "YES")
+    assert scene.card_free(0, run=shared) == (False, 1, -1)                          # approved, no margin named
+    monkeypatch.setenv(scene.GPU_MIN_FREE_ENV, "3000")
+    assert scene.card_free(0, run=shared) == (True, 1, 3944)
+    monkeypatch.setenv(scene.GPU_MIN_FREE_ENV, "5000")
+    assert scene.card_free(0, run=shared) == (False, 1, 3944)
+    monkeypatch.undo()
+
+    monkeypatch.setenv("CAPTAIN_WAIT_FREE_GPU", "1")
+    monkeypatch.setattr(scene, "wait_free_gpu", lambda index, seconds: False)
     config = {"control": {"control_frequency_hz": 20}, "scene": {"launch_argv": [sys.executable, "-m", "no.such.module"]}}
     with pytest.raises(RuntimeError, match="another process still holds the GPU after 1 s"):
         scene.RabScene(config, {}, seed=0, log_path=None)
-    monkey.undo()
+    monkeypatch.undo()
 
 
 def test_the_explored_map_rides_on_every_observation_when_asked(tmp_path: Path) -> None:

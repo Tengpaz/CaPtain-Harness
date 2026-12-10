@@ -77,29 +77,51 @@ SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")   # as the benchmark's o
 
 
 GPU_WAIT_ENV = "CAPTAIN_WAIT_FREE_GPU"   # seconds: where the card is shared with work that is not the harness's, the
-                                         # simulator is started once nobody else holds it [0: the benchmark's refusal stands]
+                                         # simulator is started once the card is free by the rule below [0: no waiting]
+GPU_MIN_FREE_ENV = "CAPTAIN_GPU_MIN_FREE_MB"   # with ROBOTAGENTBENCH_ALLOW_SHARED_GPU=YES for the scene: the card counts as
+                                         # free while the other processes on it leave this much of its memory [0: nobody else]
+
+
+def card_free(index: int | None, run=subprocess.run) -> tuple[bool, int, int]:
+    """(free by the rule, other processes on the card, MiB they leave free): nobody else on it, or - where the
+    operator approved a shared card for the scene and named a margin - the others leaving that much of its memory."""
+    asked = ["--id", str(index)] if index is not None else []
+    try:
+        done = run(["nvidia-smi", *asked, "--query-compute-apps=pid,used_memory", "--format=csv,noheader"],
+                   capture_output=True, text=True, timeout=30)
+        others = [line for line in done.stdout.splitlines() if line.strip()]
+        if done.returncode != 0:
+            return False, -1, -1
+        if not others:
+            return True, 0, -1
+        margin = float(os.environ.get(GPU_MIN_FREE_ENV) or 0)
+        if margin <= 0 or os.environ.get("ROBOTAGENTBENCH_ALLOW_SHARED_GPU") != "YES":
+            return False, len(others), -1
+        free = run(["nvidia-smi", *asked, "--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits"],
+                   capture_output=True, text=True, timeout=30)
+        total, used = (float(value) for value in free.stdout.strip().split(",")[:2])
+        return free.returncode == 0 and total - used >= margin, len(others), int(total - used)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False, -1, -1
 
 
 def wait_free_gpu(index: int | None, seconds: float, sleep=time.sleep, clock=time.monotonic, run=subprocess.run) -> bool:
-    """Whether no other process holds the GPU, waited for up to ``seconds``.
+    """Whether the GPU is free by the rule of ``card_free``, waited for up to ``seconds``.
 
     The benchmark admits a GPU only when nobody else holds it (more than 32 MiB in its memory, a kernel running).
     Where the card is shared with work that is not the harness's, that refusal costs episodes: on the RTX 4090 box
     (2026-12-11) another job took the card while an episode ran, and the six episodes queued after it each failed to
-    start in 26 s. ``nvidia-smi --query-compute-apps`` lists what holds the card; the simulator of a closed episode
-    is gone by then (the client waited for its exit), so a process listed is somebody else's. A reading that could not
+    start in 26 s; it later took the card again 23 s after it looked free, and six waits of 480 s ran out. A job of
+    this installation that shares the card (the operator's approval, ROBOTAGENTBENCH_ALLOW_SHARED_GPU) and names a
+    margin (CAPTAIN_GPU_MIN_FREE_MB) starts beside what leaves that much memory. The simulator of a closed episode is
+    gone by then (the client waited for its exit), so a process listed is somebody else's. A reading that could not
     be taken counts as held."""
     if seconds <= 0:
         return True
     deadline = clock() + seconds
     while True:
-        try:
-            done = run(["nvidia-smi", *(["--id", str(index)] if index is not None else []),
-                        "--query-compute-apps=pid", "--format=csv,noheader"], capture_output=True, text=True, timeout=30)
-            held = done.returncode != 0 or any(line.strip() for line in done.stdout.splitlines())
-        except (OSError, subprocess.TimeoutExpired):
-            held = True
-        if not held:
+        free, _others, _left = card_free(index, run)
+        if free:
             return True
         if clock() >= deadline:
             return False
