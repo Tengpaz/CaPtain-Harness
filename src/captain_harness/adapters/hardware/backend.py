@@ -36,6 +36,41 @@ class XR1ActionBackend(ClosingMonitoredPossessionActionBackend):
         return (tuple(np.asarray(frame.intrinsics, float).ravel()),
                 tuple(self.camera_extrinsics(name).ravel()))
 
+    def gripper_contact_envelope(self) -> dict[str, object] | None:
+        """The twin's two finger pads, in its own TCP frame (the hand axes): what the stack's pad-sweep checks need.
+        The benchmark publishes no hand geometry, so the twin's finger pads stand in for it; they are built from the
+        operator's measurements (`HandGeometry`) and move with the simulated fingers."""
+        import mujoco
+
+        env = self._xr1_env
+        model, data = env.twin_model, env.twin_data
+        try:
+            mujoco.mj_forward(model, data)
+            eef = model.body("gripper0_eef").id
+            rotation = np.asarray(data.xmat[eef], float).reshape(3, 3)
+            origin = np.asarray(data.xpos[eef], float)
+            lower, upper, centers = [], [], []
+            for name in ("gripper0_finger1_pad_collision", "gripper0_finger2_pad_collision"):
+                geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+                if geom < 0:
+                    return None
+                center = rotation.T @ (np.asarray(data.geom_xpos[geom], float) - origin)
+                orientation = rotation.T @ np.asarray(data.geom_xmat[geom], float).reshape(3, 3)
+                half = np.abs(orientation) @ np.asarray(model.geom_size[geom], float)
+                centers.append(center)
+                lower.append(center - half)
+                upper.append(center + half)
+        except (AttributeError, IndexError, ValueError, mujoco.FatalError):
+            return None
+        axis = centers[1] - centers[0]
+        length = float(np.linalg.norm(axis))
+        return {"pad_min_local_m": np.min(lower, axis=0).tolist(), "pad_max_local_m": np.max(upper, axis=0).tolist(),
+                "origin_frame": "end_effector", "axes_frame": "hand", "units": "meter",
+                "rotation_end_effector_from_axes": np.eye(3).tolist(),
+                "closing_axis_local": (axis / length).tolist() if length > 1e-9 else None,
+                "closing_axis_direction": "finger1 pad centre toward finger2 pad centre; the sign is an axis convention",
+                "basis": "the kinematic twin's finger-pad boxes, built from the operator's hand measurements"}
+
     def cancel_direct_targets(self, *, cancel_gripper=False, max_open_fraction_correction=None):
         receipt = {"simulation_steps": self.simulation_steps}
         try:
