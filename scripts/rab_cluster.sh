@@ -168,6 +168,7 @@ rab_job_flags() {     # what every job of this installation shares, one flag per
   printf '%s\n' "--charged-group=$CAPTAIN_GPU_GROUP" --private-machine=group "--mount=gpfs://gpfs1/$CAPTAIN_STORAGE:$CAPTAIN_MOUNT" \
     --image-pull-policy=IfNotPresent --enable-sshd
   [ -z "${CAPTAIN_JOB_PRIVILEGED:-}" ] || printf '%s\n' --privileged=true
+  [ -z "${CAPTAIN_POSITIVE_TAGS:-}" ] || printf '%s\n' "--positive-tags=$CAPTAIN_POSITIVE_TAGS"
 }
 rab_submit_flags() { rab_job_flags; rab_eula; }
 rab_key_flag() {         # the coding model's key, to the jobs that ask the model and to no other: this shell's CAPTAIN_API_KEY
@@ -467,6 +468,7 @@ rab_restore_count() {    # <list> <launch dir> <tasks>: one line of what is rest
 }
 rab_launch_flags() {     # what else rlaunch is given for a job of one GPU: of the image named, else of the episode jobs'
   printf '%s\n' --gpu=1 --cpu="${CAPTAIN_JOB_CPU:-8}" --memory="${CAPTAIN_JOB_MEMORY:-64000}" "--image=${1:-$CAPTAIN_IMAGE}"
+  [ -z "${CAPTAIN_POSITIVE_TAGS:-}" ] || printf '%s\n' "--positive-tags=$CAPTAIN_POSITIVE_TAGS"
 }
 rab_step_shell() {
   local plain=

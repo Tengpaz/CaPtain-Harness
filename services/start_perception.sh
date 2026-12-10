@@ -16,6 +16,9 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 LOG_DIR=${LOG_DIR:-$PWD/logs/services}; mkdir -p "$LOG_DIR"
+# The job images carry vLLM's CUDA wheels but not nvcc (/usr/local/cuda). FlashInfer's sampler JITs its kernel on first
+# use, so it would fail there; Triton's sampler needs no CUDA toolkit.
+export VLLM_USE_FLASHINFER_SAMPLER=${VLLM_USE_FLASHINFER_SAMPLER:-0}
 what=${1:-all}
 if [ "$what" = sam3 ] || [ "$what" = all ]; then
   CUDA_VISIBLE_DEVICES=${SAM3_GPU:-${CUDA_VISIBLE_DEVICES:-0}} setsid nohup "${TOOLS_PYTHON:-python3}" "$HERE/sam3_server.py" --port 8114 --host "${HOST:-127.0.0.1}" \
