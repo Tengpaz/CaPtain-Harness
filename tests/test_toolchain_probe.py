@@ -3,6 +3,7 @@ import subprocess
 
 import pytest
 
+from captain_harness.react.sandbox import Sandbox
 from captain_harness.react.toolchain_probe import probe_executable, probe_entrypoint, run_probe_command
 
 
@@ -142,8 +143,8 @@ def test_code_mode_fingerprint_is_unchanged_by_the_python_contract():
     assert preflight_fingerprint(receipt) == expected
 
 
-@pytest.mark.skipif(__import__("shutil").which("bwrap") is None or __import__("shutil").which("python3") is None,
-                    reason="bwrap/python3 not available")
+@pytest.mark.skipif(not Sandbox.bwrap_isolates() or __import__("shutil").which("python3") is None,
+                    reason="bubblewrap does not isolate here (not installed, or /proc is mounted hidepid=invisible as in a job container), or python3")
 def test_python_worker_probe_runs_the_real_session_in_the_sandbox(tmp_path):
     import os
     import shutil

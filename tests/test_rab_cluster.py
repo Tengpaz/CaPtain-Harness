@@ -222,19 +222,24 @@ def test_the_eula_and_the_command_are_required_and_print_starts_nothing(tmp_path
 def test_how_the_mappings_are_made_is_chosen_from_what_the_job_can_do(tmp_path, monkeypatch):
     tool = load("rab_job_namespace", TOOL)
     monkeypatch.delenv(tool.INNER, raising=False)
-    monkeypatch.setattr(tool, "cap_sys_admin", lambda: True)
-    assert tool.choose("auto") == "mount" and tool.choose("mount") == "mount" and tool.choose("symlink") == "symlink"
-    monkeypatch.setattr(tool, "cap_sys_admin", lambda: False)
-    monkeypatch.setattr(tool.shutil, "which", lambda name: None)
-    assert tool.choose("auto") == "symlink"
     monkeypatch.setattr(tool.shutil, "which", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(tool, "unshare_works", lambda: True)
-    assert tool.choose("auto") == "unshare"                 # what bubblewrap needs too: a mount namespace of the job's own
-    monkeypatch.setattr(tool, "unshare_works", lambda: False)
+    monkeypatch.setattr(tool, "cap_sys_admin", lambda: True)
+    assert tool.unshare_arguments(True, ["again"]) == ["unshare", "--mount", "--propagation", "private", "--", "again"]
+    assert tool.choose("auto") == "unshare" and tool.choose("mount") == "mount" and tool.choose("symlink") == "symlink"
+    monkeypatch.setattr(tool, "unshare_works", lambda privileged: not privileged)   # the capability alone gets no namespace
+    assert tool.choose("auto") == "mount"                  # ...then in the job's own, where they stay for the job's life
+    monkeypatch.setattr(tool, "cap_sys_admin", lambda: False)
+    assert tool.unshare_arguments(False, ["again"]) == ["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", "--", "again"]
+    assert tool.choose("auto") == "unshare"                # what bubblewrap needs too: a mount namespace of the job's own
+    monkeypatch.setattr(tool, "unshare_works", lambda privileged: False)
     assert tool.choose("auto") == "symlink"
-    monkeypatch.setattr(tool, "unshare_works", lambda: True)
+    monkeypatch.setattr(tool, "cap_sys_admin", lambda: True)
+    monkeypatch.setattr(tool.shutil, "which", lambda name: None)
+    assert tool.choose("auto") == "mount"                  # nothing to unshare with
+    monkeypatch.setattr(tool.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(tool, "unshare_works", lambda privileged: True)
     monkeypatch.setenv(tool.INNER, "1")
-    assert tool.choose("auto") == "symlink"                 # never twice
+    assert tool.choose("auto") == "mount"                  # never twice: inside the namespace the mappings are made as they are
 
 
 def work_of(path: Path, settings: str = SETTINGS) -> Path:

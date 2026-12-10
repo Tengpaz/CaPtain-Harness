@@ -26,7 +26,9 @@ def load_check():
 
 
 def run_check(args, env=None, **kwargs):
-    return subprocess.run([sys.executable, "-B", str(CHECK), *args], cwd=ROOT, env={**os.environ, **(env or {})},
+    # Not inherited from a shell with env.sh sourced: the sandbox of its runs and the license it accepted; a test names its own
+    inherited = {key: value for key, value in os.environ.items() if key not in ("CAPTAIN_SANDBOX", "OMNI_KIT_ACCEPT_EULA")}
+    return subprocess.run([sys.executable, "-B", str(CHECK), *args], cwd=ROOT, env={**inherited, **(env or {})},
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kwargs)
 
 

@@ -293,11 +293,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.endpoint and not args.scripted and not args.model:
         print("--endpoint needs --model or POLICY_MODEL", file=sys.stderr)
         return 2
-    try:
-        sandbox = Sandbox.detect(out / "workspace", hidden_dirs=[out], require=not args.no_sandbox)
-    except RuntimeError as exc:
-        print(f"{exc}. Pass --no-sandbox for a development run without isolation.", file=sys.stderr)
-        return 2
+    if args.no_sandbox:                   # as asked, whether or not bubblewrap is installed (it was not, where this ran first)
+        sandbox = Sandbox(workspace=(out / "workspace").resolve(), hidden_dirs=(), bwrap=None)
+    else:
+        try:
+            sandbox = Sandbox.detect(out / "workspace", hidden_dirs=[out], require=True)
+        except RuntimeError as exc:
+            print(f"{exc}. Pass --no-sandbox for a development run without isolation.", file=sys.stderr)
+            return 2
+        if not Sandbox.bwrap_isolates(sandbox.bwrap):
+            print("bubblewrap is installed here but cannot isolate (a job container mounts /proc hidepid=invisible). "
+                  "Pass --no-sandbox for a development run without isolation.", file=sys.stderr)
+            return 2
     if not sandbox.enabled:
         print("warning: no sandbox (bwrap not found): the agent's session is NOT isolated; development run only",
               file=sys.stderr)

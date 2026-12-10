@@ -270,7 +270,7 @@ def test_parallel_nested_calls_have_independent_execution_records(tmp_path):
     assert len({event["tool_call_id"] for event in ended}) == 2 and events(loop)[-1]["complete"] is True
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
+@pytest.mark.skipif(not Sandbox.bwrap_isolates(), reason="bubblewrap does not isolate here: not installed, or /proc is mounted hidepid=invisible as in a job container")
 def test_shell_cannot_read_private_tool_audit(tmp_path):
     ws = tmp_path / "episode" / "workspace"
     sandbox = Sandbox.detect(ws, hidden_dirs=[ws.parent])

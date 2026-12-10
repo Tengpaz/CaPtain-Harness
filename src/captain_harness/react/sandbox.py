@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,6 +74,22 @@ class Sandbox:
         if require and not binary:
             raise RuntimeError("bwrap not found; refusing to run without a sandbox")
         return cls(workspace=workspace, hidden_dirs=hidden, bwrap=binary)
+
+    @staticmethod
+    def bwrap_isolates(bwrap: str | None = None, timeout_s: float = 30.0) -> bool:
+        """Whether bubblewrap can make its sandbox on this machine. A container whose /proc is mounted
+        hidepid=invisible, as job containers are, is refused a fresh /proc in a user namespace whatever the job's
+        capabilities are; the permission sandbox (``detect(user=True)``) is what a run uses there."""
+        binary = bwrap or shutil.which("bwrap")
+        if not binary:
+            return False
+        try:
+            done = subprocess.run([binary, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-all", "--share-net",
+                                   "--die-with-parent", "--", "/bin/true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=timeout_s)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return done.returncode == 0
 
     @property
     def enabled(self) -> bool:

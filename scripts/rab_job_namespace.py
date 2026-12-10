@@ -10,9 +10,12 @@ benchmark's worker started natively finds what it finds in its container.
     <any Python 3> scripts/rab_job_namespace.py [--isolation auto|mount|symlink] [--print] -- <command> ...
 
 How a mapping is made (`--isolation`):
-  auto      a bind mount, in this process's mount namespace when the job holds CAP_SYS_ADMIN; otherwise in a mount
-            namespace of this process's own (`unshare --user --map-root-user --mount`, which needs what bubblewrap
-            needs), and this tool starts itself again in it; otherwise a symlink
+  auto      a mount namespace of this process's own, in which the mappings are made and this tool starts itself again,
+            so that they end with the command: a job that is a machine kept for long (a debugging box) keeps none of
+            them. With CAP_SYS_ADMIN the mount namespace alone is unshared; without it a user namespace is needed to
+            get one (`unshare --user --map-root-user --mount`: what bubblewrap needs too). Where that cannot be had,
+            a bind mount in this process's own mount namespace when the job holds CAP_SYS_ADMIN (they stay for the
+            job's life), otherwise a symlink
   mount     bind mounts only
   symlink   symlinks only: one cannot stand in for a mapping nested in another
 
@@ -91,9 +94,16 @@ def cap_sys_admin() -> bool:
     return False
 
 
-def unshare_works() -> bool:
-    done = run(["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", "true"])
-    return done.returncode == 0
+def unshare_arguments(privileged: bool, again: list[str]) -> list[str]:
+    """`unshare` as it starts this tool again in a mount namespace of its own: the mount one when CAP_SYS_ADMIN is held,
+    a user namespace around it otherwise, which is what makes mount namespaces without the capability."""
+    flags = ["--mount"] if privileged else ["--user", "--map-root-user", "--mount"]
+    return ["unshare", *flags, "--propagation", "private", "--", *again]
+
+
+def unshare_works(privileged: bool) -> bool:
+    done = run(unshare_arguments(privileged, ["true"]))
+    return done is not None and done.returncode == 0
 
 
 def bind(rows: list[dict]) -> list[str]:
@@ -156,13 +166,12 @@ def icd(python: str) -> tuple[str, bytes]:
 
 
 def choose(isolation: str) -> str:
+    privileged = cap_sys_admin()
     if isolation != "auto":
         return isolation
-    if cap_sys_admin():
-        return "mount"
-    if os.environ.get(INNER) != "1" and shutil.which("unshare") and unshare_works():
-        return "unshare"
-    return "symlink"
+    if os.environ.get(INNER) == "1" or not shutil.which("unshare"):     # never twice; nothing to unshare with
+        return "mount" if privileged else "symlink"
+    return "unshare" if unshare_works(privileged) else ("mount" if privileged else "symlink")
 
 
 def main(argv=None) -> int:
@@ -195,8 +204,7 @@ def main(argv=None) -> int:
     if how == "unshare":                            # a mount namespace of this process's own, then this tool again in it
         again = [sys.executable, os.path.abspath(__file__), "--isolation", "mount", "--runtime", args.runtime,
                  "--benchmark-python", args.benchmark_python, "--", *command]
-        os.execvpe("unshare", ["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", "--", *again],
-                   {**os.environ, INNER: "1"})
+        os.execvpe("unshare", unshare_arguments(cap_sys_admin(), again), {**os.environ, INNER: "1"})
 
     errors = (bind if how == "mount" else symlink)(rows)
     for row in rows:

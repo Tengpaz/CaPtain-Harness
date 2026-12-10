@@ -130,7 +130,7 @@ def test_sandbox_argv_layout(tmp_path):
     assert Sandbox(workspace=ws, bwrap=None).wrap(["true"]) == ["true"]
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
+@pytest.mark.skipif(not Sandbox.bwrap_isolates(), reason="bubblewrap does not isolate here: not installed, or /proc is mounted hidepid=invisible as in a job container")
 def test_bwrap_sandbox_hides_output_dir_and_keeps_network(tmp_path):
     out = tmp_path / "ep"
     ws = out / "workspace"

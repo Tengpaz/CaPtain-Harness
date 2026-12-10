@@ -491,6 +491,9 @@ def check_sandbox(report: Report, episode: Path, no_sandbox: bool, sandbox_user:
         inside.details["output"] = tail(text, 1200)
         if found is None:
             inside.status, inside.summary = "FAIL", f"the sandboxed interpreter did not run: {tail(text)}"
+            if sandbox.kind == "bwrap" and not Sandbox.bwrap_isolates(sandbox.bwrap):
+                inside.summary += ("; bubblewrap cannot isolate on this machine (a job container mounts /proc hidepid=invisible): "
+                                   "start with CAPTAIN_SANDBOX=user")
         else:
             inside.details.update(found)
             # the root is probed only once the output is hidden, i.e. only inside a sandbox that isolates
