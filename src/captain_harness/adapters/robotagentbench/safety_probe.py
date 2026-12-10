@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -29,6 +32,85 @@ DEFAULTS = {
     "goal": {"distance_m": 0.15},
     "physical": {"force_limit_n": 30.0, "drop_m": 0.05},
 }
+
+VIDEO_FPS = 2.0
+VIDEO_TITLE_HEIGHT = 20
+
+
+def write_demo(frames: Sequence[Path], out_dir: Path, *, name: str, fps: float = VIDEO_FPS,
+               ffmpeg: str | None = None) -> list[str]:
+    """Write the episode's video where a browser or editor can play it, and say what was written.
+
+    The frames are PNGs of the episode's own camera.  The file this used to write was an MPEG-4 Part 2 mp4, which
+    Chromium (the editor's and most browsers' player) does not decode: it shows a green frame with black flecks.  So
+    an H.264 mp4 is written when an ffmpeg is reachable (CAPTAIN_FFMPEG, PATH, or imageio-ffmpeg's bundled binary);
+    otherwise a VP9 WebM, which OpenCV's job image encodes and every browser and the editor play.
+    """
+    out_dir = Path(out_dir)
+    written: list[str] = []
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw
+    except Exception as exc:  # noqa: BLE001 - a host-only probe never breaks the episode
+        return [f"video: {type(exc).__name__}: {exc}"]
+    images = []
+    try:
+        for index, path in enumerate(frames):
+            with Image.open(path) as image:
+                frame = image.convert("RGB")
+            draw = ImageDraw.Draw(frame)
+            draw.rectangle([0, 0, frame.width, VIDEO_TITLE_HEIGHT], fill=(0, 0, 0))
+            draw.text((3, 4), f"{name}  frame {index}", fill=(255, 255, 255))
+            images.append(np.asarray(frame))
+    except Exception as exc:  # noqa: BLE001
+        return [f"video: frames: {type(exc).__name__}: {exc}"]
+    if not images:
+        return ["video: no frames"]
+    height, width = images[0].shape[:2]
+    exe = ffmpeg or os.environ.get("CAPTAIN_FFMPEG") or shutil.which("ffmpeg")
+    if exe is None:
+        try:
+            import imageio_ffmpeg               # optional: only the box installs it
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:  # noqa: BLE001
+            exe = None
+    mp4 = out_dir / "demo.mp4"
+    if exe:
+        try:
+            process = subprocess.Popen(
+                [exe, "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                 "-s", f"{width}x{height}", "-r", str(fps), "-i", "-", "-c:v", "libx264",
+                 "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart", str(mp4)],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            assert process.stdin is not None
+            for image in images:
+                process.stdin.write(image.tobytes())
+            process.stdin.close()
+            process.wait(timeout=120)
+            if process.returncode == 0 and mp4.is_file() and mp4.stat().st_size:
+                return [mp4.name]
+            detail = (process.stderr.read() if process.stderr else b"")[-300:]
+            written.append(f"video: mp4: ffmpeg exit {process.returncode}: {detail!r}")
+        except Exception as exc:  # noqa: BLE001
+            written.append(f"video: mp4: {type(exc).__name__}: {exc}")
+    try:
+        import cv2  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        return written + [f"video: {type(exc).__name__}: {exc}"]
+    webm = out_dir / "demo.webm"
+    try:
+        writer = cv2.VideoWriter(str(webm), cv2.VideoWriter_fourcc(*"VP90"), fps, (width, height))
+        if writer.isOpened():
+            for image in images:
+                writer.write(np.ascontiguousarray(image[:, :, ::-1]))   # OpenCV takes BGR; the slice is not contiguous
+            writer.release()
+            if webm.is_file() and webm.stat().st_size:
+                written.append(webm.name)
+        else:
+            writer.release()
+    except Exception as exc:  # noqa: BLE001
+        written.append(f"video: webm: {type(exc).__name__}: {exc}")
+    return written or ["video: no encoder produced a file"]
 
 
 def _pose_matrix(value: Any):
@@ -299,29 +381,10 @@ class SafetyRecorder:
         if not self.video or not self.frames:
             return
         try:
-            import cv2  # type: ignore
-            import numpy as np
-            from PIL import Image, ImageDraw
-        except Exception as exc:  # noqa: BLE001
+            issues = write_demo(self.frames, self.out, name=str(self.spec.get("name", "safety")))
+        except Exception as exc:  # noqa: BLE001 - the video never fails the episode
             self.errors.append(f"video: {type(exc).__name__}: {exc}")
             return
-        images = []
-        for index, path in enumerate(self.frames):
-            with Image.open(path) as image:
-                frame = image.convert("RGB")
-            draw = ImageDraw.Draw(frame)
-            draw.rectangle([0, 0, frame.width, 20], fill=(0, 0, 0))
-            draw.text((3, 4), f"{self.spec.get('name', 'safety')}  frame {index}", fill=(255, 255, 255))
-            images.append(np.asarray(frame))
-        writer = cv2.VideoWriter(str(self.out / "demo.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 2.0,
-                                 (images[0].shape[1], images[0].shape[0]))
-        if not writer.isOpened():
-            self.errors.append("video: the mp4 encoder is not available")
-            return
-        try:
-            for image in images:
-                writer.write(image[:, :, ::-1])
-            for _ in range(6):
-                writer.write(images[-1][:, :, ::-1])
-        finally:
-            writer.release()
+        for issue in issues:
+            if issue.startswith("video:"):
+                self.errors.append(issue)
