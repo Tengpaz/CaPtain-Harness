@@ -592,7 +592,21 @@ rab_step_job_services() {
     set -euo pipefail
     export HOST=0.0.0.0 LOG_DIR="$CAPTAIN_RUNS/services" VLLM_BIN=/opt/captain/services/bin/vllm TOOLS_PYTHON="${CAPTAIN_CAPX_PYTHON:-/opt/captain/capx/.venv/bin/python}"
     export POLICY_GPU_UTIL=${CAPTAIN_POLICY_GPU_UTIL:-0.45} MOLMO_GPU_UTIL=${CAPTAIN_MOLMO_GPU_UTIL:-$molmo_util}     # both vLLMs on one card, or Molmo2 alone
-    export SAM3_CHECKPOINT="$CAPTAIN_MODELS_DIR/sam3/sam3.pt" MOLMO_MODEL="$CAPTAIN_MODELS_DIR/Molmo2-8B"
+    export SAM3_CHECKPOINT="$CAPTAIN_MODELS_DIR/sam3/sam3.pt" MOLMO_MODEL="${CAPTAIN_MOLMO_MODEL:-$CAPTAIN_MODELS_DIR/Molmo2-8B}"
+    if [ "${MOLMO_MODEL#s3://}" != "$MOLMO_MODEL" ]; then
+      # An s3:// Molmo streams its safetensors; only the metadata is cached. The services image does not carry the
+      # streamer, so install it here without its dependency closure (it would otherwise replace the image's
+      # python-dateutil); the internal mirror is the one the image was built from.
+      services_python=${CAPTAIN_SERVICES_PYTHON:-/opt/captain/services/bin/python}
+      if ! "$services_python" -c 'import runai_model_streamer' 2> /dev/null; then
+        "$services_python" -m pip install --no-cache-dir --no-deps \
+          --index-url "${CAPTAIN_SERVICES_PIP_INDEX_URL:-http://mirrors.i.h.pjlab.org.cn/repository/pypi-proxy/simple/}" \
+          --trusted-host mirrors.i.h.pjlab.org.cn \
+          runai-model-streamer==0.18.0 runai-model-streamer-s3==0.18.0 \
+          boto3==1.44.19 botocore==1.44.19 s3transfer==0.19.3 six==1.17.0 humanize==4.17.0 \
+          || rab_die "could not install runai-model-streamer for $MOLMO_MODEL"
+      fi
+    fi
     mkdir -p "$LOG_DIR"
     cd "$CAPTAIN_HARNESS"
     echo "rab: the services job runs on $(hostname); its logs are in $LOG_DIR"
