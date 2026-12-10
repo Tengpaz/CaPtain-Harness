@@ -198,16 +198,19 @@ def smoke(config: dict, task: dict, out: Path, *, seed: int, camera_file: Path |
         for arm in ARMS:
             if opened and shut and opened.get(arm) and shut.get(arm):
                 pad = opened[arm]["pads"]["outer"]
-                thickness = pad["max_tcp_m"][0] - pad["min_tcp_m"][0]
+                inner = opened[arm]["pads"]["inner"]                           # the two faces that meet when the jaw shuts
+                width = inner["min_tcp_m"][0] - pad["max_tcp_m"][0] if inner["centre_tcp_m"][0] > pad["centre_tcp_m"][0] \
+                    else pad["min_tcp_m"][0] - inner["max_tcp_m"][0]
                 report["hand"].setdefault("suggested", {})[arm] = {
                     "tcp_offset_local_m": _grasp_centre(opened[arm]["pads"]),
-                    "gripper.max_width_m": round(opened[arm]["pad_separation_m"] - thickness, 4),
+                    "gripper.max_width_m": round(float(width), 4),
                     "gripper.fingertip_depth_m": round(max(p["max_tcp_m"][2] for p in opened[arm]["pads"].values()), 4),
+                    "gripper.behind_tcp_m": round(-min(p["min_tcp_m"][2] for p in opened[arm]["pads"].values()), 4),
                     "closing_axis_tcp": opened[arm]["closing_axis_tcp"],
                     "note": "for the backend config's calibration: the grasp centre in the TCP frame; the opening between "
-                            "the pads with the jaw open; how far the pads reach beyond the TCP along the approach axis. "
-                            "The boxes are world-aligned bounds read in the TCP frame, so each is generous; the closing "
-                            "axis should be the TCP's x (the twin's assumption), the sign does not matter"}
+                            "the pads' facing surfaces with the jaw open; how far the pads reach beyond the TCP along the "
+                            "approach axis, and behind it. The closing axis should be the TCP's x (the twin's assumption), "
+                            "the sign does not matter"}
         _show("hand", report["hand"])
 
         # base: a short straight move

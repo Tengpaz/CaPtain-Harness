@@ -562,6 +562,80 @@ def test_scene_server_commands_over_the_benchmarks_real_interfaces(tmp_path: Pat
     assert server.handle({"cmd": "close"})["status"] == "closed"      # the host's own close, then its result
 
 
+@pytest.mark.skipif(not RAB_ROOT, reason="set ROBOTAGENTBENCH_ROOT to a RobotAgentBench checkout to use its interfaces")
+def test_the_robot_is_read_through_a_view_the_physics_backend_already_knows() -> None:
+    """A tensor view made while the simulation runs is registered by the next physics step: the benchmark's own view, which
+    the snapshot its clock keeps closes over, is read from the state at init; a view of the server's own has nothing until
+    the backend answers, and that is no failed read-back (met on the first GPU run)."""
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.append(str(Path(RAB_ROOT) / "src"))
+    try:
+        from robotagentbench.interfaces import mobile_base, robot_profiles as rp
+    finally:
+        sys.path.remove(str(Path(RAB_ROOT) / "src"))
+    from captain_harness.adapters.robotagentbench import scene_server
+
+    names = list(rp.NATIVE_JOINTS)             # the robot's joints as the tensor view orders them
+    order = list(rp.get(rp.MOBILE22).order)    # ... and the twenty the benchmark commands
+
+    class Driver:
+        limits = {n: tuple(contract.G1_ROBOT_LIMITS[n]) for n in order}
+        context = ""
+
+        def read_joints(self):
+            return {n: 0.0 for n in order}
+
+        def base_state(self):
+            return dict(position_world_m=[0.0, 0.0, 0.0], orientation_world_xyzw=[0.0, 0.0, 0.0, 1.0])
+
+    class View:
+        shared_metatype = True                     # what tells an articulation view from a rigid body view in a closure
+
+        def __init__(self, answering: bool) -> None:
+            self.answering, self.reads = answering, 0
+
+        def get_dof_velocities(self):
+            self.reads += 1
+            if not self.answering:
+                raise Exception("Failed to get DOF velocities from backend")
+            return np.full((1, len(names)), 0.25)
+
+        def get_link_incoming_joint_force(self):
+            if not self.answering:
+                raise Exception("Failed to get link incoming joint force from backend")
+            return np.zeros((1, 4, 6))
+
+    def server_with(snapshot) -> "scene_server.SceneServer":
+        host = type("Host", (), {})()
+        session = SimpleNamespace(clock=SimpleNamespace(snapshot=snapshot, current_time=0.0), control_index=0,
+                                 result=lambda: {"status": "running"})
+        host.session, host.driver, host.closed, host.faulted = session, Driver(), False, False
+        server = scene_server.SceneServer(host, rp=rp, mobile_base=mobile_base)
+        server.dof_names, server.wrist = list(names), {"left": 1, "right": 2}
+        return server
+
+    def snapshot_of(robot):                     # as the benchmark's worker keeps its own view: a closure over it
+        return lambda: bytes(np.asarray(robot.get_dof_velocities()))
+    own, theirs = View(answering=False), View(answering=True)
+    server = server_with(snapshot_of(theirs))
+    assert server._robot_view(lambda: own) is theirs and server._view_registered is True   # the benchmark's own, read at once
+    first = server.state()
+    assert first["arms"]["right"]["dq"].tolist() == [0.25] * 7 and np.allclose(first["arms"]["left"]["wrist_force_base"], 0.0)
+    server = server_with(None)                   # no clock snapshot to find it in: a view of the server's own
+    assert server._robot_view(lambda: own) is own and server._view_registered is False
+    state = server.state()
+    assert not state["arms"]["right"]["dq"].any() and state["arms"]["right"]["wrist_force_base"] is None
+    assert server._force_failed is False and own.reads == 1               # no velocities yet is not a failed read-back
+    own.answering = True                          # the next physics step registered it
+    state = server.state()
+    assert state["arms"]["right"]["dq"].tolist() == [0.25] * 7 and np.allclose(state["arms"]["left"]["wrist_force_base"], 0.0)
+    own.answering = False                          # and once it has answered, a read that fails is a failure
+    with pytest.raises(Exception, match="DOF velocities"):
+        server.state()
+
+
 def test_what_the_scene_says_of_an_episode_and_its_timeout() -> None:
     """A task settles a success flag and the agent's own stop is a scored attempt; a room session carries `native_outcome`
     and the benchmark ends it by its own rules. The room's dispatcher states its no-progress timeout, nothing else does."""

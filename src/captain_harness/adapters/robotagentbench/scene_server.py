@@ -90,6 +90,7 @@ class SceneServer:
         self.previous_base = dict(mobile_base.ZERO)
         self._force_failed = False
         self.settings = self.stage = self.rep = self.robot = None
+        self._view_registered = False           # whether the physics backend already answers for self.robot
         self.dof_names, self.wrist = [], None
         self.cameras, self.resolutions, self.depth_enabled = {}, {}, {}
         self.products, self.depth, self._aspect_checked = [], {}, set()
@@ -112,7 +113,7 @@ class SceneServer:
         stage_id = UsdUtils.StageCache.Get().Insert(self.stage).ToLongInt()
         view = omni.physics.tensors.create_simulation_view("numpy", stage_id)
         view.set_subspace_roots("/")
-        self.robot = view.create_articulation_view("/World/Robot")
+        self._robot_view(lambda: view.create_articulation_view("/World/Robot"))
         self.dof_names = list(self.robot.shared_metatype.dof_names)
         try:                                    # the benchmark's mobile controller opens its own view of the robot too
             links = list(self.robot.shared_metatype.link_names)
@@ -167,6 +168,45 @@ class SceneServer:
         local = target * parent_world.GetInverse()
         UsdGeom.Xformable(hazard).MakeMatrixXform().Set(local)
 
+    def _registered_robot(self):
+        """The benchmark's own articulation view of the robot, when the snapshot its clock keeps closes over it. The
+        benchmark made that view before it stepped, so the physics backend answers for it at once. A view made here, the
+        simulation running, is registered by the next physics step: until then the backend has nothing (met on the first
+        GPU run: "Failed to get DOF velocities from backend" in the state at init)."""
+        snapshot = getattr(getattr(self.session, "clock", None), "snapshot", None)
+        for cell in getattr(snapshot, "__closure__", None) or ():
+            try:
+                value = cell.cell_contents
+            except ValueError:
+                continue
+            if all(callable(getattr(value, name, None)) for name in ("get_dof_velocities", "get_link_incoming_joint_force")) \
+                    and hasattr(value, "shared_metatype"):
+                return value
+        return None
+
+    def _robot_view(self, make_own):
+        """The robot is read through the benchmark's own view when there is one, else through ``make_own()``."""
+        self.robot = self._registered_robot()
+        if self.robot is not None:
+            self._view_registered = True        # the benchmark stepped with this view since before its settling: it answers now
+        else:
+            self.robot = make_own()
+        return self.robot
+
+    def _dof_velocities(self):
+        """The robot's joint velocities from the tensor view, as the view orders them; None until the backend answers."""
+        np = self.np
+        if self.robot is None:
+            return None
+        try:
+            velocities = np.asarray(self.robot.get_dof_velocities())[0]
+        except Exception:  # noqa: BLE001 - not registered yet; once it has answered, a failure is a failure
+            if self._view_registered:
+                raise
+            return None
+        self._view_registered = True
+        return velocities
+
     def cleanup(self) -> None:
         """Ours only: the benchmark's own shutdown (``NativeResources``) follows when the line loop returns."""
         if not self.depth:
@@ -204,7 +244,7 @@ class SceneServer:
     def state(self) -> dict[str, Any]:
         np = self.np
         joints, base = self.driver.read_joints(), self.driver.base_state()
-        velocities = np.asarray(self.robot.get_dof_velocities())[0] if self.robot is not None else None
+        velocities = self._dof_velocities()
         forces = self._wrist_forces(base)
 
         def arm(side: str, jaw: str) -> dict[str, Any]:
@@ -228,8 +268,9 @@ class SceneServer:
     def _wrist_forces(self, base: Mapping[str, Any]) -> dict[str, Any]:
         """The force through each wrist joint, in base_link. Unverified on a real run: see the module docstring."""
         none = {"left": None, "right": None}
-        if self.wrist is None or self._force_failed or _OPTIONS.get("wrist_force", "joint_force") != "joint_force":
-            return none
+        if self.wrist is None or self._force_failed or not self._view_registered \
+                or _OPTIONS.get("wrist_force", "joint_force") != "joint_force":
+            return none                     # no view yet, or one the physics backend has not registered: not a failure of the read
         np = self.np
         try:
             wrench = np.asarray(self.robot.get_link_incoming_joint_force())[0]
@@ -400,27 +441,25 @@ class SceneServer:
         from pxr import Usd, UsdGeom
 
         try:
-            boxes = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render,
-                                                               UsdGeom.Tokens.guide])
             measured = self.driver.read_joints()
             hands = {}
             for side, arm in (("l", "left"), ("r", "right")):
                 tcp = self.stage.GetPrimAtPath(TCP_LINK.format(side=side))
                 if not tcp:
                     continue
-                tcp_from_world = np.linalg.inv(self._world(UsdGeom.XformCache(), tcp))
+                cache = UsdGeom.XformCache()
+                tcp_from_world = np.linalg.inv(self._world(cache, tcp))
                 pads = {}
                 for part in ("inner", "outer"):
                     prim = self.stage.GetPrimAtPath(PAD_MESH.format(side=side, part=part))
                     if not prim:
                         continue
-                    bound = boxes.ComputeWorldBound(prim).ComputeAlignedRange()
-                    corners = np.array([[x, y, z, 1.0] for x in (bound.GetMin()[0], bound.GetMax()[0])
-                                        for y in (bound.GetMin()[1], bound.GetMax()[1])
-                                        for z in (bound.GetMin()[2], bound.GetMax()[2])])
-                    local = (corners @ tcp_from_world.T)[:, :3]        # the world box's corners, in the TCP frame
-                    pads[part] = {"centre_tcp_m": local.mean(axis=0).tolist(), "min_tcp_m": local.min(axis=0).tolist(),
-                                  "max_tcp_m": local.max(axis=0).tolist()}
+                    local = self._mesh_points_in(cache, tcp_from_world, prim)     # the pad's vertices, in the TCP frame
+                    if local is None:
+                        continue
+                    low, high = local.min(axis=0), local.max(axis=0)
+                    pads[part] = {"centre_tcp_m": ((low + high) / 2).tolist(), "min_tcp_m": low.tolist(),
+                                  "max_tcp_m": high.tolist(), "vertices": int(len(local))}
                 if set(pads) != {"inner", "outer"}:
                     continue
                 axis = np.asarray(pads["outer"]["centre_tcp_m"]) - np.asarray(pads["inner"]["centre_tcp_m"])
@@ -431,11 +470,29 @@ class SceneServer:
                     "jaw_open_fraction": float((measured[jaw] - low) / (high - low)), "pads": pads,
                     "closing_axis_tcp": (axis / separation).tolist() if separation > 1e-6 else None,
                     "pad_separation_m": separation,
-                    "basis": "world-aligned bounds of the benchmark's pad meshes, corners in the TCP frame (conservative)"}
+                    "basis": "every vertex of the benchmark's pad meshes, in the TCP frame: a tight box along the hand's own axes"}
             return hands or None
         except Exception as exc:  # noqa: BLE001 - a reading the operator can do without; say so, do not fail the episode
             sys.stderr.write(f"scene_server: hand geometry unavailable ({type(exc).__name__}: {exc})\n")
             return None
+
+    def _mesh_points_in(self, cache, frame_from_world, prim) -> Any:
+        """Every vertex of the meshes under ``prim``, in the frame ``frame_from_world`` names (a column-vector matrix).
+        The first GPU run took world-aligned boxes instead and read the same pad of the two hands 0.075 and 0.091 thick:
+        as loose as each hand is turned from the world's axes."""
+        import numpy as np
+        from pxr import Usd, UsdGeom
+
+        points = []
+        for node in Usd.PrimRange(prim):
+            if not node.IsA(UsdGeom.Mesh):
+                continue
+            vertices = node.GetAttribute("points").Get()
+            if not vertices:
+                continue
+            xyz = np.array([[p[0], p[1], p[2], 1.0] for p in vertices], float)
+            points.append((xyz @ (frame_from_world @ self._world(cache, node)).T)[:, :3])
+        return np.concatenate(points) if points else None
 
     @staticmethod
     def _world(cache, prim) -> Any:

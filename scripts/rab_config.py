@@ -64,6 +64,8 @@ def from_smoke(config: dict, report: dict, arm: str) -> dict[str, object]:
         if value <= 0:
             raise SystemExit(f"{key} is not positive: {value}")
         set_[key] = value
+    if "gripper.behind_tcp_m" in suggested:          # measured since the first GPU run; the twin's default is 1.5 tip depths
+        set_["gripper.behind_tcp_m"] = number(suggested["gripper.behind_tcp_m"], "gripper.behind_tcp_m")
     calibration = config.setdefault("calibration", {})
     calibration["tcp_offset_local_m"] = set_["tcp_offset_local_m"]
     calibration.setdefault("gripper", {}).update(
