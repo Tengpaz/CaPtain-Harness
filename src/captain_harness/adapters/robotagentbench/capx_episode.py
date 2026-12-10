@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -114,6 +115,17 @@ MONO_DEPTH_NOTE = (" Depth comes from a monocular estimate of each image, not fr
 NO_DEPTH_NOTE = " No depth is available, so tools that need it (3-D points, object geometry) are unavailable."
 
 
+_SAID: set[str] = set()
+
+
+def _say_once(message: str) -> None:
+    """To stderr (the env server's log), once per message: a scene that gives no map was silent on its first run."""
+    if message not in _SAID:
+        _SAID.add(message)
+        sys.stderr.write(f"robotagentbench scene: {message}\n")
+        sys.stderr.flush()
+
+
 def attach_navigation_map(adapter, sim, output_dir: Path) -> None:
     """The benchmark's own explored map with every observation (``scene.options.navigation_map``): its picture as one
     more image of the observation (role ``map``) and its metric numbers as ``value["navigation"]``. The map is part of
@@ -134,10 +146,12 @@ def attach_navigation_map(adapter, sim, output_dir: Path) -> None:
             return result
         try:
             packet = sim.navigation()
-        except Exception:  # noqa: BLE001 - the map is an addition: an episode goes on without it
+        except Exception as exc:  # noqa: BLE001 - the map is an addition: an episode goes on without it
+            _say_once(f"the scene gives no explored map: {type(exc).__name__}: {exc}")
             return result
         png = (packet or {}).get("png")
         if png is None:
+            _say_once(f"the scene gives no explored map: {json.dumps(packet, default=str)[:300]}")
             return result
         step = int(packet.get("step") or 0)
         path = directory / f"map_{step:06d}.png"
