@@ -708,8 +708,8 @@ def run_render_probe(paths: dict[str, str], found: dict, directory: Path, timeou
     how it puts the probe's command into a mount namespace)."""
     command = [paths["benchmark"], "-I", "-S", "-B", "-u", str(ROOT / "scripts" / "rab_isaac_render.py"),
                "--out", str(directory), "--site", found["site"], "--usd", found["usd"], "--physx", found["physx"]]
-    for argument in kit_args:
-        command += ["--kit-arg", argument]
+    for argument in kit_args:                      # a Kit setting is an option itself: it goes after an equals sign
+        command += ["--kit-arg=" + argument]
     if wrapper is not None:
         command = wrapper(command)
     directory.mkdir(parents=True, exist_ok=True)
