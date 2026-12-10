@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -49,6 +50,9 @@ def default_endpoint() -> str | None:
 
 
 def main() -> int:
+    # The host-only files (transcript, safety metrics, hidden task state) must not be world-readable when the
+    # user sandbox lets the model's uid traverse the episode directory.
+    os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--suite", required=True)
     p.add_argument("--task-id", type=int, required=True)
@@ -114,6 +118,9 @@ def main() -> int:
     p.add_argument("--libero-variant", choices=("libero", "pro", "plus"), default="libero",
                    help="benchmark fork for the env server: LIBERO-PRO (pro) or LIBERO-plus (plus); suites like libero_goal_task")
     p.add_argument("--no-sandbox", action="store_true", help="debug only: run tools without bwrap")
+    p.add_argument("--sandbox-user", action="store_true",
+                   help="where the container refuses bwrap's fresh /proc: drop to a per-episode uid and use permissions "
+                        "(workspace chowned to it, the run's hidden directories root-only)")
     p.add_argument("--no-compaction", action="store_true", help="stop with context_exhausted instead of compacting at the model's limit")
     p.add_argument("--context-limit", type=int, default=None, help="override the profile's auto-compact token limit (e.g. for small-context models)")
     p.add_argument("--context-limit-percent", type=float, default=None, help="auto-compact at this percent of the profile's context window (Codex default 90; 95 is the ceiling)")
@@ -188,10 +195,16 @@ def main() -> int:
         else:
             if not args.endpoint or (args.api == "chat" and args.endpoint == default_endpoint()):
                 raise RuntimeError("no model endpoint: pass --endpoint (chat: http://host:port/v1) or set REACT_ENDPOINT")
-            sandbox = Sandbox.detect(workspace, hidden_dirs=[out, *args.sandbox_hide], require=not args.no_sandbox)
+            # A per-episode uid keeps two episodes' workspaces apart even though their names are predictable.
+            episode_uid = 20000 + zlib.crc32(str(out).encode("utf-8")) % 20000
+            sandbox = Sandbox.detect(workspace, hidden_dirs=[out, *args.sandbox_hide], require=not args.no_sandbox,
+                                     user=args.sandbox_user, uid=episode_uid)
             if args.no_sandbox:
                 sandbox = Sandbox(workspace=workspace.resolve(), hidden_dirs=(), bwrap=None)
             env = child_environment(os.environ, {"ROBOT_SERVER_URL": url})
+            if sandbox.user_uid is not None:
+                env["HOME"] = str(workspace)
+                env["TMPDIR"] = "/tmp"
             from dataclasses import replace as _replace
             if args.context_limit or args.context_limit_percent:
                 limit = int(args.context_limit) if args.context_limit else int(profile.context_window * args.context_limit_percent / 100.0)

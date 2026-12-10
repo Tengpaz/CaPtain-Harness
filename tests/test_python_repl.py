@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -156,3 +157,23 @@ def test_the_real_sandbox_hides_the_episode_directory(tmp_path):
         assert "tool_audit.jsonl" not in text and str(workspace) in text
     finally:
         repl.close()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="the user sandbox drops to a uid; needs root to set it")
+def test_the_user_sandbox_hides_the_episode_and_drops_uid(tmp_path):
+    episode = tmp_path / "episode"
+    workspace = episode / "workspace"
+    workspace.mkdir(parents=True)
+    hidden = episode / ".private" / "tool_audit.jsonl"
+    hidden.parent.mkdir()
+    hidden.write_text("private")
+    hidden.chmod(0o600)
+    hidden.parent.chmod(0o700)
+    sandbox = Sandbox.detect(workspace, hidden_dirs=[episode], user=True, uid=23456)
+    code = ("import os, sys\nprint(os.getuid())\nprint(os.path.exists(sys.argv[1]))\n"
+            "open('probe.txt', 'w').write('x')\n")
+    result = subprocess.run(sandbox.wrap([sys.executable, "-c", code, str(hidden)]), cwd=workspace,
+                            env=child_environment(os.environ), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[:2] == ["23456", "False"]
+    assert (workspace / "probe.txt").read_text() == "x"

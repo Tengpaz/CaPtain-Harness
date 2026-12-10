@@ -6,10 +6,42 @@ written by the host stay invisible to the agent.
 """
 from __future__ import annotations
 
+import os
 import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+
+
+def _chown_tree(path: Path, uid: int, gid: int) -> None:
+    """Give one user the workspace recursively, without following symlinks out of it."""
+    for root, dirs, files in os.walk(path, followlinks=False):
+        os.chown(root, uid, gid)
+        for name in dirs + files:
+            child = Path(root) / name
+            try:
+                os.chown(child, uid, gid, follow_symlinks=False)
+            except OSError:
+                pass
+
+
+def _prepare_user_sandbox(workspace: Path, hidden_dirs: Sequence[Path], uid: int, gid: int) -> None:
+    """A container without bwrap privileges: permissions instead of a mount namespace.
+
+    The workspace belongs to a per-episode uid. Directories the model must not see are root-only; the
+    episode/run ancestors are execute-only, so the model can reach its workspace but cannot list its
+    siblings. The model runs as that uid, so it cannot read root's files or root's /proc/<pid>/root.
+    """
+    _chown_tree(workspace, uid, gid)
+    workspace.chmod(0o700)
+    for hidden in hidden_dirs:
+        if not hidden.exists():
+            continue
+        if hidden == workspace or workspace in hidden.parents:
+            hidden.chmod(0o711)           # traverse to the workspace, but do not list the run
+        else:
+            hidden.chmod(0o700)           # unreachable to the model's uid
 
 
 @dataclass(frozen=True)
@@ -19,23 +51,46 @@ class Sandbox:
     writable_dirs: tuple[Path, ...] = (Path("/tmp"),)
     bwrap: str | None = None
     share_net: bool = True
+    user_uid: int | None = None
+    user_gid: int | None = None
+    user_exec_python: str | None = None
+    user_exec_script: Path | None = None
 
     @classmethod
     def detect(cls, workspace: Path, *, hidden_dirs: Sequence[Path] = (), bwrap: str | None = None,
-               require: bool = False) -> "Sandbox":
+               require: bool = False, user: bool = False, uid: int = 65534, gid: int | None = None) -> "Sandbox":
+        workspace = Path(workspace).resolve()
+        hidden = tuple(Path(h).resolve() for h in hidden_dirs)
+        if user:
+            gid = uid if gid is None else gid
+            _prepare_user_sandbox(workspace, hidden, uid, gid)
+            script = Path(__file__).with_name("user_exec.py").resolve()
+            if not script.is_file():
+                raise RuntimeError(f"user sandbox helper missing: {script}")
+            return cls(workspace=workspace, hidden_dirs=hidden, user_uid=uid, user_gid=gid,
+                       user_exec_python=sys.executable, user_exec_script=script)
         binary = bwrap or shutil.which("bwrap")
         if require and not binary:
             raise RuntimeError("bwrap not found; refusing to run without a sandbox")
-        return cls(workspace=Path(workspace).resolve(), hidden_dirs=tuple(Path(h).resolve() for h in hidden_dirs), bwrap=binary)
+        return cls(workspace=workspace, hidden_dirs=hidden, bwrap=binary)
 
     @property
     def enabled(self) -> bool:
-        return self.bwrap is not None
+        return self.bwrap is not None or self.user_uid is not None
+
+    @property
+    def kind(self) -> str:
+        return "bwrap" if self.bwrap else ("user" if self.user_uid is not None else "none")
 
     def wrap(self, argv: Sequence[str], *, cwd: Path | None = None) -> list[str]:
+        cwd = Path(cwd or self.workspace)
+        if self.user_uid is not None and not self.bwrap:
+            if not self.user_exec_python or not self.user_exec_script:
+                raise RuntimeError("user sandbox has no exec helper")
+            return [self.user_exec_python, "-I", "-S", "-B", str(self.user_exec_script),
+                    str(self.user_uid), str(self.user_gid), "--", *argv]
         if not self.bwrap:
             return list(argv)
-        cwd = Path(cwd or self.workspace)
         command = [self.bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
         for directory in self.writable_dirs:
             if directory.exists():

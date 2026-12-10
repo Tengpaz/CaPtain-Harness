@@ -463,20 +463,30 @@ def check_vulkan(report: Report) -> None:
     report.add(check)
 
 
-def check_sandbox(report: Report, episode: Path, no_sandbox: bool) -> None:
+def check_sandbox(report: Report, episode: Path, no_sandbox: bool, sandbox_user: bool = False) -> None:
     """The layout of an episode: the output directory is hidden, the agent's workspace inside it is bound back writable."""
     workspace = episode / "workspace"
-    sandbox = Sandbox(workspace=workspace.resolve(), hidden_dirs=(episode.resolve(),), bwrap=None if no_sandbox else shutil.which("bwrap"))
+    if sandbox_user and not no_sandbox:
+        sandbox = Sandbox.detect(workspace, hidden_dirs=(episode.resolve(),), user=True, uid=65534)
+    else:
+        sandbox = Sandbox(workspace=workspace.resolve(), hidden_dirs=(episode.resolve(),),
+                          bwrap=None if no_sandbox else shutil.which("bwrap"))
     inside = Check("bwrap")
     if no_sandbox:
         inside.summary = "not isolated (--no-sandbox)"
     elif not sandbox.enabled:
         inside.status, inside.summary = "FAIL", "bubblewrap is not installed in this job's image (apt install bubblewrap)"
     else:
-        marker = episode / ".hidden-marker"
+        marker = episode / ".private" / "hidden-marker"
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text("hidden\n", encoding="utf-8")
-        code, text = run(sandbox.wrap([sys.executable, "-c", INSIDE_SANDBOX, str(workspace), str(marker)]), env=child_environment(os.environ, {}), timeout=120)
+        marker.chmod(0o600)
+        marker.parent.chmod(0o700)   # the user sandbox relies on permissions, not a mount namespace
+        inside_env = child_environment(os.environ, {})
+        if sandbox.user_uid is not None:
+            inside_env["HOME"] = str(workspace)
+            inside_env["TMPDIR"] = "/tmp"
+        code, text = run(sandbox.wrap([sys.executable, "-c", INSIDE_SANDBOX, str(workspace), str(marker)]), env=inside_env, timeout=120)
         found = json_line(text, "INSIDE")
         inside.details["output"] = tail(text, 1200)
         if found is None:
@@ -488,7 +498,9 @@ def check_sandbox(report: Report, episode: Path, no_sandbox: bool) -> None:
                                               ("the hidden directory is visible", not found["hidden_file_visible"]),
                                               ("the root is writable", found["root_writable"] is not True)) if not ok]
             inside.status = "FAIL" if problems else "PASS"
-            inside.summary = (", ".join(problems) if problems else f"bwrap {sandbox.bwrap}: workspace writable, output hidden, root read-only (uid {found['uid']} inside)")
+            where = f"bwrap {sandbox.bwrap}" if sandbox.kind == "bwrap" else f"{sandbox.kind} uid {sandbox.user_uid}"
+            inside.summary = (", ".join(problems) if problems else
+                              f"{where}: workspace writable, output hidden, root read-only (uid {found['uid']} inside)")
     report.add(inside)
 
     student = Check("student")
@@ -507,8 +519,12 @@ def probe_student(student: Check, sandbox: Sandbox) -> None:
         student.status, student.summary = "FAIL", f"{python}: no such interpreter (STUDENT_PYTHON)"
         return
     shutil.copyfile(ROOT / "src" / "captain_harness" / "server" / "robot.py", sandbox.workspace / "robot.py")
+    student_env = child_environment(os.environ, {"ROBOT_SERVER_URL": "http://127.0.0.1:1/node-check"})
+    if sandbox.user_uid is not None:
+        student_env["HOME"] = str(sandbox.workspace)
+        student_env["TMPDIR"] = "/tmp"
     # The offline start-up serves the manifest from memory; the client still reads a server address first.
-    receipt = probe_student_runtime(sandbox, child_environment(os.environ, {"ROBOT_SERVER_URL": "http://127.0.0.1:1/node-check"}), python,
+    receipt = probe_student_runtime(sandbox, student_env, python,
                                     startup=python_session.OFFLINE_PROBE_STARTUP, cells=python_session.STUDENT_RUNTIME_CELLS, timeout_s=120)
     student.details.update(receipt)
     failed = [cell["name"] for cell in receipt["cells"] if not cell["ok"]]
@@ -783,7 +799,7 @@ def main(argv=None) -> int:
     check_cuda(report, paths)
     check_vulkan(report)
     (out / "episode" / "workspace").mkdir(parents=True, exist_ok=True)
-    check_sandbox(report, out / "episode", args.no_sandbox)
+    check_sandbox(report, out / "episode", args.no_sandbox, os.environ.get("CAPTAIN_SANDBOX") == "user")
     check_harness(report)
     found = check_benchmark(report, paths)
     check_paths(report)

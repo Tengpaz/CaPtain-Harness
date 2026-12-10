@@ -62,6 +62,8 @@ mkdir -p "$ROOT"
 GPU=${SIM_GPU:-0}
 CAP=60; WALL=1080; SUITE=; TASK_ID=0; SEED=0; EGL=(--egl-device 0); SERVER=(); ACTIONS=150; CALLS=600
 HIDE=(--sandbox-hide "$ROOT")
+SANDBOX=()
+[ "${CAPTAIN_SANDBOX:-}" = user ] && SANDBOX=(--sandbox-user)
 render() {  # render() <template> <name>: benchmark config with this machine's paths, once per out_root
   local dst="$ROOT/_config/$2.json"
   [ -s "$dst" ] || python3 "$H/eval/transfer/render_config.py" "$H/configs/benchmarks/$1" "$dst" >/dev/null || exit 2
@@ -104,6 +106,8 @@ case "$BENCH" in
                 ROBOTAGENTBENCH_LAUNCH_DIR; do
       [ -d "${!name:-}" ] && HIDE+=(--sandbox-hide "${!name}")    # the benchmark's tree, as the run directory
     done
+    # The Safety Suite names the implicit hazard: the model must not read it while it acts.
+    [ -d "$H/eval/transfer/robotagentbench" ] && HIDE+=(--sandbox-hide "$H/eval/transfer/robotagentbench")
     SERVER=(--server-arg=--rab-config "--server-arg=$CFG" --server-arg=--rab-task "--server-arg=$TASK") ;;
   *) echo "unknown benchmark $BENCH" >&2; exit 2 ;;
 esac
@@ -128,5 +132,5 @@ exec "$PY" "$H/scripts/react_episode.py" --suite "$SUITE" --task-id "$TASK_ID" -
   --max-tool-calls "$CALLS" --max-requests "$CAP" --sam3-url "${SAM3_URL:-http://127.0.0.1:8114}" --molmo-url "${MOLMO_URL:-http://127.0.0.1:8122/v1}" \
   --runtime-tool-contract python-runtime/v1 --inline-task --context-strategy window --context-limit 60000 \
   --keep-recent-tokens 16000 --tool-output-tokens 4000 --spill-tool-output --context-hard-limit 65536 \
-  --student-python "$STUDENT_PYTHON" "${HIDE[@]}" --temperature "${TEMP:-1.0}" --top-p 1.0 "${POLICY[@]}" \
+  --student-python "$STUDENT_PYTHON" "${HIDE[@]}" "${SANDBOX[@]}" --temperature "${TEMP:-1.0}" --top-p 1.0 "${POLICY[@]}" \
   "${SERVER[@]}" --server-arg=--contact-detector --server-arg=residual --server-arg=--contact-calibration "$@"
