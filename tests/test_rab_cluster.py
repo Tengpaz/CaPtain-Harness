@@ -1012,12 +1012,12 @@ def test_the_drivers_ngx_library_is_kept_from_the_simulator_where_asked(tmp_path
     from captain_harness.adapters.robotagentbench import scene_server
 
     usd, physx = tmp_path / "usd", tmp_path / "physx"
-    plain = scene_server._loader_path(usd, physx)
+    plain = scene_server.loader_path(usd, physx)
     assert plain == os.pathsep.join([str(usd / "bin"), str(physx / "bin")])
     monkeypatch.setenv("CAPTAIN_HIDE_NGX", "1")
     (tmp_path / "stub").mkdir()
     monkeypatch.setattr(scene_server.tempfile, "gettempdir", lambda: str(tmp_path / "stub"))
-    with_stub = scene_server._loader_path(usd, physx).split(os.pathsep)
+    with_stub = scene_server.loader_path(usd, physx).split(os.pathsep)
     assert with_stub[1:] == plain.split(os.pathsep)
     assert with_stub[0] == str(tmp_path / "stub" / "captain-without-ngx")
     assert (tmp_path / "stub" / "captain-without-ngx" / "libnvidia-ngx.so.1").read_bytes() == b""

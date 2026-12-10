@@ -691,7 +691,9 @@ def render_environment(found: dict, out: Path) -> dict[str, str]:
     """The environment of the benchmark's own handoff, with the caches of a run under ``out``."""
     env = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_AUDIT")}
     usd, physx = Path(found["usd"]), Path(found["physx"])
-    env.update(PYTHONDONTWRITEBYTECODE="1", LD_LIBRARY_PATH=os.pathsep.join([str(usd / "bin"), str(physx / "bin")]),
+    from captain_harness.adapters.robotagentbench.scene_server import loader_path   # the stub of CAPTAIN_HIDE_NGX, if asked
+
+    env.update(PYTHONDONTWRITEBYTECODE="1", LD_LIBRARY_PATH=loader_path(usd, physx),
                PXR_AR_DEFAULT_SEARCH_PATH=str(Path(found["site"]) / "isaacsim" / "kit" / "mdl" / "core" / "Base"),
                XDG_CACHE_HOME=str(out / "cache"), CUDA_CACHE_PATH=str(out / "cache" / "cuda"))
     return env

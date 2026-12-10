@@ -740,7 +740,7 @@ def _check_deployment(args) -> None:
         raise ValueError("Native image baseline differs from prepared caches")
 
 
-def _loader_path(usd: Path, physx: Path) -> str:
+def loader_path(usd: Path, physx: Path) -> str:
     """The loader path of the simulator the handoff starts: the benchmark's USD and PhysX directories, and, where the
     environment asks for it (CAPTAIN_HIDE_NGX=1), an unusable ``libnvidia-ngx.so.1`` ahead of them. Isaac Sim 5.1's
     graphics plugin loads the driver's NGX library where the driver has one; on an H200 whose driver is newer than the
@@ -770,7 +770,7 @@ def _handoff(args, site: Path, usd: Path, physx: Path, package_root: Path) -> in
     for key in ("PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_AUDIT"):
         env.pop(key, None)
     env.update({HANDOFF_MARKER: str(site), "PYTHONDONTWRITEBYTECODE": "1",
-                "LD_LIBRARY_PATH": _loader_path(usd, physx),
+                "LD_LIBRARY_PATH": loader_path(usd, physx),
                 "PXR_AR_DEFAULT_SEARCH_PATH": str(site / "isaacsim" / "kit" / "mdl" / "core" / "Base")})
     script = Path(__file__).resolve()
     code = ("import runpy,sys;sys.path.insert(0," + repr(str(package_root)) + ");"

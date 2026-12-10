@@ -131,7 +131,7 @@ def bind(rows: list[dict]) -> list[str]:
 
 
 NGX = "libnvidia-ngx.so"
-HIDE_NGX = "CAPTAIN_HIDE_NGX"            # 1: an empty file over the driver's NGX library (scene_server._loader_path says why)
+HIDE_NGX = "CAPTAIN_HIDE_NGX"            # 1: an empty file over the driver's NGX library (scene_server.loader_path says why)
 
 
 def masks(directories: Sequence[str], ldconfig: str, stub: Path) -> list[dict]:
@@ -233,7 +233,7 @@ def main(argv=None) -> int:
                  "--benchmark-python", args.benchmark_python, "--", *command]
         os.execvpe("unshare", unshare_arguments(cap_sys_admin(), again), {**os.environ, INNER: "1"})
 
-    if how == "mount":                   # beside the load-path stub (scene_server._loader_path): the library hidden outright
+    if how == "mount":                   # beside the load-path stub (scene_server.loader_path): the library hidden outright
         stub = Path(tempfile.gettempdir()) / "captain-without-ngx-empty"
         stub.write_bytes(b"")
         listed = run(["ldconfig", "-p"], text=True)
