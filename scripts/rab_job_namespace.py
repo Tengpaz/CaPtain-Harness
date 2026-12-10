@@ -30,12 +30,15 @@ workspace) and `ROBOTAGENTBENCH_PYTHON` (its Isaac Sim Python: `/usr/local/bin/p
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import Sequence
 
 IMAGE_ARGUMENT = "robotagentbench:native"     # the launcher wants a tag to print its plan; it looks nothing up then
 HOME_PATH = "/tmp/rab-home"                   # the benchmark gives its container
@@ -114,7 +117,8 @@ def bind(rows: list[dict]) -> list[str]:
         return [f"the mount namespace could not be made private ({tail(private.stderr, 200)}); no mount was made"]
     for row in rows:
         try:
-            Path(row["dst"]).mkdir(parents=True, exist_ok=True)
+            if not os.path.lexists(row["dst"]):          # a mount over a file is made over the file as it is
+                Path(row["dst"]).mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             errors.append(f"{row['dst']}: {exc}")
             continue
@@ -124,6 +128,29 @@ def bind(rows: list[dict]) -> list[str]:
         if done.returncode != 0:
             errors.append(f"{row['dst']}: {tail(done.stderr, 200)}")
     return errors
+
+
+NGX = "libnvidia-ngx.so"
+HIDE_NGX = "CAPTAIN_HIDE_NGX"            # 1: an empty file over the driver's NGX library (scene_server._loader_path says why)
+
+
+def masks(directories: Sequence[str], ldconfig: str, stub: Path) -> list[dict]:
+    """Where CAPTAIN_HIDE_NGX is set: a row that puts ``stub`` (an empty file) over every ``libnvidia-ngx.so*`` the
+    loader would find - in the directories the platform fills and in ldconfig's own list - as the load-path stub cannot
+    where something finds the library by its full path."""
+    if os.environ.get(HIDE_NGX) != "1":
+        return []
+    found: set[str] = set()
+    for line in ldconfig.splitlines():
+        if NGX in line and "=>" in line:
+            found.add(line.split("=>", 1)[1].strip().split()[0])
+    for directory in directories:
+        found.update(glob.glob(os.path.join(directory, NGX + "*")))
+    rows = []
+    for path in sorted(found):
+        if os.path.isfile(path):
+            rows.append({"src": str(stub), "dst": path, "readonly": True})
+    return rows
 
 
 def symlink(rows: list[dict]) -> list[str]:
@@ -206,6 +233,12 @@ def main(argv=None) -> int:
                  "--benchmark-python", args.benchmark_python, "--", *command]
         os.execvpe("unshare", unshare_arguments(cap_sys_admin(), again), {**os.environ, INNER: "1"})
 
+    if how == "mount":                   # beside the load-path stub (scene_server._loader_path): the library hidden outright
+        stub = Path(tempfile.gettempdir()) / "captain-without-ngx-empty"
+        stub.write_bytes(b"")
+        listed = run(["ldconfig", "-p"], text=True)
+        rows = rows + masks(["/usr/local/nvidia/lib64", "/usr/local/nvidia/lib", "/usr/lib/x86_64-linux-gnu", "/usr/lib64"],
+                            listed.stdout if listed is not None and listed.returncode == 0 else "", stub)
     errors = (bind if how == "mount" else symlink)(rows)
     for row in rows:
         print(f"{how:<8} {row['dst']}  <-  {row['src']}{'  ro' if row['readonly'] else ''}", flush=True)

@@ -734,6 +734,7 @@ def check_render(report: Report, paths: dict[str, str], found: dict | None, smi:
         check.summary = "OMNI_KIT_ACCEPT_EULA is not YES: NVIDIA's license is accepted in the job's environment, as the benchmark's own README asks"
     else:
         directory = report.out / "render"
+        directory.mkdir(parents=True, exist_ok=True)      # the power log is written there before the probe starts
         power = PowerLog(directory, smi, args.interval, args.min_watts) if smi else None
         if power:
             power.start()

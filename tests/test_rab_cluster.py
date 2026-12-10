@@ -1004,6 +1004,40 @@ def test_the_key_of_the_api_goes_to_the_jobs_that_ask_the_model_and_is_said_to_n
     assert "CAPTAIN_API_KEY" not in rab("shell", work=work).stdout and "CAPTAIN_API_KEY" not in rab("settings", work=work).stdout   # CaPtain-4B: no key at all
 
 
+def test_the_drivers_ngx_library_is_kept_from_the_simulator_where_asked(tmp_path, monkeypatch):
+    """On an H200 whose driver is newer than the R580 branch Isaac Sim 5.1 is validated on, the simulator crashed where
+    its graphics plugin loads the driver's NGX library. With CAPTAIN_HIDE_NGX=1 an unusable libnvidia-ngx.so.1 goes first
+    on the loader path of the simulator the scene server starts (no privilege needed), and the namespace tool, where it
+    makes mounts, puts an empty file over every libnvidia-ngx.so* as well; without the variable nothing changes."""
+    from captain_harness.adapters.robotagentbench import scene_server
+
+    usd, physx = tmp_path / "usd", tmp_path / "physx"
+    plain = scene_server._loader_path(usd, physx)
+    assert plain == os.pathsep.join([str(usd / "bin"), str(physx / "bin")])
+    monkeypatch.setenv("CAPTAIN_HIDE_NGX", "1")
+    (tmp_path / "stub").mkdir()
+    monkeypatch.setattr(scene_server.tempfile, "gettempdir", lambda: str(tmp_path / "stub"))
+    with_stub = scene_server._loader_path(usd, physx).split(os.pathsep)
+    assert with_stub[1:] == plain.split(os.pathsep)
+    assert with_stub[0] == str(tmp_path / "stub" / "captain-without-ngx")
+    assert (tmp_path / "stub" / "captain-without-ngx" / "libnvidia-ngx.so.1").read_bytes() == b""
+
+    namespace = load("rab_job_namespace", SCRIPTS / "rab_job_namespace.py")
+    library = tmp_path / "driver"
+    library.mkdir()
+    (library / "libnvidia-ngx.so.595.71.05").write_bytes(b"elf")
+    (library / "libnvidia-ngx.so.1").symlink_to(library / "libnvidia-ngx.so.595.71.05")
+    (library / "libcuda.so.1").write_bytes(b"elf")
+    stub = tmp_path / "empty"
+    stub.write_bytes(b"")
+    listed = f"\tlibnvidia-ngx.so.1 (libc6,x86-64) => {library}/libnvidia-ngx.so.1 (00000)\n\tlibcuda.so.1 => x\n"
+    wanted = namespace.masks([str(library)], listed, stub)
+    assert [row["dst"] for row in wanted] == sorted([str(library / "libnvidia-ngx.so.1"), str(library / "libnvidia-ngx.so.595.71.05")])
+    assert all(row["src"] == str(stub) and row["readonly"] for row in wanted)
+    monkeypatch.delenv("CAPTAIN_HIDE_NGX")
+    assert namespace.masks([str(library)], listed, stub) == []
+
+
 def test_the_config_is_rendered_once_and_completed_from_the_smoke_run(tmp_path):
     work = work_of(tmp_path)
     home, runs = work / "rab", work / "runs"

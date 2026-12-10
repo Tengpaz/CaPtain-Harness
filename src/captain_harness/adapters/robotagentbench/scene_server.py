@@ -41,6 +41,7 @@ import os
 import shutil
 import socket
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -50,6 +51,8 @@ ROBOT_DIR_ENV = "CAPTAIN_SCENE_ROBOT_DIR"
 RUN_PREFIX = "capx-native-"      # the name of every output of this server (scene.NATIVE_OUTPUT_PREFIX, for the harness)
 RUN_LOCKS = "capx-runs"           # below the benchmark's lock root: one lock file for each run of this server
 SHARED_GPU_ENV = "ROBOTAGENTBENCH_ALLOW_SHARED_GPU"   # YES: the operator approves a card another process keeps busy
+HIDE_NGX_ENV = "CAPTAIN_HIDE_NGX"   # 1: the driver's NGX library is kept from the simulator (a driver newer than R580)
+NGX_LIBRARY = "libnvidia-ngx.so.1"
 _RUN_LOCK = None                  # this process's run lock, held until the process ends
 BASE_LINK = "/World/Robot/base_link"
 # the benchmark's own finger-pad meshes (its grasp evidence and its pad-contact reader use the same links)
@@ -737,6 +740,28 @@ def _check_deployment(args) -> None:
         raise ValueError("Native image baseline differs from prepared caches")
 
 
+def _loader_path(usd: Path, physx: Path) -> str:
+    """The loader path of the simulator the handoff starts: the benchmark's USD and PhysX directories, and, where the
+    environment asks for it (CAPTAIN_HIDE_NGX=1), an unusable ``libnvidia-ngx.so.1`` ahead of them. Isaac Sim 5.1's
+    graphics plugin loads the driver's NGX library where the driver has one; on an H200 whose driver is newer than the
+    R580 branch the simulator is validated on, that is where its renderer crashed the moment the app was ready (driver
+    595.71.05, 2026-12-09). Where the driver has none (the RTX 4090 box, whose driver's graphics half was installed
+    without NGX) the plugin logs "Failed to create NGX context" and the renderer runs. The dynamic loader stops at the
+    first file of a name it finds and fails on an unusable one, so nothing of the driver's is touched: what the
+    simulator then has is what the box has. scripts/rab_render_debug.py tries it on a node before it is trusted."""
+    directories = [usd / "bin", physx / "bin"]
+    if os.environ.get(HIDE_NGX_ENV) == "1":
+        directory = Path(tempfile.gettempdir()) / "captain-without-ngx"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / NGX_LIBRARY).write_bytes(b"")
+            directories.insert(0, directory)
+        except OSError as exc:
+            sys.stderr.write(f"scene_server: {HIDE_NGX_ENV} is set and {directory / NGX_LIBRARY} could not be made "
+                             f"({exc}): the driver's NGX library is not kept from the simulator\n")
+    return os.pathsep.join(str(directory) for directory in directories)
+
+
 def _handoff(args, site: Path, usd: Path, physx: Path, package_root: Path) -> int:
     """The benchmark's dedicated native handoff (its ``native_worker.execute``): a fresh interpreter without site and
     inherited paths, the benchmark's native libraries first. It starts this file again instead of the benchmark's
@@ -745,7 +770,7 @@ def _handoff(args, site: Path, usd: Path, physx: Path, package_root: Path) -> in
     for key in ("PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_AUDIT"):
         env.pop(key, None)
     env.update({HANDOFF_MARKER: str(site), "PYTHONDONTWRITEBYTECODE": "1",
-                "LD_LIBRARY_PATH": str(usd / "bin") + os.pathsep + str(physx / "bin"),
+                "LD_LIBRARY_PATH": _loader_path(usd, physx),
                 "PXR_AR_DEFAULT_SEARCH_PATH": str(site / "isaacsim" / "kit" / "mdl" / "core" / "Base")})
     script = Path(__file__).resolve()
     code = ("import runpy,sys;sys.path.insert(0," + repr(str(package_root)) + ");"
