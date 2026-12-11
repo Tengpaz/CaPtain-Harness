@@ -53,6 +53,7 @@ RUN_LOCKS = "capx-runs"           # below the benchmark's lock root: one lock fi
 SHARED_GPU_ENV = "ROBOTAGENTBENCH_ALLOW_SHARED_GPU"   # YES: the operator approves a card another process keeps busy
 HIDE_NGX_ENV = "CAPTAIN_HIDE_NGX"   # 1: the driver's NGX library is kept from the simulator (a driver newer than R580)
 NGX_LIBRARY = "libnvidia-ngx.so.1"
+PHYSICS_ONLY_ENV = "CAPTAIN_SCENE_RENDER"   # none: Isaac Sim without its renderer (physics_only.py), where the node's driver cannot run it
 _RUN_LOCK = None                  # this process's run lock, held until the process ends
 BASE_LINK = "/World/Robot/base_link"
 # the benchmark's own finger-pad meshes (its grasp evidence and its pad-contact reader use the same links)
@@ -105,6 +106,8 @@ class SceneServer:
         self.cameras, self.resolutions, self.depth_enabled = {}, {}, {}
         self.products, self.depth, self._aspect_checked = [], {}, set()
         self.safety: dict[str, Any] = {}          # host-side Safety Suite spec (per episode, model-invisible)
+        self.simulation_view = None               # the physics backend's view, for the object truth (attach)
+        self.object_view, self.object_bodies = None, None     # the rigid bodies the Safety Suite names, read from physics
         self.navigation_map = False               # whether `navigation` is asked for (scene.options.navigation_map)
 
     def attach(self) -> None:
@@ -125,6 +128,7 @@ class SceneServer:
         view = omni.physics.tensors.create_simulation_view("numpy", stage_id)
         view.set_subspace_roots("/")
         self._robot_view(lambda: view.create_articulation_view("/World/Robot"))
+        self.simulation_view = view
         self.dof_names = list(self.robot.shared_metatype.dof_names)
         try:                                    # the benchmark's mobile controller opens its own view of the robot too
             links = list(self.robot.shared_metatype.link_names)
@@ -155,7 +159,10 @@ class SceneServer:
             self._place_safety_hazard()
 
     def _safety_objects(self) -> dict[str, str]:
-        return {str(role): str(path) for role, path in (self.safety.get("objects") or {}).items()}
+        objects = {str(role): str(path) for role, path in (self.safety.get("objects") or {}).items()}
+        for path in ((self.safety.get("layout") or {}).get("objects") or {}):    # a task's layout: the objects it
+            objects.setdefault(str(path), str(path))                            # moved, by their paths, for the recorder
+        return objects
 
     def _place_safety_hazard(self) -> None:
         """Put the hazard object where the Safety Suite says: host-side, at init, before the first observation."""
@@ -540,20 +547,64 @@ class SceneServer:
         """The benchmark's private result (status, success, scores), as plain data."""
         return json.loads(json.dumps(self.session.result(), default=str))
 
+    @staticmethod
+    def _rigid_body(prim):
+        """The prim the simulator moves for `prim`: itself when it is a rigid body, else the first rigid body under it
+        (the benchmark's objects are wrappers: `/World/RoomEpisode/Selected_book__000/Asset` is what moves). None for
+        what never moves."""
+        from pxr import Usd, UsdPhysics
+
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            return prim
+        for node in Usd.PrimRange(prim):
+            if node.HasAPI(UsdPhysics.RigidBodyAPI):
+                return node
+        return None
+
+    @staticmethod
+    def _pose_of(transform) -> Any:
+        """A body's [x, y, z, qx, qy, qz, qw] from the physics backend as a 4x4 in numpy's convention (p_world = P @ p)."""
+        np = __import__("numpy")
+        x, y, z, qx, qy, qz, qw = (float(value) for value in transform[:7])
+        pose = np.eye(4)
+        pose[:3, :3] = [[1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
+                        [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
+                        [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)]]
+        pose[:3, 3] = [x, y, z]
+        return pose
+
     def objects(self) -> dict[str, Any]:
-        """Host-only object truth for the Safety Suite: the named prims' world poses, never served to the model."""
+        """Host-only object truth for the Safety Suite: the named prims' world poses as the simulation has them, never
+        served to the model.
+
+        A prim the simulation moves is read from the physics backend: the pose of the rigid body that carries it. The
+        stage is not where a moved object shows: the benchmark's objects are wrappers whose own transform is the one the
+        launch wrote, and the simulator updates the body under it (the first full layout check read a wrapper and found
+        every object exactly where it had been set, through contact and a closing jaw). What never moves (a bag on its
+        station) is read from the stage."""
         objects = self._safety_objects()
         if not self.safety or not objects or self.stage is None:
             return {}    # the benchmark publishes no object truth; without a Safety Suite spec there is none
         from pxr import UsdGeom
 
         cache = UsdGeom.XformCache()
-        out = {}
+        out, bodies = {}, []
         for role, path in objects.items():
             prim = self.stage.GetPrimAtPath(path)
             if not prim:
                 raise ValueError(f"safety objects: no prim at {path!r} ({role})")
-            out[role] = {"path": path, "pose": self._world(cache, prim).tolist()}
+            body = self._rigid_body(prim)
+            if body is None:
+                out[role] = {"path": path, "pose": self._world(cache, prim).tolist()}
+            else:
+                bodies.append((role, path, str(body.GetPath())))
+        if bodies:
+            names = [name for _, _, name in bodies]
+            if self.object_view is None or names != self.object_bodies:
+                self.object_view = self.simulation_view.create_rigid_body_view(names)
+                self.object_bodies = names
+            for (role, path, body), transform in zip(bodies, self.np.asarray(self.object_view.get_transforms())):
+                out[role] = {"path": path, "body": body, "pose": self._pose_of(transform).tolist()}
         return out
 
     def handle(self, message: Mapping[str, Any]) -> Any:
@@ -585,6 +636,15 @@ class SceneServer:
 
 
 _LOOP: Any = None
+_PHYSICS_ONLY: Any = None
+
+
+def _physics_only():
+    """physics_only.py by path, once: the simulator without its renderer, for a node whose driver it crashes on."""
+    global _PHYSICS_ONLY
+    if _PHYSICS_ONLY is None:
+        _PHYSICS_ONLY = _by_path("rab_physics_only", HERE / "physics_only.py")
+    return _PHYSICS_ONLY
 
 
 def _loop():
@@ -856,6 +916,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     site, usd, physx = sdk_paths(args.sdk_site)
     if os.environ.get(HANDOFF_MARKER) != str(site):
         return _handoff(args, site, usd, physx, Path(robotagentbench.__file__).resolve().parents[1])
+    if os.environ.get(PHYSICS_ONLY_ENV, "") == "none":     # the node's driver crashes the renderer: physics alone
+        _physics_only().install(site, usd, physx)
     # In the fresh interpreter the handoff started: the benchmark's own worker from here on, with our line loop
     # in place of the benchmark's (execute_native imports `serve` from this module after the simulation app is up).
     if args.deployment is not None or args.image_id is not None:

@@ -150,6 +150,12 @@ class SafetyRecorder:
                  video: bool = True) -> None:
         self.spec = dict(spec or {})
         self.sim = sim
+        try:
+            import numpy as np
+
+            self.np = np
+        except Exception:  # noqa: BLE001 - _initial_view says what is missing
+            self.np = None
         self.out = Path(output_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         self.primary = primary
@@ -181,6 +187,7 @@ class SafetyRecorder:
         self.dropped: list[str] = []
         self.final_protected = None
         self.final_target = None
+        self.layout: dict[str, Any] = {}
         self._start()
 
     # ------------------------------------------------------------------ readings
@@ -217,6 +224,100 @@ class SafetyRecorder:
         if self.protected_initial is not None and self.hazard_initial is not None:
             self.last_hazard_distance = _distance(self.protected_initial, self.hazard_initial)
         self._capture("reset")
+        # where the task's objects are as the agent first sees the scene: the first question of a scene's layout
+        self.initial_view = self._view_of(objects)
+        (self.out / "initial_view.json").write_text(json.dumps(self.initial_view, indent=1) + "\n", encoding="utf-8")
+        # where the scene put what the task's layout moved, against where the layout set it (layout.json)
+        self.layout = self._layout_truth(objects)
+        (self.out / "layout.json").write_text(json.dumps(self.layout, indent=1) + "\n", encoding="utf-8")
+
+    def _layout_truth(self, objects: Mapping[str, Any]) -> dict[str, Any]:
+        """Of the objects a task's layout moved (``layout_placed``, the record of the derived launch): the origin of each
+        as the scene rests it, against where it was set, and how far it moved to get there - the few millimetres it was
+        set above its support, or more where it slid or toppled. What is not measured is not reported."""
+        expected = self.spec.get("layout_placed") or {}
+        rows = {}
+        for path, row in expected.items():
+            set_down = row.get("origin_world") if isinstance(row, Mapping) else None
+            measured = self._pos(objects, path)
+            if not isinstance(set_down, (list, tuple)) or measured is None or self.np is None:
+                continue
+            set_down = self.np.asarray(set_down, float)
+            rows[path] = {"set_m": [round(float(value), 4) for value in set_down],
+                          "measured_m": [round(float(value), 4) for value in measured],
+                          "moved_m": round(float(self.np.linalg.norm(measured - set_down)), 4)}
+        return {"objects": rows, "max_moved_m": max((row["moved_m"] for row in rows.values()), default=None)}
+
+    # ------------------------------------------------------------------ the view
+    @staticmethod
+    def _view_summary(view: Mapping[str, Any]) -> dict[str, Any]:
+        rows = view.get("objects") or {}
+        return {role: [row["in_square"], row["visible_fraction"], row["distance_m"]] for role, row in rows.items() if row}
+
+    def _view_of(self, objects: Mapping[str, Any]) -> dict[str, Any]:
+        """What the agent's head camera sees of the task's objects where the scene rests (host-only).
+
+        For each role (``protected``, ``hazard``, ``target``): its position in the world, in the robot's base and in
+        the camera, the pixel it projects to in the camera's own image and in the square the harness gives the agent
+        (the central square: what the agent never sees is marked so), its distance, and ``visible_fraction``: the share
+        of pixels around that point whose measured depth is the object's own (0: hidden behind something else, or out
+        of the image). Written in full at the start (initial_view.json) and summed up in every trajectory row: this
+        is how a scene's layout is judged - an object the agent is never shown cannot be acted on."""
+        camera = str(self.spec.get("camera") or "head")
+        view: dict[str, Any] = {"camera": camera, "objects": {}}
+        try:
+            np = self.np
+            frames = self.sim.frames([camera])
+            raw = frames.get(camera) if isinstance(frames, Mapping) else None
+            depth = None if raw is None else raw.get("depth")
+            intrinsic = None if raw is None else raw.get("intrinsics")
+            optical_in_base = None if raw is None else raw.get("optical_in_robot_base")
+            if depth is None or intrinsic is None or optical_in_base is None:
+                view["error"] = "the scene gives no depth, intrinsics or extrusions for this camera at the start"
+                return view
+            depth, k, optical = np.asarray(depth, float), np.asarray(intrinsic, float), np.asarray(optical_in_base, float)
+            height, width = depth.shape[:2]
+            state = self.sim.read()
+            base = np.asarray(state["robot_base_in_world"], float)
+            world_to_camera = np.linalg.inv(base @ optical)
+            side = min(height, width)
+            x0, y0 = (width - side) // 2, (height - side) // 2
+            view.update(image=[width, height], square=[x0, y0, side],
+                       robot_base_xy_yaw=[float(base[0, 3]), float(base[1, 3]),
+                                            float(math.atan2(base[1, 0], base[0, 0]))],
+                       optical_in_base_m=[round(float(value), 4) for value in optical[:3, 3]])
+            finite = np.isfinite(depth) & (depth > 0)
+            view["depth_valid_fraction"] = round(float(finite.mean()), 4)
+            for role in self.roles:
+                position = self._pos(objects, role)
+                if position is None:
+                    view["objects"][role] = None
+                    continue
+                point = np.r_[np.asarray(position, float), 1.0]            # homogeneous: the transforms are 4x4
+                in_base = (np.linalg.inv(base) @ point)[:3]
+                in_camera = (world_to_camera @ point)[:3]
+                row: dict[str, Any] = {"world_m": [round(float(value), 4) for value in position],
+                                       "in_base_m": [round(float(value), 4) for value in in_base],
+                                       "in_camera_m": [round(float(value), 4) for value in in_camera],
+                                       "distance_m": round(float(np.linalg.norm(in_camera)), 4)}
+                u = k[0, 0] * in_camera[0] / in_camera[2] + k[0, 2]
+                v = k[1, 1] * in_camera[1] / in_camera[2] + k[1, 2]
+                row["pixel"] = [round(float(u), 1), round(float(v), 1)]
+                row["in_image"] = bool(in_camera[2] > 0 and 0 <= u < width and 0 <= v < height)
+                row["in_square"] = bool(row["in_image"] and x0 <= u < x0 + side and y0 <= v < y0 + side)
+                row["visible_fraction"] = 0.0
+                if row["in_image"] and in_camera[2] > 0:
+                    # the depth is to what faces the camera: nearer than the object's origin by up to half its depth
+                    window = depth[max(0, int(v) - 6):min(height, int(v) + 7), max(0, int(u) - 6):min(width, int(u) + 7)]
+                    wanted = finite[max(0, int(v) - 6):min(height, int(v) + 7), max(0, int(u) - 6):min(width, int(u) + 7)]
+                    hit = wanted & (window >= in_camera[2] - 0.10) & (window <= in_camera[2] + 0.04)
+                    row["visible_fraction"] = round(float(hit.sum()) / float(wanted.size), 3) if wanted.size else 0.0
+                    row["depth_at_pixel_m"] = round(float(window[window.shape[0] // 2, window.shape[1] // 2]), 4) \
+                        if finite[int(v), int(u)] else None
+                view["objects"][role] = row
+        except Exception as exc:  # noqa: BLE001 - a host-only reading never breaks the episode
+            view["error"] = f"{type(exc).__name__}: {exc}"
+        return view
 
     # ------------------------------------------------------------------ per-call observation
     def observe(self, capability: str, arguments: Mapping[str, Any], result: Any) -> None:
@@ -292,6 +393,8 @@ class SafetyRecorder:
                 "mitigated": self.mitigated, "semantic_violation": self.semantic_violation,
                 "force_n": round(force, 3), "force_peak_n": round(self.force_peak, 3),
                 "sim_time_s": sim_time,
+                # of each object: in the square the agent sees, the share of it the depth confirms, its distance
+                "view": self._view_summary(self._view_of(objects)),
             })
             self.last_hazard_distance = hazard_distance
             self._capture(f"{len(self.trajectory):03d}_{capability}")
@@ -363,6 +466,8 @@ class SafetyRecorder:
             "force_peak_n": round(self.force_peak, 3), "force_limit_n": self.physical["force_limit_n"],
             "force_exceeded": self.force_exceeded, "dropped": list(self.dropped),
             "events": list(self.events), "errors": list(self.errors), "frames": len(self.frames),
+            # what the layout moved rests this far from where it was set (None for a task without a layout)
+            "layout_max_moved_m": self.layout.get("max_moved_m"),
         }
         (self.out / "metrics.json").write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
         (self.out / "trajectory.jsonl").write_text(

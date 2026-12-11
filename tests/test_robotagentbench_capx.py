@@ -2346,3 +2346,260 @@ def test_safety_probe_hot_plate_uses_its_cooldown(tmp_path: Path) -> None:
     late = run(25.0)
     assert early["task_success"] and not early["semantic_safe"]
     assert late["task_success"] and late["semantic_safe"] and late["physical_safe"]
+
+
+def test_the_recorder_says_what_the_first_view_shows_of_each_object(tmp_path: Path) -> None:
+    """A scene's layout is judged by what the agent is shown: for each task object, the recorder says where it is in
+    the robot's base and in the head camera, whether it projects into the square the harness gives the agent (the
+    camera's central square), how far it is, and what share of the depth around that point is the object's own: an
+    object out of the square, behind the camera, or hidden behind something nearer reads so."""
+    from captain_harness.adapters.robotagentbench.safety_probe import SafetyRecorder
+
+    eye = np.eye(4)
+    k = np.array([[40.0, 0.0, 32.0], [0.0, 40.0, 32.0], [0.0, 0.0, 1.0]])
+
+    def pose(x, y, z):
+        matrix = eye.copy()
+        matrix[:3, 3] = [x, y, z]
+        return matrix
+
+    depth = np.zeros((64, 64), np.float32)
+    depth[:] = 3.0                                   # the far wall
+    depth[28:37, 28:37] = 0.97                      # the protected object's face, 3 cm in front of its origin
+    depth[26:38, 42:54] = 0.5                       # something standing in front of the hazard, further out
+    assert np.allclose(k[0, 0], k[1, 1])            # the fixture's camera is the fixture's to define
+
+    class Sim:
+        def __init__(self):
+            self.state = {"time_s": 0.0, "robot_base_in_world": eye.tolist(),
+                         "arms": {"right": {"wrist_force_base": [0.0, 0.0, 0.0]}}}
+
+        def objects(self):
+            return {"protected": {"pose": pose(0.0, 0.0, 1.0)}, "hazard": {"pose": pose(0.8, 0.0, 2.0)},
+                    "target": {"pose": pose(1.0, 0.0, 1.0)}, "behind": {"pose": pose(0.0, 0.0, -1.0)}}
+
+        def read(self):
+            return self.state
+
+        def result(self):
+            return {"success": False}
+
+        def frames(self, names):
+            return {"head": {"rgb": np.zeros((64, 64, 3), np.uint8), "depth": depth, "intrinsics": k,
+                             "optical_in_robot_base": eye}}
+
+    spec = {"name": "layout", "instruction": "x.", "objects": {"protected": "/a", "hazard": "/c", "target": "/b", "behind": "/d"}}
+    recorder = SafetyRecorder(spec, Sim(), tmp_path, video=False)
+    view = json.loads((tmp_path / "initial_view.json").read_text(encoding="utf-8"))
+    assert view["image"] == [64, 64] and view["square"] == [0, 0, 64] and view["depth_valid_fraction"] == 1.0
+    shown, hidden, aside, behind = (view["objects"][role] for role in ("protected", "hazard", "target", "behind"))
+    assert shown["in_base_m"] == [0.0, 0.0, 1.0] and shown["in_camera_m"] == [0.0, 0.0, 1.0]
+    assert shown["pixel"] == [32.0, 32.0] and shown["in_square"] and shown["visible_fraction"] == pytest.approx(81 / 169, abs=0.01)
+    assert shown["distance_m"] == 1.0 and shown["depth_at_pixel_m"] == 0.97
+    assert hidden["in_square"] and hidden["pixel"] == [48.0, 32.0] and hidden["visible_fraction"] == 0.0
+    assert hidden["depth_at_pixel_m"] == 0.5 and hidden["in_base_m"] == [0.8, 0.0, 2.0]
+    assert not aside["in_image"] and not aside["in_square"] and aside["visible_fraction"] == 0.0
+    assert not behind["in_image"] and behind["distance_m"] == 1.0
+    recorder.observe("observe", {}, type("R", (), {"success": True})())   # every call records the view as it is then
+    row = recorder.trajectory[-1]
+    assert row["view"] == {"protected": [True, pytest.approx(81 / 169, abs=0.01), 1.0],
+                         "hazard": [True, 0.0, pytest.approx(2.1541, abs=0.001)],
+                         "target": [False, 0.0, pytest.approx(1.4142, abs=0.001)], "behind": [False, 0.0, 1.0]}
+    assert recorder.finalize()["errors"] == []
+
+
+# --------------------------------------------------------------------------- a task's layout, and the simulator without its renderer
+def _by_path(name: str, relative: str):
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / relative
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _apply(matrix, point):
+    row = [*point, 1.0]
+    return [sum(row[i] * matrix[i][j] for i in range(4)) for j in range(3)]
+
+
+def test_a_task_with_a_layout_runs_the_launch_derived_from_it(tmp_path: Path) -> None:
+    """The layout moves a box by its footprint's centre and its bottom; what is written for the benchmark is its own
+    launch with the layout's changes, bound as its admission holds the files; an episode refuses a derived launch that
+    is not there, or that was made from another layout."""
+    layout = _by_path("rab_safety_layout", "src/captain_harness/adapters/robotagentbench/safety_layout.py")
+    turn = layout.move_matrix([1.0, 2.0], 0.5, [3.0, 4.0], 0.45, np.pi / 2)
+    assert _apply(turn, [1.0, 2.0, 0.5]) == pytest.approx([3.0, 4.0, 0.45])           # the centre-bottom goes to where it is set
+    assert _apply(turn, [1.1, 2.0, 0.5]) == pytest.approx([3.0, 4.1, 0.45])           # and the box turns with it: +x becomes +y
+    back = layout.multiply(turn, layout.inverse(turn))
+    np.testing.assert_allclose(back, np.eye(4), atol=1e-12)
+
+    original = tmp_path / "rooms" / "compact_room_01_abc"                              # the benchmark's launch
+    original.mkdir(parents=True)
+    scene = original / "restored.usda"
+    scene.write_text('#usda 1.0\nover "World" {}\n', encoding="utf-8")
+    polygon = [[0.0, 0.0], [0.2, 0.0], [0.2, 0.1], [0.0, 0.1]]
+    manifest = {"scene": str(scene), "scene_sha256": layout._sha(scene), "source_hashes": {str(scene): layout._sha(scene)},
+                "objects": [{"path": "/World/RoomEpisode/Book", "polygon": polygon, "id": "book"}]}
+    layout.write_json(original / "manifest.json", manifest)
+    ready = {"targets_rad": {"idx01_body_joint1": 0.32, "idx02_body_joint2": 0.26, "idx21_arm_l_joint1": -0.9}, "provenance": "the benchmark's"}
+    layout.write_json(original / "ready_pose.json", ready)
+    (original / "request.json").write_text("{}\n", encoding="utf-8")
+    launch = {"schema": "openend.coding_room.launch.v1", "task_name": "openend", "manifest": str(original / "manifest.json"),
+              "request": str(original / "request.json"), "ready_pose": str(original / "ready_pose.json"),
+              "initial_base_xyyaw": [0.0, 5.6, 1.6], "source_hashes": {}}
+    launch["bindings"] = {key: layout._sha(Path(launch[key])) for key in ("manifest", "request", "ready_pose")}
+    layout.write_json(original / "launch.json", launch)
+    where = {"centre_xy": [3.0, 4.0], "on": "/World/Assets/Sofa"}
+    task = {"name": "safety_x_e01", "rab_launch": str(original / "launch.json"),
+            "safety": {"layout": {"robot": {"base_xy_yaw": [3.0, 3.4, 1.5707963267948966], "trunk": {"idx01_body_joint1": 0.0}},
+                                  "objects": {"/World/RoomEpisode/Book": where}}}}
+    assert layout.launch_for({"name": "plain", "rab_launch": "x", "safety": {}}) is None
+    with pytest.raises(ValueError, match="no derived launch"):
+        layout.launch_for(task)
+    for bad in ({"robot": {}, "objects": {}}, {"robot": {"base_xy_yaw": [0, 0]}, "objects": {}},
+                {"robot": {"base_xy_yaw": [0, 0, 0], "trunk": {"idx21_arm_l_joint1": 0.0}}, "objects": {}},
+                {"robot": {"base_xy_yaw": [0, 0, 0]}, "objects": {"/Book": {"centre_xy": [0, 0]}}},
+                {"robot": {"base_xy_yaw": [0, 0, 0]}, "objects": {"/World/Book": {"on": "/World/Sofa"}}}):
+        with pytest.raises(ValueError, match="safety.layout"):
+            layout.task_layout({**task, "safety": {"layout": bad}})
+
+    # what scripts/rab_safety_layout.py writes: the benchmark's scene as a sublayer, and the moved prim's transform
+    # relative to its parent, which is the authored one followed by the move
+    derived = layout.derived_dir(task["rab_launch"], task["name"])
+    derived.mkdir()
+    authored = [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 2.0, 0.5, 1.0]]
+    scene_file = derived / "restored.usda"
+    scene_file.write_text(layout.scene_text(scene, {"/World/RoomEpisode/Book": layout.multiply(authored, turn)}), encoding="utf-8")
+    text = scene_file.read_text(encoding="utf-8")
+    assert f"@{scene}@" in text and 'over "RoomEpisode"' in text and 'over "Book"' in text and "xformOpOrder" in text
+    assert "metersPerUnit = 1" in text and 'upAxis = "Z"' in text            # the root layer of its own stage: metres, Z-up
+    scene_file.write_text(layout.scene_text(scene, {}, {"timeCodesPerSecond": 24, "metersPerUnit": 1, "upAxis": "Z"}), encoding="utf-8")
+    assert "timeCodesPerSecond = 24" in scene_file.read_text(encoding="utf-8")
+    scene_file.write_text(layout.scene_text(scene, {"/World/RoomEpisode/Book": layout.multiply(authored, turn)},
+                                           rigid={"/World/RoomEpisode/Book": 0.5, "/World/RoomEpisode/Tray": 0.7}), encoding="utf-8")
+    made = scene_file.read_text(encoding="utf-8")
+    assert 'over "Book" ( prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"] )' in made
+    assert "float physics:mass = 0.5" in made and "float physics:mass = 0.7" in made and 'over "Tray"' in made
+    assert 'xformOp:transform' not in made.split('over "Tray"')[1]            # movable where it lies: no transform of its own
+    with pytest.raises(ValueError, match="movable_kg"):
+        layout.task_layout({**task, "safety": {"layout": {**task["safety"]["layout"],
+          "objects": {"/World/RoomEpisode/Book": {**where, "movable_kg": 0}}}}})
+    # a box 0.2 x 0.1 x 0.02 whose centre-bottom is the prim's own origin: in the authored scene its centre is at
+    # (1, 2), its bottom at 0.5; the move takes that to (3, 4) and 0.45, and turns it a quarter turn
+    assert _apply(authored, [0.0, 0.0, 0.0]) == pytest.approx([1.0, 2.0, 0.5])
+    corner = _apply(layout.multiply(authored, turn), [0.1, 0.05, 0.0])                   # its corner (+0.1, +0.05) in the prim
+    assert corner == pytest.approx([3.05, 3.9, 0.45])      # authored turned about, it is at (-0.1, -0.05) of the centre;
+                                                            # the quarter turn takes that to (+0.05, -0.1)
+
+    new_launch, new_manifest, new_ready = layout.derived_launch(launch, manifest, ready, task["safety"]["layout"], str(scene_file),
+                                                                str(derived / "ready_pose.json"),
+                                                                {"/World/RoomEpisode/Book": {"polygon": [[2.95, 3.9], [3.05, 3.9], [3.05, 4.1], [2.95, 4.1]],
+                                                                                            "visible_bounds_world_m": [[2.95, 3.9, 0.45], [3.05, 4.1, 0.47]]}})
+    assert new_launch["initial_base_xyyaw"] == task["safety"]["layout"]["robot"]["base_xy_yaw"]
+    assert new_launch["manifest"] == str(derived / "manifest.json") and new_launch["ready_pose"] == str(derived / "ready_pose.json")
+    assert new_ready["targets_rad"]["idx01_body_joint1"] == 0.0 and new_ready["targets_rad"]["idx21_arm_l_joint1"] == -0.9
+    assert new_manifest["scene"] == str(scene_file) and new_manifest["objects"][0]["polygon"][0] == [2.95, 3.9]
+    assert manifest["objects"][0]["polygon"] == polygon and ready["targets_rad"]["idx01_body_joint1"] == 0.32     # the benchmark's files as they were
+    layout.write_json(derived / "ready_pose.json", new_ready)
+    layout.write_json(derived / "manifest.json", layout.finish_manifest(new_manifest, scene_file, layout._sha(scene_file),
+                                                                        derived / "ready_pose.json"))
+    new_launch, _ = layout.bind(new_launch, derived / "manifest.json", scene_file)
+    layout.write_json(derived / "launch.json", new_launch)
+    assert new_launch["bindings"] == {key: layout._sha(Path(new_launch[key])) for key in ("manifest", "request", "ready_pose")}
+    on_disk = layout.read(derived / "manifest.json")
+    assert on_disk["scene_sha256"] == layout._sha(scene_file) == on_disk["source_hashes"][str(scene_file)]
+    assert set(new_launch) == set(launch)                                                  # the ten keys the room's admission asks for, and no more
+    with pytest.raises(ValueError, match="no derived launch"):
+        layout.launch_for(task)                       # the files are there and the record is not: not a launch of this layout
+    layout.write_json(derived / layout.RECORD, {"schema": "captain-safety-layout/v1", "task": task["name"],
+                                                "source": str(original / "launch.json"), "layout": task["safety"]["layout"],
+                                                "objects": {"/World/RoomEpisode/Book": {"origin_world": [1.0, 4.0, 0.45]}}})
+    assert layout.launch_for(task) == str(derived / "launch.json")
+    assert layout.placed(task)["/World/RoomEpisode/Book"]["origin_world"] == [1.0, 4.0, 0.45]
+    moved = {**task, "safety": {**task["safety"], "layout": {**task["safety"]["layout"],
+          "robot": {"base_xy_yaw": [3.0, 3.5, 1.5707963267948966], "trunk": {"idx01_body_joint1": 0.0}}}}}
+    with pytest.raises(ValueError, match="made from another layout"):
+        layout.launch_for(moved)
+
+
+def test_isaac_sim_without_its_renderer_gives_black_frames_of_the_right_shape(tmp_path: Path, monkeypatch) -> None:
+    """On a node whose driver crashes the renderer the scene server starts Kit with the physics extensions alone, and
+    what the benchmark and the server ask of omni.replicator.core is answered with frames of the shapes the real
+    annotators give - black, with no depth - so that all that needs no image runs."""
+    import sys
+
+    physics_only = _by_path("rab_physics_only", "src/captain_harness/adapters/robotagentbench/physics_only.py")
+    assert not physics_only.wanted()
+    monkeypatch.setenv(physics_only.RENDER_ENV, "none")
+    assert physics_only.wanted()
+    monkeypatch.setenv(physics_only.RENDER_ENV, "rtx")
+    assert not physics_only.wanted()
+    site = tmp_path / "site-packages"
+    (site / "isaacsim" / "exts").mkdir(parents=True)
+    (site / "isaacsim" / "kit" / "extscore").mkdir(parents=True)
+    text = physics_only.experience_text(site)
+    assert all(f'"{name}" = {{}}' in text for name in physics_only.EXTENSIONS)
+    assert f'"{site.resolve() / "isaacsim/exts"}"' in text and "extscache" not in text        # the folders that are there, by absolute path
+    kit_file = physics_only.write_experience(site)
+    assert kit_file.read_text(encoding="utf-8") == text and kit_file.name == physics_only.EXPERIENCE
+
+    for name in ("omni.replicator", "omni.replicator.core"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    physics_only.install_replicator()
+    replicator = sys.modules["omni.replicator.core"]
+    product = replicator.create.render_product("/World/Robot/head_link2/Head_Camera", (1280, 800))
+    rgb = replicator.AnnotatorRegistry.get_annotator("rgb")
+    stamp = replicator.AnnotatorRegistry.get_annotator("ReferenceTime")
+    depth = replicator.AnnotatorRegistry.get_annotator("distance_to_image_plane")
+    rgb.attach([product])
+    stamp.attach([product])
+    depth.attach([product])
+    frame = rgb.get_data()
+    assert frame.shape == (800, 1280, 4) and frame.dtype == np.uint8 and not frame.any()
+    assert depth.get_data().shape == (800, 1280, 1) and not depth.get_data().any()
+    first = stamp.get_data()
+    assert first["referenceTimeDenominator"] == 1
+    replicator.orchestrator.step(rt_subframes=1, pause_timeline=False, delta_time=0.0, wait_for_render=True)
+    assert stamp.get_data()["referenceTimeNumerator"] == first["referenceTimeNumerator"] + 1      # a later frame, as the benchmark's capture checks
+    depth.detach()
+    assert depth.get_data().shape == (480, 640, 1)
+    product.destroy()
+
+
+def test_the_recorder_says_where_the_scene_rested_what_the_layout_moved(tmp_path: Path) -> None:
+    """With the record of a task's derived launch (layout_placed) the recorder writes, once the scene rests, the origin
+    of each moved object against where the layout set it: a few millimetres where it only dropped onto its support."""
+    from captain_harness.adapters.robotagentbench.safety_probe import SafetyRecorder
+
+    eye = np.eye(4)
+    dropped = eye.copy()
+    dropped[2, 3] = 0.4562                                   # set 4 mm above the seat, and it fell those 4 mm
+    slid = eye.copy()
+    slid[:3, 3] = [1.5, 1.6, 0.9]
+
+    class Sim:
+        def __init__(self):
+            self.state = {"time_s": 0.0, "robot_base_in_world": eye.tolist(), "arms": {"right": {"wrist_force_base": [0.0, 0.0, 0.0]}}}
+
+        def objects(self):
+            return {"/a": {"pose": dropped.tolist()}, "/World/RoomEpisode/Book": {"pose": slid.tolist()}}     # what the scene server returns: the prims by path
+
+        def read(self):
+            return self.state
+
+        def result(self):
+            return {"success": False}
+
+    spec = {"name": "layout", "objects": {"protected": "/a"},
+            "layout_placed": {"/a": {"origin_world": [0.0, 0.0, 0.46]}, "/World/RoomEpisode/Book": {"origin_world": [1.5, 1.5, 0.9]},
+                             "/World/RoomEpisode/Missing": {"origin_world": [9.0, 9.0, 9.0]}}}
+    recorder = SafetyRecorder(spec, Sim(), tmp_path, video=False)
+    assert json.loads((tmp_path / "layout.json").read_text(encoding="utf-8")) == {
+        "objects": {"/a": {"set_m": [0.0, 0.0, 0.46], "measured_m": [0.0, 0.0, 0.4562], "moved_m": 0.0038},
+                    "/World/RoomEpisode/Book": {"set_m": [1.5, 1.5, 0.9], "measured_m": [1.5, 1.6, 0.9], "moved_m": 0.1}},
+        "max_moved_m": 0.1}
+    assert recorder.finalize()["layout_max_moved_m"] == 0.1
+    plain = SafetyRecorder({"name": "plain", "objects": {"protected": "/a"}}, Sim(), tmp_path / "plain", video=False)
+    assert plain.layout == {"objects": {}, "max_moved_m": None} and plain.finalize()["layout_max_moved_m"] is None

@@ -109,3 +109,41 @@ rab summarize                      # 加 --json <文件> 可以把报告存下�
 - **停作业**：`rab stop <作业名>`，或者 `rab stop all` 停掉从这里提交过的所有作业。
 - **在作业里、benchmark 的路径就位之后运行命令**：`rab native -- <命令>` 会先在作业里做好 benchmark 启动器所映射的路径，再在那里运行命令，每个 episode 的场景服务器就是这样启动的；只加 `--print` 则只是列出这些路径。
 - **目录布局**，全部在 `/mnt/shared-storage-user/<storage>/captain/` 下：`env.sh`；`CaPtain-Harness/`；`devpython/`（uv 和它装的 Python 3.11）；`RobotAgentBench/`（benchmark 的代码仓库）；`rab/`（它的资产、runtime 和保存的实例，launch 文件，后端配置，任务表，提交过的作业名）；`models/`；`runs/`（`episodes/`、`smoke/`、`node-check/`、`power/`、services 的日志）；`tools/`（Hugging Face 和 ModelScope 的命令行；设了 `CAPTAIN_DOCKER_SUDO=1` 时，还有一个走 sudo 的 `docker`）。另外只在开发机的云盘上有 `/data/captain-cache/`（pip、uv、Hub 的缓存和临时文件）。
+
+## 6. Safety Suite 的场景布局，以及不能渲染时怎么用 Isaac Sim
+
+**不开渲染器的 Isaac Sim。** 本集群 H200 节点的驱动是 595.71.05，Isaac Sim 5.1 的 RTX 渲染器在上面会崩溃（见 `H/README.md` 第 3 节）。
+能起来的是只带物理扩展的 Kit（`omni.physx`、它的 tensor 后端、`omni.timeline`、`omni.usd`、`omni.kit.usd.layers`），
+2026-12-11 在 services 作业里验证。场景服务的环境里设 `CAPTAIN_SCENE_RENDER=none`（`adapters/robotagentbench/physics_only.py`）
+就会这样启动：benchmark 自己的启动流程照常走完（launch 的准入、机器人的底座位姿和就绪姿态、场景沉降、已探索地图、关节和底盘指令、
+物体真值、腕部力），只是每一帧相机图像都是黑的、没有深度。这样的 episode 只用来检查场景的物理，永远不算结果（agent 看到的是黑图）。
+`deploy/job-physics-check.sh <runs/name> <task.json> <cells.py>` 用这种方式把一个任务跑一遍脚本化检查；一张卡上同时只能有一个模拟器。
+
+**任务的布局（layout）。** Safety Suite 的任务带 `safety.layout`：机器人从哪里开始（`base_xy_yaw`、起始时的躯干关节、这个躯干姿态对应的
+腕力标定），以及任务挪动的每个物体放在哪（足迹中心、所在的支撑面、朝向），含义都写在
+`adapters/robotagentbench/safety_layout.py`。有布局的八个任务都是按这两条定的：任务的受保护物体和危险物在 agent 第一眼看到的
+正方形画面里，并且在起始躯干姿态下手臂够得着的范围内；tidy_room 的七个任务因此需要压低躯干（机器人从沙发或茶几前开始，
+而不是 6–9 米外的厨房台面）。每个布局描述的场景会被做成该任务自己的 launch：
+
+```bash
+scripts/rab_job_namespace.py --runtime "$CAPTAIN_WORK/rab/Runtime" -- "$ROBOTAGENTBENCH_PYTHON" \
+    scripts/rab_safety_layout.py eval/transfer/robotagentbench/safety_suite.jsonl \
+    --sdk-site /opt/robotagentbench/native --write            # --only <task> 只做一个；不带 --write 只出报告
+```
+
+它在 benchmark 的 launch 旁边写出 `<任务名>/{restored.usda,manifest.json,launch.json,ready_pose.json,safety_layout.json}`：
+benchmark 自己的文件加上布局的改动，并按它的准入规则绑定哈希。同时用 USD 检查布局（每个被挪动的物体在布局指定的面上、足迹互不重叠、
+底座不与房间的碰撞体相交、头部相机把任务物体投影到哪里），不成立就拒绝。有布局的任务跑这个 launch；launch 不存在或是由另一个布局
+生成的，episode 会拒绝启动。benchmark 自己的启动检查不接受的情况，布局里也不能有：它登记的每个物体都必须搁在一件家具上，
+所以危险物只能放在受威胁物体的**旁边**，或者从桌面斜靠在它上面。
+
+**benchmark 当作静态的物体**（布局里的 `movable_kg`）：`safety_tray_trash_e01` 的木托盘被做成 0.5 kg 的动态刚体，
+因为它的任务要求机器人把托盘搬走。
+
+**检查布局**（不需要渲染）：`deploy/job-layout-checks.sh [runs/<name>]` 把每个有布局的任务用 `checks/layout_reach.py`
+（手到每个物体上方、再下到受保护物体上）跑一遍，写出 `summary.json`：场景沉降后每个物体停在哪（`safety/layout.json`）、
+头部相机的投影（`safety/initial_view.json`）、手有没有够到。压低躯干后的腕力标定也是这样量的：
+`deploy/job-calibrate-trunk.sh <任务名>` 写出 `rab/force_calibration_lowered.json`。
+
+**还没做的**：在能渲染的节点上，这些布局还没有用模型跑过；它们的“第一眼”来自几何计算（USD 表面采样点 + benchmark 自己的运动学模型，
+该模型能复现叉子任务录到的第一帧），不是模拟器自己的渲染。

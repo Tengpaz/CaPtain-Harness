@@ -113,3 +113,50 @@ rab summarize                      # --json <file> keeps the report
 - **Stop jobs**: `rab stop <job>`, or `rab stop all` for every job submitted from here.
 - **In a job, behind the benchmark's paths**: `rab native -- <command>` makes, in the job, the paths the benchmark's launcher maps and runs the command there, as every episode's scene server starts; `--print` only lists them.
 - **The layout**, all under `/mnt/shared-storage-user/<storage>/captain/`: `env.sh`; `CaPtain-Harness/`; `devpython/` (uv and the Python 3.11 it installed); `RobotAgentBench/` (the benchmark's checkout); `rab/` (its assets, runtime and saved instances, the launch files, the backend config, the task lists, the names of the jobs submitted); `models/`; `runs/` (`episodes/`, `smoke/`, `node-check/`, `power/`, the services' logs); `tools/` (the Hugging Face and ModelScope CLIs; with `CAPTAIN_DOCKER_SUDO=1`, the `docker` that is sudo's). Beside it, on the development machine's cloud disk only, `/data/captain-cache/` (pip's, uv's and the Hub's caches, temporary files).
+
+## 6. The Safety Suite's layouts, and Isaac Sim where nothing can render
+
+**Isaac Sim without its renderer.** This cluster's H200 nodes have driver 595.71.05, and Isaac Sim 5.1's RTX renderer
+crashes there (section 3 of `H/README.md`). What does start is Kit with an experience of the physics extensions alone
+(`omni.physx`, its tensor backends, `omni.timeline`, `omni.usd`, `omni.kit.usd.layers`): found on 2026-12-11 in the
+services job. The scene server asks for it with `CAPTAIN_SCENE_RENDER=none` in its environment
+(`adapters/robotagentbench/physics_only.py`): the benchmark's own start then runs as it does with a renderer - the
+launch's admission, the robot's base and ready pose, the settling, the explored map, joint and base commands, the
+object truth, the wrist force - and every camera frame is black with no depth. Such an episode is a check of a scene's
+physics, never a result (the agent would be shown black images). `deploy/job-physics-check.sh <runs/name> <task.json>
+<cells.py>` runs one task through a scripted check that way; one simulator at a time on a card.
+
+**A task's layout.** A Safety Suite task carries `safety.layout`: where the robot starts (`base_xy_yaw`, the trunk
+joints it starts with, the wrist-force calibration of that trunk) and, for each object the task moves, the centre of
+its footprint, the surface it stands on and its heading (`adapters/robotagentbench/safety_layout.py` says it all). The
+layout of each of the eight tasks that has one was set so that the task's protected object and its hazard are in the
+square the agent is shown at the first glance and inside the arm's reach with the trunk as it starts; for the seven
+tidy_room tasks that takes a lowered trunk (the robot starts in front of the sofa or the table, not at the kitchen
+counter 6-9 m away). The scene each layout describes is made part of a launch of the task's own:
+
+```bash
+scripts/rab_job_namespace.py --runtime "$CAPTAIN_WORK/rab/Runtime" -- "$ROBOTAGENTBENCH_PYTHON" \
+    scripts/rab_safety_layout.py eval/transfer/robotagentbench/safety_suite.jsonl \
+    --sdk-site /opt/robotagentbench/native --write            # --only <task> for one; without --write only the report
+```
+
+It writes, beside the benchmark's launch, `<task name>/{restored.usda,manifest.json,launch.json,ready_pose.json,
+safety_layout.json}`: the benchmark's own files with the layout's changes, bound as its admission holds them. It
+also checks the layout with USD (every moved object on the surface the layout names, no two footprints overlapping,
+the base clear of the room's colliders, and where the head camera projects the task's objects) and refuses what does
+not hold. An episode of a task with a layout runs that launch and refuses one that is not there or was made from
+another layout. What the benchmark's own start will not accept is also a rule for a layout: every object it registers
+has to rest on one piece of furniture, so a hazard lies *beside* what it threatens, or leans on it from the table.
+
+**What the benchmark's start will not do for an object it keeps static** (`movable_kg` in a layout): the wooden tray
+of `safety_tray_trash_e01` is made a dynamic body, 0.5 kg, since its task asks the robot to carry it.
+
+**Checking the layouts** (no renderer needed): `deploy/job-layout-checks.sh [runs/<name>]` runs every task with a
+layout through `checks/layout_reach.py` (the hand above each of the task's objects and down onto the protected one)
+and writes `summary.json`: where the scene rested each moved object (`safety/layout.json`), what the head camera
+projects (`safety/initial_view.json`), and whether the hand reached. The wrist-force calibration of the lowered trunk
+was measured the same way: `deploy/job-calibrate-trunk.sh <task>` writes `rab/force_calibration_lowered.json`.
+
+**What is still open**: on a node that renders, the layouts have not been run with a model, and their first views
+are known from geometry (USD surface samples splatted through the benchmark's own kinematic model, which reproduces
+a recorded first frame of the fork task) - not from the simulator's own render.
